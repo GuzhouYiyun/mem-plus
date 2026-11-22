@@ -100,14 +100,14 @@ const CONFIG_TEMPLATE = `{
   },
 
   // 短期提升：决定哪些被反复召回的日记条目可以进入 MEMORY.md。
-  // 默认值全部来自 openclaw；注释掉的每一项都留着，取消注释即覆盖。
-  // 上游默认 0.75 / 3 次召回：语料小时一条都提升不了，这是策略不是故障。
+  // minScore 默认 0.5（mem-plus 自己的标定，非上游 0.75——小语料够不着 0.75，
+  // 实测 82 条全被 0.75 拦下）；召回次数两项仍取上游默认。取消注释即覆盖。
   //
   // 顶层而非 dreaming.promotion：mergeOptions 只深合并一层，嵌两层会让部分
   // 配置整体覆盖掉默认的其余字段。
   "promotion": {
     "enabled": true
-    // "minScore": 0.75,
+    // "minScore": 0.5,
     // "minRecallCount": 3,
     // "minUniqueQueries": 3,
     // "limit": 10,

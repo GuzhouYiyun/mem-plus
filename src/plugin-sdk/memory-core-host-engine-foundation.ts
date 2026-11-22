@@ -2,26 +2,7 @@
  * Public SDK foundation surface for memory host engine config, paths, and shared helpers.
  */
 
-export { isPathInside } from "../../packages/memory-host-sdk/src/host/fs-utils.js";
-export {
-  resolveAgentContextLimits,
-  resolveAgentDir,
-  resolveAgentWorkspaceDir,
-} from "../agents/agent-scope.js";
-export {
-  resolveMemorySearchConfig,
-  resolveMemorySearchSyncConfig,
-} from "../agents/memory-search.js";
-export type { ResolvedMemorySearchConfig } from "../agents/memory-search.js";
-export type { OpenClawConfig } from "../config/config.js";
-export { resolveStateDir } from "../config/paths.js";
-export { resolveSessionTranscriptsDirForAgent } from "../config/sessions/paths.js";
-
-export type { MemorySearchConfig } from "../config/types.tools.js";
-export { root } from "../infra/fs-safe.js";
-export { createSubsystemLogger } from "../logging/subsystem.js";
-
-export { onInternalSessionTranscriptUpdate } from "../sessions/transcript-events.js";
-export { resolveGlobalSingleton } from "../shared/global-singleton.js";
-
-export { resolveUserPath, truncateUtf16Safe } from "../utils.js";
+// Port seam: ingestion only needs upstream's surrogate-safe truncation. utils.ts
+// re-exports this exact leaf; its host config and process exports are unnecessary
+// for memory-chain.md §§1, 3. See docs/port-plan.md.
+export { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";

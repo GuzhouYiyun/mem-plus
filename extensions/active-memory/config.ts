@@ -5,6 +5,7 @@ import {
   parseStrictPositiveInteger,
   resolveIntegerOption,
 } from "openclaw/plugin-sdk/number-runtime";
+// Port: docs/memory-chain.md §5; the SDK facade exposes only the original host types.
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import {
   asOptionalRecord,

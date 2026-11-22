@@ -148,6 +148,8 @@ export type ApplyShortTermPromotionsOptions = {
   maxPriorEntryLossFraction?: number;
   consolidation?: {
     subagent?: import("./dreaming-narrative.js").DreamingCompletion;
+    /** mem-plus: require scene-backed conclusions; failed curation stays pending. */
+    requireDistillation?: boolean;
     model?: string;
     logger: {
       info: (message: string) => void;
@@ -170,7 +172,8 @@ export type PromotionRejectionCategory =
   | "source rehydration"
   | "source changed"
   | "memory budget"
-  | "candidate changed";
+  | "candidate changed"
+  | "distillation";
 
 export type ApplyShortTermPromotionsResult = {
   memoryPath: string;

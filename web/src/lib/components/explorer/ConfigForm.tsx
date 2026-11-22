@@ -603,24 +603,28 @@ function FieldRow({
     field.kind === "directory"
       ? dirDisplay(field, value, resolvedPaths) === ""
       : effective === field.defaultValue;
+  const isModelDir = field.key === "model.dir";
 
   return (
     <div className="grid gap-1.5 sm:grid-cols-[minmax(0,15rem)_minmax(0,1fr)] sm:items-start sm:gap-4">
       {/* Label and badge on one line, key underneath. Run inline they collided:
           `model.embedPath` is longer than the label column, so the key
           wrapped mid-identifier and the row read as noise. */}
-      <div className="min-w-0 space-y-0.5">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <label className="text-sm font-medium" htmlFor={`cfg-${field.key}`}>
-            {field.label}
-          </label>
-          {isDefault ? (
-            <Badge variant="outline" className="text-xs text-muted-foreground">
-              {t("cfg-default")}
-            </Badge>
-          ) : null}
+      <div className={cn("min-w-0", isModelDir && "flex flex-wrap items-center justify-between gap-2")}>
+        <div className="min-w-0 space-y-0.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <label className="text-sm font-medium" htmlFor={`cfg-${field.key}`}>
+              {field.label}
+            </label>
+            {isDefault ? (
+              <Badge variant="outline" className="text-xs text-muted-foreground">
+                {t("cfg-default")}
+              </Badge>
+            ) : null}
+          </div>
+          <code className="block truncate text-xs text-muted-foreground/70">{field.key}</code>
         </div>
-        <code className="block truncate text-xs text-muted-foreground/70">{field.key}</code>
+        {isModelDir ? <DirectoryPickerButton disabled={disabled} onChange={onChange} /> : null}
       </div>
 
       <div className="min-w-0 space-y-1.5">
@@ -684,6 +688,27 @@ function resolvedDirPath(field: ConfigField, resolvedPaths: { modelDir: string; 
 function dirDisplay(field: ConfigField, value: unknown, resolvedPaths: { modelDir: string; webDir: string; wikiDir: string } | null): string {
   const current = typeof value === "string" ? value : "";
   return current || resolvedDirPath(field, resolvedPaths) || "";
+}
+
+function DirectoryPickerButton({ disabled, onChange }: {
+  disabled: boolean;
+  onChange: (path: string) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <Button
+      type="button"
+      size="sm"
+      variant="outline"
+      disabled={disabled}
+      onClick={async () => {
+        const result = await fetchAPI<{ path: string }>("/api/pick-directory", { method: "POST" });
+        if (result.success && result.data?.path) onChange(result.data.path);
+      }}
+    >
+      {t("cfg-pick-dir")}
+    </Button>
+  );
 }
 
 function Control({
@@ -815,27 +840,21 @@ function Control({
     // "leave blank for default" hint -- the path belongs in the box, as if the
     // person typed it.
     const display = dirDisplay(field, value, resolvedPaths);
-    return (
+    const isModelDir = field.key === "model.dir";
+    const input = (
+      <Input
+        id={id}
+        disabled={disabled}
+        className={isModelDir ? "flex-1" : "sm:max-w-md"}
+        title={isModelDir ? display : undefined}
+        value={display}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    );
+    return isModelDir ? input : (
       <div className="flex w-full items-center gap-2">
-        <Input
-          id={id}
-          disabled={disabled}
-          className="sm:max-w-md"
-          value={display}
-          onChange={(event) => onChange(event.target.value)}
-        />
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={disabled}
-          onClick={async () => {
-            const result = await fetchAPI<{ path: string }>("/api/pick-directory", { method: "POST" });
-            if (result.success && result.data?.path) onChange(result.data.path);
-          }}
-        >
-          {t("cfg-pick-dir")}
-        </Button>
+        {input}
+        <DirectoryPickerButton disabled={disabled} onChange={onChange} />
       </div>
     );
   }

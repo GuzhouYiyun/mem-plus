@@ -629,6 +629,7 @@ export function searchText(params: {
     return rowsToHits(params.db, rows).map((hit) => ({
       ...hit,
       score: bm25RankToScore(hit.score),
+      textScore: bm25RankToScore(hit.score),
     }));
   } catch (error) {
     // Never swallowed. A broken query that reports "no matches" is the worst
@@ -1063,13 +1064,13 @@ export function searchVector(params: {
   // `decodeMemoryEmbedding` returns `[]` for a blob whose length is not a multiple of 8, and
   // `cosineSimilarity` on an empty vector is 0 -- so a corrupt row drops out on the score
   // filter below rather than reaching the model as a hit.
-  const scored = rowsToHits(params.db, rows).map((hit, index) => ({
-    ...hit,
-    score: cosineSimilarity(
+  const scored = rowsToHits(params.db, rows).map((hit, index) => {
+    const score = cosineSimilarity(
       params.query as number[],
       decodeMemoryEmbedding(rows[index]!["embedding"] as Uint8Array),
-    ),
-  }));
+    );
+    return { ...hit, score, vectorScore: score };
+  });
   return scored
     .filter((hit) => Number.isFinite(hit.score))
     // Negative cosine is possible for unrelated text; there is nothing to rank
@@ -1152,7 +1153,9 @@ export async function fuseRankings(params: {
   text: readonly SearchHit[];
   vector: readonly SearchHit[];
   limit: number;
-  currentProject?: string;
+  /** Canonical repository keys, never the memory directory slug (§5 project scoping). */
+  activeProjectKeys?: readonly string[];
+  memorySourceMtimes?: ReadonlyMap<string, number | undefined>;
   /**
    * Override for the temporal-decay half-life (companion-plan Phase 3 item 2,
    * `search.halfLifeDays` in config). Absent means upstream's 30 days
@@ -1191,6 +1194,8 @@ export async function fuseRankings(params: {
       // was annotated-and-never-active: dropped fail-closed, which hides a memory
       // permanently rather than merely scoping it.
       projectKey: hit.projectKey,
+      importance: hit.importance,
+      triggers: hit.triggers,
       textScore: hit.score,
       ...(hit.provenance ? { provenance: hit.provenance } : {}),
     });
@@ -1205,6 +1210,8 @@ export async function fuseRankings(params: {
       source: hit.source,
       snippet: hit.snippet,
       projectKey: hit.projectKey,
+      importance: hit.importance,
+      triggers: hit.triggers,
       vectorScore: hit.score,
       ...(hit.provenance ? { provenance: hit.provenance } : {}),
     });
@@ -1223,7 +1230,10 @@ export async function fuseRankings(params: {
     mmr: { enabled: true, lambda: RANKING.mmrLambda },
     // The current project ranks above other projects (x1.15) and below nothing
     // (x0.9). Cross-project search stays the default because the index is shared.
-    activeProjectKeys: params.currentProject ? [params.currentProject] : undefined,
+    activeProjectKeys: params.activeProjectKeys,
+    // Chain §5.1b: dated notes use their filename; other non-evergreen memory
+    // artifacts use indexed mtimes. Never resolve relative paths against the repo.
+    memorySourceMtimes: params.memorySourceMtimes,
     nowMs: params.nowMs,
   });
   const selected = selectHybridSearchResults({
@@ -1236,7 +1246,9 @@ export async function fuseRankings(params: {
   return selected.flatMap((entry) => {
     const hit = byRange.get(rangeKey(entry));
     if (!hit) return [];
-    return [{ ...hit, score: entry.score }];
+    // The generic fusion widens source to string; the range lookup already
+    // matched this exact source. Keep the host's closed MemorySource type.
+    return [{ ...hit, ...entry, source: hit.source }];
   });
 }
 
@@ -1247,6 +1259,8 @@ export function search(params: {
   filters: SearchFilters;
   limit: number;
   currentProject?: string;
+  /** Separate from currentProject, which only selects the on-disk directory. */
+  activeProjectKeys?: readonly string[];
   /** Required for `vector` and `hybrid`; omitted for `text`. */
   queryVector?: readonly number[];
   /**
@@ -1291,7 +1305,12 @@ export function search(params: {
     text,
     vector,
     limit: params.limit,
-    currentProject: params.currentProject,
+    activeProjectKeys: params.activeProjectKeys,
+    memorySourceMtimes: new Map(
+      (params.db.prepare("SELECT path, mtime FROM memory_index_sources WHERE source = 'memory'")
+        .all() as { path: string; mtime: number }[])
+        .map((row) => [row.path, row.mtime]),
+    ),
     halfLifeDays: params.halfLifeDays,
     nowMs: params.nowMs,
   });

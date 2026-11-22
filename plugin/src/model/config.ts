@@ -492,6 +492,8 @@ export type ServiceConfig = {
    * nightly，见 server.mjs applyLatestNightly 与 index.ts 的启动对齐）。
    */
   readonly autoPrepareRuntime: boolean;
+  /** LM 式自动回收：每家族保留五个最近使用版本，下载解压完成后清理。 */
+  readonly autoDeleteRuntime: boolean;
   /**
    * 电池上暂停嵌入（默认开，机主 2026-11-08 拍板：电池=不跑 bge）。
    *
@@ -526,6 +528,7 @@ export function readServiceConfig(options: unknown): ServiceConfig {
     startTimeoutMs: readNumber(nested["startTimeoutMs"], 30_000, 1_000, 300_000),
     runtimeVariant: readRuntimeVariant(nested["runtimeVariant"]) ?? "vulkan",
     autoPrepareRuntime: nested["autoPrepareRuntime"] !== false,
+    autoDeleteRuntime: nested["autoDeleteRuntime"] !== false,
     // 缺省即开：显式 false 才关（与 autostart 同形）。
     pauseOnBattery: nested["pauseOnBattery"] !== false,
   };
@@ -540,6 +543,7 @@ export function readServiceConfig(options: unknown): ServiceConfig {
  */
 export function readRuntimeSpawnFlags(captured: ServiceConfig): {
   autoPrepareRuntime: boolean;
+  autoDeleteRuntime: boolean;
   runtimeVariant: RuntimeVariant;
 } {
   try {
@@ -554,11 +558,14 @@ export function readRuntimeSpawnFlags(captured: ServiceConfig): {
         nested["autoPrepareRuntime"] === undefined
           ? captured.autoPrepareRuntime
           : nested["autoPrepareRuntime"] !== false,
+      autoDeleteRuntime: nested["autoDeleteRuntime"] === undefined
+        ? captured.autoDeleteRuntime : nested["autoDeleteRuntime"] !== false,
       runtimeVariant: readRuntimeVariant(nested["runtimeVariant"]) ?? captured.runtimeVariant,
     };
   } catch {
     return {
       autoPrepareRuntime: captured.autoPrepareRuntime,
+      autoDeleteRuntime: captured.autoDeleteRuntime,
       runtimeVariant: captured.runtimeVariant,
     };
   }

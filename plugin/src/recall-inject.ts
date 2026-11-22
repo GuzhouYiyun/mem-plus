@@ -34,6 +34,7 @@ import type { RecallPushLane } from "./recall-push.js";
 import { asSessionMessage, type PluginContext, type SessionMessageView } from "./opencode.js";
 import { activeProjectKeys, prepareActiveProjectKey } from "./project-key.js";
 import { noteDeepRecall } from "./recall-taint.js";
+import { projectSlug } from "./paths.js";
 
 /** OpenCode's `SystemPart` text shape, as the hook's `system` array accepts it. */
 type TextSystemPart = { readonly type: "text"; readonly text: string };
@@ -128,7 +129,7 @@ export async function installMemoryInjection(params: {
         db: params.db,
         message,
         activeProjectKeys,
-        currentProject: activeProjectKeys[0],
+        currentProject: projectSlug(params.workspaceDir),
         signal: undefined,
         onError: (why) => params.log("trigger recall query failed", why),
       });

@@ -177,7 +177,8 @@ export default Plugin.define({
         runtimeAlignStarted = true;
         const align = spawn(
           process.execPath.startsWith("node") ? process.execPath : "node",
-          [...nodeSystemCaArgs(), alignEntry, "--variant", serviceConfig.runtimeVariant, "--ensure"],
+          [...nodeSystemCaArgs(), alignEntry, "--variant", serviceConfig.runtimeVariant, "--ensure",
+            ...(serviceConfig.autoDeleteRuntime ? [] : ["--no-auto-delete"])],
           { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
         );
         const relayAlign = (chunk: Buffer) => {
@@ -319,6 +320,7 @@ export default Plugin.define({
         model: modelConfig.embedderId,
         options,
         log,
+        readSession: (sessionID, signal) => ctx.session.context({ sessionID }, { signal }),
       });
 
       // openclaw embeds inside its reindex (`manager-index-preparation.ts:79`);

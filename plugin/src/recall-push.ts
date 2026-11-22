@@ -239,7 +239,7 @@ export function createRecallPushLane(params: {
           mode: "hybrid",
           filters: {},
           limit: Math.max(cfg.maxItems * CANDIDATE_MULTIPLIER, 8),
-          currentProject: activeProjectKeys[0],
+          activeProjectKeys,
           queryVector: vector,
           model: params.model,
           halfLifeDays: readSearchConfig(params.options).halfLifeDays,

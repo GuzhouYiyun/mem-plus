@@ -16,13 +16,30 @@
 //   top-level `promotion` object gets per-leaf merging, like `model` and `web`.
 //
 // WHERE THE DEFAULTS COME FROM
-//   The thresholds are imported from openclaw's own module rather than restated, so
-//   there is one definition of each.
+//   The recall/unique-query thresholds are imported from openclaw's own module rather
+//   than restated, so there is one definition of each. `minScore` is mem-plus's own --
+//   see MEM_PLUS_PROMOTION_MIN_SCORE below for why it no longer matches openclaw.
 import {
   DEFAULT_MEMORY_DEEP_DREAMING_MIN_RECALL_COUNT,
-  DEFAULT_MEMORY_DEEP_DREAMING_MIN_SCORE,
   DEFAULT_MEMORY_DEEP_DREAMING_MIN_UNIQUE_QUERIES,
 } from "openclaw/plugin-sdk/memory-core-host-status";
+
+// DIVERGENCE from docs/memory-chain.md §3: that section records openclaw's gate
+// `score >= 0.75`; mem-plus's own default is 0.5. Measured on the live store (82 entries,
+// probe driving the real rankShortTermPromotionCandidates): 82/82 fail `score >= 0.75`
+// alone -- the count gates are not what blocks them -- and `promotion: applied` has never
+// run in the log, so the curated tier stays empty. At 0.5 seven candidates pass: two
+// genuine outcomes (0.724, 0.597) plus session headers and one dreaming-staged residue,
+// which the semantic-reward veto and apply-side eligibility still filter. Upstream keeps
+// 0.75 and fixed the same symptom by raising phase caps (openclaw#64068, already vendored
+// here); that fix assumes entries recur often enough for recency to stay high, which a
+// 14-day half-life denies entries this corpus only touches occasionally.
+//
+// The industry shape backs a lower absolute lock: RecMem gates consolidation on recurrence
+// count (that part stays -- minRecallCount/minUniqueQueries are both still 3), while
+// Generative Agents and mem0 have no absolute promotion score at all. The knob remains
+// open: config `promotion.minScore` overrides this.
+const MEM_PLUS_PROMOTION_MIN_SCORE = 0.5;
 
 /** What `rankShortTermPromotionCandidates` uses when `limit` is not finite: every candidate. */
 const UNLIMITED = Number.POSITIVE_INFINITY;
@@ -35,7 +52,7 @@ const NO_AGE_LIMIT = -1;
  */
 export type PromotionConfig = {
   readonly enabled: boolean;
-  /** Composite score a candidate must reach. openclaw's default is 0.75. */
+  /** Composite score a candidate must reach. mem-plus's default is 0.5; openclaw's is 0.75. */
   readonly minScore: number;
   /** How many times an entry must have been recalled. openclaw's default is 3. */
   readonly minRecallCount: number;
@@ -62,7 +79,7 @@ export function readPromotionConfig(options: unknown): PromotionConfig {
 
   return {
     enabled: section["enabled"] !== false,
-    minScore: num(section["minScore"], DEFAULT_MEMORY_DEEP_DREAMING_MIN_SCORE),
+    minScore: num(section["minScore"], MEM_PLUS_PROMOTION_MIN_SCORE),
     minRecallCount: num(section["minRecallCount"], DEFAULT_MEMORY_DEEP_DREAMING_MIN_RECALL_COUNT),
     minUniqueQueries: num(
       section["minUniqueQueries"],

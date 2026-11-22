@@ -43,6 +43,7 @@ import process from "node:process";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import { RuntimeRetention } from "./runtime-retention.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(HERE, "..");
@@ -205,6 +206,7 @@ function readArgs(argv) {
     forcePrepare: false,
     // 准备模式：ensure 完直接退出，不校验 GPU、不拉子进程、不监听。
     ensureOnly: false,
+    autoDelete: true,
   };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
@@ -216,6 +218,7 @@ function readArgs(argv) {
       case "--ensure": args.ensureOnly = true; args.forcePrepare = true; break; // 无值开关
       case "--force-prepare": args.forcePrepare = true; break;
       case "--no-auto-prepare": args.autoPrepare = false; break;
+      case "--no-auto-delete": args.autoDelete = false; break;
       // 引擎变体（Runtime 页所选）。未知值退回 vulkan 并记日志：错拼的变体
       // 必须落在能跑的默认上，而不是拒绝启动整个记忆服务。
       case "--variant":
@@ -426,12 +429,14 @@ async function applyLatestNightly() {
 }
 
 /**
+ * 下述旧目录清理说明保留作历史依据；目录淘汰现由 RuntimeRetention 按 LM
+ * 的五版本 MRU 规则执行，在解压完成或正常启动选定可运行目录后触发。本函数只清当前家族 ZIP。
  * LM「扩展包」语义的收尾清理（机主 2026-11-05 拍板按 LM 的定义改）：zip 是
  * 暂存品不是公民——目录解压落位后 zip 没有任何消费者，整族的
- * `llama-b*-bin-win-<fam>-x64.zip`（**含当前 tag**）连同同家族的其他 tag
- * 目录（`llama-b*-win-<fam>-x64`）一起删。保留的只有：正在用的当前 tag
- * 目录、其他变体家族（用户可能切回去）、不带 tag 的 cudart 共享包（跨 tag
- * 复用，删了每次 nightly 更新都要重下 423 MB——它是缓存，不是暂存品）。
+ * `llama-b*-bin-win-<fam>-x64.zip`（**含当前 tag，仅当前家族**）一起删；
+ * 当前家族的其他 tag 目录（`llama-b*-win-<fam>-x64`）也删。保留正在用的
+ * 当前 tag 目录、其他变体目录（用户可能切回去）、不带 tag 的 cudart 共享包
+ * （跨 tag 复用，删了每次 nightly 更新都要重下 423 MB——它是缓存，不是暂存品）。
  * zip 删掉的代价 = 目录半截损坏时没有本地重解的自愈，改走重下载；这正是
  * LM 自己的行为（pack 装完即弃，修复 = 重新下载）。被运行中的 llama-server
  * 锁住就跳过记日志——best-effort，下次对齐再清，绝不让清理弄崩准备流程。
@@ -440,9 +445,7 @@ function sweepRuntimeOrphans(dir) {
   const runtimeRoot = path.dirname(dir);
   const family = releaseVariantString(config.variant);
   const keep = new Set([path.basename(dir)]);
-  // 孤儿两类、两个正则：目录 `llama-b<tag>-win-<family>-x64`，zip
-  // `llama-b<tag>-bin-win-<family>-x64.zip`。isDir 决定按哪条式子匹配。
-  const dirRe = new RegExp(`^llama-b\\d+-win-${family.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-x64$`);
+  // 目录与 ZIP 只清当前家族，避免删掉其他变体并行准备时尚未解压的包。
   const zipRe = new RegExp(`^llama-b\\d+-bin-win-${family.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-x64\\.zip$`);
   let entries;
   try {
@@ -461,7 +464,7 @@ function sweepRuntimeOrphans(dir) {
     } catch {
       continue; // 扫的刹那被删了，正合我意
     }
-    if (!(isDir ? dirRe : zipRe).test(entry)) continue;
+    if (isDir || !zipRe.test(entry)) continue;
     try {
       rmSync(full, { recursive: true, force: true });
       removed += 1;
@@ -469,7 +472,7 @@ function sweepRuntimeOrphans(dir) {
       log(`runtime sweep skip ${entry}: ${error.message}`);
     }
   }
-  if (removed > 0) log(`runtime sweep: removed ${removed} orphan(s) of ${family}`);
+  if (removed > 0) log(`runtime sweep: removed ${removed} orphan runtime item(s)`);
 }
 
 /**
@@ -503,12 +506,42 @@ function findInstalledVariantDir(pinnedDir) {
   return best && path.basename(best) !== path.basename(pinnedDir) ? best : null;
 }
 
+let runtimeRetention;
+
 async function ensureRuntime() {
+  runtimeRetention = new RuntimeRetention(path.join(stateRoot(), "runtime"), releaseVariantString(config.variant), log);
+  return runtimeRetention.locked(async () => {
+    const dir = await ensureRuntimeLocked();
+    // LM records engine preferences. The adapter records the resolved runnable
+    // selection, including offline fallback. Downloading alone is not usage.
+    runtimeRetention = new RuntimeRetention(path.dirname(dir), releaseVariantString(config.variant), log);
+    if (config.autoDelete && !config.ensureOnly) {
+      try {
+        // LM runs auto-deletion after a post-download action. A previously
+        // installed runtime can enter through the fast path, so run the same
+        // family sweep here after resolving the runnable directory.
+        runtimeRetention.sweep(dir);
+      } catch (error) { log(`runtime retention skipped: ${error.message}`); }
+    }
+    if (!config.ensureOnly) {
+      const release = runtimeRetention.protect(dir);
+      process.once("exit", release);
+      try { runtimeRetention.recordUse(dir); }
+      catch (error) { log(`runtime usage record skipped: ${error.message}`); }
+    }
+    return dir;
+  });
+}
+
+async function ensureRuntimeLocked() {
   let dir = runtimeDir();
   const exe = path.join(dir, "llama-server.exe");
   // 服务正常启动的离线快路径：exe 在位 = 直接用，零网络动作。
   //（--ensure 等准备动作不走这里，它们存在的意义就是对齐最新。）
-  if (!config.ensureOnly && existsSync(exe)) return dir;
+  if (!config.ensureOnly && existsSync(exe)) {
+    sweepRuntimeOrphans(dir);
+    return dir;
+  }
 
   // cuda 先过 NVIDIA 门，再谈任何网络/写盘动作（见 assertNvidiaForCuda）。
   if (config.variant === "cuda") assertNvidiaForCuda();
@@ -532,12 +565,13 @@ async function ensureRuntime() {
   // LM 语义（机主 2026-11-05 拍板：「已装」与「装的是钉死版」是两个维度）：
   // 钉死版没在位、家族却有能跑的旧版 = 正常启动直接用它。不为一次 tag 漂移
   // 卡死服务、也不让半夜的启动被迫下载 24 MB——换最新是准备动作（--ensure /
-  // 网页更新）的职责，启动对齐稍后自己把新版带来。回退目录不做 sweep：它
-  // 自己就是用中的那个。
+  // 网页更新）的职责，启动对齐稍后自己把新版带来。清理以回退目录为 keep，
+  // 保留正在运行的目录，同时清掉旧 tag 与一次性 zip。
   if (!config.ensureOnly && !config.forcePrepare) {
     const fallback = findInstalledVariantDir(dir);
     if (fallback) {
       log(`runtime: ${path.basename(dir)} not installed, running installed ${path.basename(fallback)}`);
+      sweepRuntimeOrphans(fallback);
       return fallback;
     }
   }
@@ -619,6 +653,29 @@ async function ensureRuntime() {
   renameSync(tmp, dir);
   log(`runtime ready: ${dir}`);
   sweepRuntimeOrphans(dir);
+  if (config.autoDelete) {
+    try {
+      const retention = new RuntimeRetention(runtimeRoot, releaseVariantString(config.variant), log);
+      // Legacy backend tags can describe the manifest rather than the fallback
+      // directory. Protect that whole family until the old service exits.
+      const protectedNames = [];
+      let legacyService = false;
+      await Promise.all(Array.from({ length: MAX_PORT_TRIES }, async (_, i) => {
+        const response = await Promise.race([
+          httpGet(`http://127.0.0.1:${config.port + i}/health`, 500),
+          new Promise((resolve) => setTimeout(() => resolve(null), 700)),
+        ]);
+        if (!response || response.status !== 200) return;
+        let health;
+        try { health = JSON.parse(response.body); } catch { return; }
+        if (health.service !== "mem-plus" || health.variant !== config.variant) return;
+        if (typeof health.runtimeDir === "string") protectedNames.push(path.basename(health.runtimeDir));
+        else legacyService = true;
+      }));
+      if (legacyService) log("runtime retention postponed: legacy service has no version lease");
+      else retention.sweep(dir, protectedNames);
+    } catch (error) { log(`runtime retention skipped: ${error.message}`); }
+  }
   return dir;
 }
 
@@ -889,6 +946,12 @@ async function startChild(dir) {
     windowsHide: true,
   });
   state.child = child;
+  child.once("spawn", () => {
+    try {
+      const release = runtimeRetention.protect(dir, child.pid);
+      child.once("exit", release);
+    } catch (error) { log(`runtime child lease failed: ${error.message}`); }
+  });
 
   const NOISE = /model has unused tensor|ignoring wrong number of dims|llama_model_loader: n_\w+ = \d+|security: no API key/u;
   const relay = (stream, label) => {
@@ -1015,6 +1078,7 @@ const server = createServer((req, res) => {
       ok: true,
       service: "mem-plus",
       variant: config.variant,
+      runtimeDir: runtimeDirPath,
       port: server.address()?.port ?? null,
       backend: state.backend,
       loaded: { embed: state.modelReady },

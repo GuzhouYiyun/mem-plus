@@ -17,17 +17,9 @@ export class RequestScopedSubagentRuntimeError extends Error {
 }
 
 export {
-  collectErrorGraphCandidates,
   extractErrorCode,
   formatErrorMessage,
-  formatUncaughtError,
   readErrorName,
-  toErrorObject,
 } from "../infra/errors.js";
-export { attachErrorDiagnostic, formatErrorMessageForDisplay } from "../infra/error-diagnostics.js";
-export {
-  coerceErrorMessage,
-  toStringifiedError,
-} from "../../packages/normalization-core/src/error-coercion.js";
-export { PlatformMessageNotDispatchedError } from "../infra/outbound/deliver-types.js";
-export { isApprovalNotFoundError } from "../infra/approval-errors.ts";
+// Port: docs/memory-chain.md §3. Dreaming uses the original error class and
+// readers above; outbound delivery and approval errors belong to the host.

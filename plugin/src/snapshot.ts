@@ -148,11 +148,15 @@ export function renderSessionSnapshot(params: {
   })) {
     const message: SessionMessageView = asSessionMessage(raw);
     const created = iso(message.time?.created);
+    // Chain §2/§8: preserve the real host ID for source inspection. Older snapshots
+    // without this marker can only be matched by an unambiguous timestamp + role.
+    const messageMarker = typeof message.id === "string" && /^[A-Za-z0-9_-]{1,160}$/u.test(message.id)
+      ? [`<!-- mem-plus-message:${message.id} -->`] : [];
     if (message.type === "user") {
       const text = (message.text ?? "").trim();
       if (text.length === 0) continue;
       turns += 1;
-      lines.push(`## ${created} · user`, "", block(text), "");
+      lines.push(`## ${created} · user`, ...messageMarker, "", block(text), "");
       const files = message.files ?? [];
       if (files.length > 0) {
         lines.push(`<details><summary>${files.length} attachment(s)</summary>`, "");
@@ -171,7 +175,7 @@ export function renderSessionSnapshot(params: {
     const tools = parts.filter((part) => part?.type === "tool");
     if (prose.length === 0 && tools.length === 0) continue;
 
-    lines.push(`## ${created} · assistant`, "");
+    lines.push(`## ${created} · assistant`, ...messageMarker, "");
     if (prose.length > 0) lines.push(block(prose.join("\n\n")), "");
     for (const tool of tools) lines.push(...renderToolPart(tool, ""));
   }

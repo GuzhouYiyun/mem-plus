@@ -39,6 +39,20 @@ export function scrubMemoryContent(params: {
   let removedEntries = 0;
   let removedLines = 0;
   for (let index = 0; index < lines.length; index += 1) {
+    // L2 review scenes can combine several sources. Forgetting any contributor
+    // removes the entire derived scene, even when another source still exists.
+    const scene = /^<!-- mem-plus-scene:(.*?) -->\r?$/u.exec(lines[index] ?? "");
+    if (scene) {
+      let keys: string[];
+      try { keys = scene[1]!.split(" ").map(key => decodeURIComponent(key)); }
+      catch { keys = []; }
+      if (keys.some(key => params.entryKeys.has(key) || referencesSession(key, params.agentId, params.sessionIds))) {
+        lines.splice(index, 2);
+        removedEntries += 1;
+        index -= 1;
+        continue;
+      }
+    }
     const markerKey = PROMOTION_MARKER.exec(lines[index] ?? "")?.[1]?.trim();
     if (markerKey && params.entryKeys.has(markerKey)) {
       const start = index > 0 && LINEAGE_MARKER.test(lines[index - 1] ?? "") ? index - 1 : index;

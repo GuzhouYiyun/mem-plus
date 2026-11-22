@@ -23,6 +23,7 @@ import { spawn } from "node:child_process";
 import { isBatteryPaused } from "./model/power.js";
 import {
   effectiveRuntimeDirPath,
+  readRuntimeSpawnFlags,
   resolveRuntimeFile,
   runtimeCudartZipPath,
   runtimeDirPath,
@@ -153,7 +154,8 @@ export function createRuntimeActions(params: RuntimeActionsParams): RuntimeApi |
       // 日志转进 mem-plus.log，进度由 preparing 集合驱动页面灯。
       const child = spawn(
         process.execPath.startsWith("node") ? process.execPath : "node",
-        [...nodeSystemCaArgs(), entry, "--variant", variant, "--ensure"],
+        [...nodeSystemCaArgs(), entry, "--variant", variant, "--ensure",
+          ...(readRuntimeSpawnFlags(serviceConfig).autoDeleteRuntime ? [] : ["--no-auto-delete"])],
         { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
       );
       preparingVariants.add(variant);

@@ -144,6 +144,10 @@ const stale = [];
 if (existsSync(path.join(targetDir, "plugin-sdk"))) {
   const live = new Set(sources.map((s) => `${s.alias}.ts`));
   for (const entry of readdirSync(path.join(targetDir, "plugin-sdk"), { withFileTypes: true })) {
+    if (entry.isFile() && entry.name.endsWith(".ts") && !live.has(entry.name)) {
+      stale.push(entry.name);
+      if (!checkOnly) rmSync(path.join(targetDir, "plugin-sdk", entry.name), { force: true });
+    }
     if (!entry.isDirectory()) continue;
     const dir = path.join(targetDir, "plugin-sdk", entry.name);
     for (const child of readdirSync(dir, { withFileTypes: true })) {

@@ -96,6 +96,9 @@ export async function runPromotionRound(params: {
       ...thresholds,
       ...(params.nowMs === undefined ? {} : { nowMs: params.nowMs }),
       consolidation: {
+        // Chain §3/§6/§11: failed curation must not copy raw capture wrappers
+        // into MEMORY.md. Candidates stay in the source/recall store for retry.
+        requireDistillation: true,
         ...(params.subagent ? { subagent: params.subagent } : {}),
         logger: {
           info: (message: string) => params.log(`promotion: ${message}`),

@@ -214,12 +214,22 @@ export async function loadBootstrapContextFiles(
     const fullPath = path.join(dir, name);
     const content = await readContextFile(fullPath);
     if (content === undefined) continue; // absent, unreadable, or a directory: nothing to inject
-    const truncated =
-      content.length > MAX_CHARS_PER_FILE
-        ? name === "MEMORY.md" || name === "USER.md"
-          ? fitCuratedToBudget(name, content, log ?? (() => {}))
-          : content.slice(0, MAX_CHARS_PER_FILE)
+    // Superseded preferences remain on disk as provenance history, but must not
+    // continue steering the model. Keep history searchable and auditable while
+    // excluding stale policy lines from automatic USER.md injection.
+    const injectable =
+      name === "USER.md"
+        ? content
+            .split(/\r?\n/)
+            .filter((line) => !/\[superseded\]/i.test(line))
+            .join("\n")
         : content;
+    const truncated =
+      injectable.length > MAX_CHARS_PER_FILE
+        ? name === "MEMORY.md" || name === "USER.md"
+          ? fitCuratedToBudget(name, injectable, log ?? (() => {}))
+          : injectable.slice(0, MAX_CHARS_PER_FILE)
+        : injectable;
     if (truncated.length === 0) continue;
     remainingTotal -= truncated.length;
     result.push({ name, path: fullPath, content: truncated });

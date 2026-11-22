@@ -1,4 +1,5 @@
 import { jsonResult } from "openclaw/plugin-sdk/memory-core-host-runtime-core";
+// Port: docs/memory-chain.md §7; only the original tool type is needed from the host.
 import type { AnyAgentTool } from "openclaw/plugin-sdk/plugin-entry";
 import {
   cancelStandingIntent,

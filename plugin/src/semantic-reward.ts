@@ -148,6 +148,13 @@ export async function applySemanticRewardGate<T extends RewardCandidate>(params:
   const keep = offered.filter(
     (candidate) => (scores.get(candidate.key) ?? MIN_RELEVANCE) >= MIN_RELEVANCE,
   );
+  // Scores are the only evidence for or against MIN_RELEVANCE itself; without this line
+  // the log says "kept 0/1" and nothing about how far from the line the model put it.
+  params.log(
+    `promotion: semantic reward scores: ${offered
+      .map((candidate) => `${candidate.key}=${(scores.get(candidate.key) ?? MIN_RELEVANCE).toFixed(3)}`)
+      .join(", ")}`,
+  );
   const rest = params.candidates.slice(REWARD_CANDIDATE_LIMIT);
   return {
     keep: [...keep, ...rest],

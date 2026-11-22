@@ -51,7 +51,7 @@ const EXTRACT_TIMEOUT_MS = 45_000;
  * 600 is a task description, not a profile utterance.
  */
 const PREFERENCE_GATE =
-  /我(?:更)?(?:喜欢|偏好|习惯|倾向|希望|想要|讨厌|不喜欢|不太想|以后)|以后(?:都|就|请|别|不再)|从(?:现|今)以?后起?|再也别|别再|不要再|不再用|请(?:记住|直接|以后|保持)|记住[：:,，]?(?:我|以后)|用[^\s，。,.]{1,20}(?:别|不用|不要|而非|而不是)|别用|(?:prefer|would rather|I like|I hate|from now on|always use|never use|don't use|stop using|remember (?:to|that|I)|my (?:name|shell|editor|browser|package manager|default)\b)/iu;
+  /我(?:更)?(?:喜欢|偏好|习惯|倾向|希望|想要|讨厌|不喜欢|不太想|以后)|以后(?:都|就|请|改用|换用|使用|别|不再)|从(?:现|今)以?后起?|再也别|别再|不要再|不再用|请(?:记住|直接|以后|保持)|记住[：:,，]?(?:我|以后)|用[^\s，。,.]{1,20}(?:别|不用|不要|而非|而不是)|别用|(?:prefer|would rather|I like|I hate|from now on|always use|never use|don't use|stop using|remember (?:to|that|I)|my (?:name|shell|editor|browser|package manager|default)\b)/iu;
 
 function gatePasses(text: string): boolean {
   const trimmed = text.trim();

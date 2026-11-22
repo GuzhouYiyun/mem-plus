@@ -155,7 +155,6 @@
       "@openclaw/markdown-core": ["./packages/markdown-core/src/index.ts"],
       "@openclaw/markdown-core/code-spans": ["./packages/markdown-core/src/code-spans.ts"],
       "@openclaw/markdown-core/fences": ["./packages/markdown-core/src/fences.ts"],
-      "@openclaw/markdown-core/frontmatter": ["./packages/markdown-core/src/frontmatter.ts"],
       "@openclaw/markdown-core/ir": ["./packages/markdown-core/src/ir.ts"],
       "@openclaw/markdown-core/render": ["./packages/markdown-core/src/render.ts"],
       "@openclaw/markdown-core/render-aware-chunking": [
@@ -184,7 +183,6 @@
         "./packages/normalization-core/src/error-coercion.ts"
       ],
       "@openclaw/normalization-core/expect": ["./packages/normalization-core/src/expect.ts"],
-      "@openclaw/normalization-core/grapheme": ["./packages/normalization-core/src/grapheme.ts"],
       "@openclaw/normalization-core/json-coercion": [
         "./packages/normalization-core/src/json-coercion.ts"
       ],

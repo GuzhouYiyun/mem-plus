@@ -110,6 +110,9 @@ export function AppSidebar({
             <span className="truncate text-[13px] font-semibold tracking-wide text-sidebar-foreground">
               {brand}
             </span>
+            <span className="shrink-0 text-[10px] font-normal tracking-normal text-sidebar-foreground/45">
+              v{__APP_VERSION__}
+            </span>
           </a>
           <Button
             variant="ghost"

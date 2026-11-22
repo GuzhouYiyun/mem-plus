@@ -3,7 +3,10 @@ import type {
   buildMultimodalChunkForIndexing,
   listMemoryFiles,
 } from "./internal.js";
-import type { ResolvedMemorySearchConfig } from "./openclaw-runtime-agent.js";
+// Port: docs/memory-chain.md §6. Preserve upstream workspace contracts while
+// resolving their config type at its definition; the host runtime barrel also
+// exposes unrelated agent and tool implementations to the type import graph.
+import type { ResolvedMemorySearchConfig } from "../../../../src/agents/memory-search.js";
 import type { readMemoryFile } from "./read-file.js";
 
 type MemoryFileMetadata = {

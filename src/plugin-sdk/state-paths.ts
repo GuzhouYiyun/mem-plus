@@ -1,4 +1,5 @@
 // Public state/config path helpers for plugins that persist small caches.
 
-export { resolveConfigPath, resolveOAuthDir, resolveStateDir, STATE_DIR } from "../config/paths.js";
-export { resolveRequiredHomeDir } from "../infra/home-dir.js";
+// Port: docs/memory-chain.md §1. Memory uses the original state directory
+// resolver; host OAuth and config path exports have no callers here.
+export { resolveStateDir } from "../config/paths.js";

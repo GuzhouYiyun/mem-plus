@@ -35,8 +35,11 @@ import { parseGitUrl } from "../../src/agents/utils/git.js";
 import {
   extractProjectKeysFromCuratedEntry,
   normalizeProjectAnnotationKey,
-  splitCuratedMarkdownEntries,
-} from "../../packages/memory-host-sdk/src/engine-storage.js";
+} from "../../packages/memory-host-sdk/src/host/curated-annotations.js";
+// Port seam: engine-storage re-exports these exact upstream helpers alongside
+// OpenClaw database/backends. Project scoping only needs the annotation leaves
+// (memory-chain.md §5); keep their behavior without loading unrelated runtimes.
+import { splitCuratedMarkdownEntries } from "../../packages/memory-host-sdk/src/host/markdown-chunks.js";
 
 /** Upstream's `MAX_PROJECT_KEY_CACHE_ENTRIES`. */
 const MAX_PROJECT_KEY_CACHE_ENTRIES = 128;

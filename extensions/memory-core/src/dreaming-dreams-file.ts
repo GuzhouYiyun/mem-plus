@@ -5,6 +5,7 @@ import { extractErrorCode } from "openclaw/plugin-sdk/error-runtime";
 import { replaceManagedMarkdownBlock } from "openclaw/plugin-sdk/memory-host-markdown";
 import { readRegularFile, replaceFileAtomic } from "openclaw/plugin-sdk/security-runtime";
 import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
+import { formatMemoryDreamingDay } from "./capture/day.js";
 import { getMemoryWorkspaceMaintenance } from "./memory-workspace-files.js";
 import { withMemoryWorkspaceLock } from "./memory-workspace-lock.js";
 import { readStore } from "./short-term-promotion-store.js";
@@ -157,24 +158,6 @@ const DIARY_END_MARKER = "<!-- openclaw:dreaming:diary:end -->";
 const BACKFILL_ENTRY_MARKER = "openclaw:dreaming:backfill-entry";
 const RECENT_DIARY_CONTEXT_LIMIT = 3;
 const RECENT_DIARY_CONTEXT_MAX_CHARS = 360;
-
-function formatNarrativeDate(epochMs: number, timezone?: string): string {
-  const opts: Intl.DateTimeFormatOptions = {
-    timeZone: timezone ?? process.env.TZ,
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true,
-    // Always include the timezone abbreviation so the reader knows which
-    // timezone the timestamp refers to.  Without this, users who haven't
-    // configured a timezone see bare times that look local but are actually
-    // UTC, causing confusion (see #65027).
-    timeZoneName: "short",
-  };
-  return new Intl.DateTimeFormat("en-US", opts).format(new Date(epochMs));
-}
 
 function ensureDiarySection(existing: string): string {
   if (existing.includes(DIARY_START_MARKER) && existing.includes(DIARY_END_MARKER)) {
@@ -331,15 +314,7 @@ function formatBackfillDiaryDate(isoDay: string): string {
     return isoDay;
   }
   const [, year, month, day] = match;
-  const opts: Intl.DateTimeFormatOptions = {
-    // Preserve the source iso day exactly; backfill labels should not drift by timezone.
-    timeZone: "UTC",
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  };
-  const epochMs = Date.UTC(Number(year), Number(month) - 1, Number(day), 12);
-  return new Intl.DateTimeFormat("en-US", opts).format(new Date(epochMs));
+  return `${year}年${Number(month)}月${Number(day)}日`;
 }
 
 function buildBackfillDiaryEntry(params: {
@@ -380,7 +355,7 @@ export async function writeBackfillDiaryEntries(params: {
       const appended = params.preserveExisting
         ? dedupeDiaryBlocks(additions, existingFingerprints)
         : additions;
-      const nextBlocks = [...preservedBlocks, ...appended];
+      const nextBlocks = sortDiaryBlocks([...preservedBlocks, ...appended]);
       return {
         content: replaceDiaryContent(stripped.updated, joinDiaryBlocks(nextBlocks)),
         result: {
@@ -427,7 +402,7 @@ export async function dedupeDreamDiaryEntries(params: {
           shouldWrite: false,
         };
       }
-      const keptBlocks = dedupeDiaryBlocks(blocks);
+      const keptBlocks = sortDiaryBlocks(dedupeDiaryBlocks(blocks));
       const removed = blocks.length - keptBlocks.length;
       return {
         content: replaceDiaryContent(ensured, joinDiaryBlocks(keptBlocks)),
@@ -452,21 +427,50 @@ export async function dedupeDreamDiaryEntries(params: {
  * later, with more of the day captured. So the block for the day is replaced in
  * place instead of appended, and the newest narrative wins.
  *
- * The match is on the day (everything before ` at ` in `formatNarrativeDate`'s
- * output), not the whole date line: two runs differ in their time-of-day, and that
- * is exactly the difference being collapsed. Backfill blocks (`formatBackfillDiaryDate`
- * has no ` at ` and no time) never match a narrative date line.
+ * The match is on the calendar day, not the displayed locale or time format.
+ * Backfill and same-day narrative blocks share the same date key, so catch-up can
+ * replace a fallback entry instead of creating a duplicate.
  * See `docs/memory-chain.md` §5 and `docs/port-plan.md` 2026-11-08.
  */
 function diaryDayOf(dateLine: string): string {
-  const at = dateLine.indexOf(" at ");
-  return (at > 0 ? dateLine.slice(0, at) : dateLine).trim();
+  const text = dateLine.trim();
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(text);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const chinese = /^(\d{4})年(\d{1,2})月(\d{1,2})日/.exec(text);
+  if (chinese) {
+    return `${chinese[1]}-${chinese[2]!.padStart(2, "0")}-${chinese[3]!.padStart(2, "0")}`;
+  }
+  const englishDate = text.replace(/\s+at\s+.*$/i, "").replace(/\s+GMT.*$/i, "");
+  const parsed = Date.parse(englishDate);
+  if (!Number.isFinite(parsed)) return "";
+  const date = new Date(parsed);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function sortDiaryBlocks(blocks: string[]): string[] {
+  return blocks
+    .map((block, index) => {
+      const firstLine = block.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
+      const dateLine = /^\*([^*]+)\*$/.exec(firstLine)?.[1] ?? "";
+      return { block, index, day: diaryDayOf(dateLine) };
+    })
+    .toSorted((left, right) => {
+      if (left.day && right.day) return left.day.localeCompare(right.day) || left.index - right.index;
+      if (left.day) return -1;
+      if (right.day) return 1;
+      return left.index - right.index;
+    })
+    .map(({ block }) => block);
 }
 
 function replaceDiaryBlockForDay(
   blocks: string[],
   dateStr: string,
   narrative: string,
+  dayKey: string,
+  retryRequired: boolean,
+  preserveExisting: boolean,
+  retrySourceEntryKeys: readonly string[],
 ): boolean {
   const day = diaryDayOf(dateStr);
   for (let i = 0; i < blocks.length; i += 1) {
@@ -476,11 +480,65 @@ function replaceDiaryBlockForDay(
         .map((line) => line.trim())
         .find((line) => line.length > 0) ?? "";
     if (!/^\*[^*].*\*$/.test(firstLine)) continue;
-    if (diaryDayOf(firstLine.slice(1, -1)) !== day) continue;
-    blocks[i] = `*${dateStr}*\n\n${narrative.trim()}`;
+    if (diaryDayOf(firstLine.slice(1, -1)) !== (dayKey || day)) continue;
+    const markerPattern = /<!-- mem-plus:dream-retry day=[^>]* -->/;
+    const existingMarker = markerPattern.exec(blocks[i]!);
+    const previousKeysMatch = existingMarker?.[0].match(/\bkeys=([^\s]+)\s+-->/);
+    let previousKeys: string[] = [];
+    if (previousKeysMatch?.[1]) {
+      try {
+        const parsed: unknown = JSON.parse(decodeURIComponent(previousKeysMatch[1]));
+        if (Array.isArray(parsed)) {
+          previousKeys = parsed
+            .filter((key): key is string => typeof key === "string" && key.length <= 512)
+            .slice(0, 32);
+        }
+      } catch {
+        // An unreadable retry key list does not make the diary unreadable.
+      }
+    }
+    const keys = [...new Set([...previousKeys, ...retrySourceEntryKeys])].slice(0, 32);
+    const keyPayload = keys.length > 0 ? ` keys=${encodeURIComponent(JSON.stringify(keys))}` : "";
+    const retryMarker = `<!-- mem-plus:dream-retry day=${dayKey || day}${keyPayload} -->`;
+    if (preserveExisting) {
+      if (retryRequired) {
+        const withoutMarker = blocks[i]!.replace(markerPattern, "").trim();
+        blocks[i] = `${withoutMarker}\n\n${retryMarker}`;
+      }
+      return true;
+    }
+    blocks[i] = `*${dateStr}*\n\n${retryRequired ? `${retryMarker}\n\n` : ""}${narrative.trim()}`;
     return true;
   }
   return false;
+}
+
+export async function readDreamDiaryState(params: {
+  workspaceDir: string;
+}): Promise<Array<{ day: string; retryRequired: boolean; retrySourceEntryKeys: string[] }>> {
+  const dreamsPath = await resolveDreamsPath(params.workspaceDir);
+  const existing = await readDreamsFile(dreamsPath, params.workspaceDir);
+  return (readDiaryBlocks(existing) ?? []).flatMap((block) => {
+    const firstLine = block.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
+    const dateLine = /^\*([^*]+)\*$/.exec(firstLine)?.[1] ?? "";
+    const day = diaryDayOf(dateLine);
+    const marker = /<!-- mem-plus:dream-retry day=[^>]* -->/.exec(block)?.[0];
+    const keysMatch = marker?.match(/\bkeys=([^\s]+)\s+-->/);
+    let retrySourceEntryKeys: string[] = [];
+    if (keysMatch?.[1]) {
+      try {
+        const parsed: unknown = JSON.parse(decodeURIComponent(keysMatch[1]));
+        if (Array.isArray(parsed)) {
+          retrySourceEntryKeys = parsed
+            .filter((key): key is string => typeof key === "string" && key.length <= 512)
+            .slice(0, 32);
+        }
+      } catch {
+        // Ignore malformed optional retry metadata and keep the date retryable.
+      }
+    }
+    return day ? [{ day, retryRequired: !!marker, retrySourceEntryKeys }] : [];
+  });
 }
 
 export async function appendNarrativeEntry(params: {
@@ -490,9 +548,13 @@ export async function appendNarrativeEntry(params: {
   timezone?: string;
   sourceEntryKeys?: readonly string[];
   recentDiaryEntries?: readonly string[];
+  preserveSameDay?: boolean;
+  diaryDay?: string;
+  retryRequired?: boolean;
+  retrySourceEntryKeys?: readonly string[];
 }): Promise<string | undefined> {
-  const dateStr = formatNarrativeDate(params.nowMs, params.timezone);
-  const entry = `\n---\n\n*${dateStr}*\n\n${params.narrative}\n`;
+  const diaryDay = params.diaryDay || formatMemoryDreamingDay(params.nowMs, params.timezone);
+  const dateStr = formatBackfillDiaryDate(diaryDay);
   return await updateDreamsFile<string | undefined>({
     workspaceDir: params.workspaceDir,
     updater: async (existing, dreamsPath) => {
@@ -510,33 +572,42 @@ export async function appendNarrativeEntry(params: {
       ) {
         return { content: existing, result: undefined, shouldWrite: false };
       }
-      let updated: string;
-      // mem-plus divergence (2026-11-08): same-day narrative replaces the day's
-      // block instead of appending a second one; see `replaceDiaryBlockForDay`.
-      const dayBlocks = readDiaryBlocks(existing);
-      if (dayBlocks && replaceDiaryBlockForDay(dayBlocks, dateStr, params.narrative)) {
+      const ensured = ensureDiarySection(existing);
+      const dayBlocks = readDiaryBlocks(ensured) ?? [];
+      // mem-plus divergence (2026-11-08): one block per local day, kept in date order.
+      if (
+        replaceDiaryBlockForDay(
+          dayBlocks,
+          dateStr,
+          params.narrative,
+          diaryDay,
+          !!params.retryRequired,
+          !!params.preserveSameDay,
+          params.retrySourceEntryKeys ?? [],
+        )
+      ) {
+        if (params.preserveSameDay) {
+          return {
+            content: replaceDiaryContent(ensured, joinDiaryBlocks(sortDiaryBlocks(dayBlocks))),
+            result: undefined,
+            shouldWrite: !!params.retryRequired,
+          };
+        }
         return {
-          content: replaceDiaryContent(existing, joinDiaryBlocks(dayBlocks)),
+          content: replaceDiaryContent(ensured, joinDiaryBlocks(sortDiaryBlocks(dayBlocks))),
           result: dreamsPath,
         };
       }
-      if (existing.includes(DIARY_START_MARKER) && existing.includes(DIARY_END_MARKER)) {
-        const endIdx = existing.lastIndexOf(DIARY_END_MARKER);
-        updated = existing.slice(0, endIdx) + entry + "\n" + existing.slice(endIdx);
-      } else if (existing.includes(DIARY_START_MARKER)) {
-        const startIdx = existing.indexOf(DIARY_START_MARKER) + DIARY_START_MARKER.length;
-        updated =
-          existing.slice(0, startIdx) +
-          entry +
-          "\n" +
-          DIARY_END_MARKER +
-          "\n" +
-          existing.slice(startIdx);
-      } else {
-        const diarySection = `# Dream Diary\n\n${DIARY_START_MARKER}${entry}\n${DIARY_END_MARKER}\n`;
-        updated = existing.trim().length === 0 ? diarySection : `${diarySection}\n${existing}`;
-      }
-      return { content: updated, result: dreamsPath };
+      const retryKeys = [...new Set(params.retrySourceEntryKeys ?? [])].slice(0, 32);
+      const keyPayload = retryKeys.length > 0 ? ` keys=${encodeURIComponent(JSON.stringify(retryKeys))}` : "";
+      const retryMarker = params.retryRequired
+        ? `<!-- mem-plus:dream-retry day=${diaryDay}${keyPayload} -->\n\n`
+        : "";
+      dayBlocks.push(`*${dateStr}*\n\n${retryMarker}${params.narrative.trim()}`);
+      return {
+        content: replaceDiaryContent(ensured, joinDiaryBlocks(sortDiaryBlocks(dayBlocks))),
+        result: dreamsPath,
+      };
     },
   });
 }

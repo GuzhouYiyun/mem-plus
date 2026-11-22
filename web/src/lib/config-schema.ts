@@ -478,14 +478,14 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
         key: "promotion.minScore",
         label: "最低分",
         kind: "number",
-        defaultValue: 0.75,
+        defaultValue: 0.5,
         min: 0,
         max: 1,
-        // The threshold and the caveat are upstream's own, quoted from
-        // `DEFAULT_MEMORY_DEEP_DREAMING_MIN_SCORE`'s calibration note
-        // (`src/memory-host-sdk/dreaming.ts:36`). mem-plus imports that constant
-        // rather than restating it, so this row cannot disagree with the reader.
-        help: "加权总分下限。0.75 是上游按「3 天/3 个不同查询的耐用事实得 0.750-0.756、重复填充 0.489-0.549、高相关一次性 0.529-0.606」标定的；条目少时达不到，需要调低才会晋升。",
+        // mem-plus's own calibration, not upstream's: `readPromotionConfig` falls back to
+        // MEM_PLUS_PROMOTION_MIN_SCORE (0.5), measured against the live store where 0.75
+        // rejected 82/82 entries and no promotion ever ran. The count gates below still
+        // carry upstream's 3/3.
+        help: "加权总分下限。默认 0.5：上游 0.75 是按「3 天/3 个不同查询的耐用事实得 0.750-0.756」标定的，本机小语料实测 82 条全被拦下、晋升一次没跑过，故调低；召回次数门槛（3 次/3 个查询）不变。",
       },
       {
         key: "promotion.minRecallCount",

@@ -2,12 +2,10 @@ import { Download, ExternalLink, RefreshCw, TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { fetchAPI } from "$lib/api";
 import { Alert, AlertDescription } from "$lib/components/ui/alert";
-import { Badge } from "$lib/components/ui/badge";
 import { Button } from "$lib/components/ui/button";
 import { useI18n } from "$lib/i18n";
 
 export type UpdateCheckData = {
-  current: string;
   latest: string | null;
   updateAvailable: boolean;
   releaseUrl: string;
@@ -78,7 +76,7 @@ export function UpdateCheck() {
       <Alert className="shrink-0 border-[oklch(0.72_0.15_150)]/40 bg-[oklch(0.72_0.15_150)]/10">
         <TriangleAlert />
         <AlertDescription className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span>{t("update-available", { current: data.current, latest: data.latest ?? "?" })}</span>
+          <span>{t("update-available", { latest: data.latest ?? "?" })}</span>
           <Button asChild size="sm" variant="outline">
             <a href={data.releaseUrl} target="_blank" rel="noopener noreferrer">
               <Download className="size-4" />
@@ -93,8 +91,6 @@ export function UpdateCheck() {
 
   return (
     <div className="flex shrink-0 flex-wrap items-center gap-2 text-sm text-muted-foreground">
-      <Badge variant="secondary" className="font-mono tabular-nums">{data.current || "?"}</Badge>
-      <span>{t("update-current")}</span>
       <Button size="sm" variant="ghost" onClick={check} disabled={checking}>
         <RefreshCw className={`size-4 ${checking ? "animate-spin" : ""}`} />
         {t("btn-refresh")}

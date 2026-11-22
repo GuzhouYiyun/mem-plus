@@ -23,6 +23,7 @@ export type MemoryConsolidationResult = {
   merged: number;
   superseded: number;
   highlights: string[];
+  scenes?: Array<{ keys: string[]; summary: string }>;
 };
 
 export function readMemoryPreimages(workspaceDir: string) {
@@ -98,6 +99,12 @@ export async function appendConsolidationSummary(params: {
     `- Added: ${params.result.added}`,
     `- Merged: ${params.result.merged}`,
     `- Superseded: ${params.result.superseded}`,
+    // Review-only L2 evidence stays in DREAMS.md. Source markers let forget
+    // remove scene text through the same scrubber as consolidation highlights.
+    ...(params.result.scenes ?? []).flatMap(scene => [
+      `<!-- mem-plus-scene:${scene.keys.map(key => encodeURIComponent(key)).join(" ")} -->`,
+      `- Scene: ${scene.summary}`,
+    ]),
     ...params.result.highlights,
   ]);
 }

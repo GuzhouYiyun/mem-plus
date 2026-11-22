@@ -37,6 +37,7 @@ import {
   type SearchFilters,
   type SearchHit,
   type SearchMode,
+  RANKING,
 } from "./memory-index.js";
 import { readSearchConfig } from "./search-config.js";
 import { parseQueryTimeWindow } from "./time-window.js";
@@ -44,12 +45,11 @@ import { discoverHomeFiles, discoverWikiFiles, reindexFiles } from "./memory-sca
 import { memoryHomeDir } from "./paths.js";
 import { recordRetrievalRecalls } from "./promotion.js";
 import type { MemorySearchResult } from "../../packages/memory-host-sdk/src/host/types.js";
-import { isPathStrictlyInside } from "../../src/infra/path-guards.js";
 import { projectSlug } from "./paths.js";
+import { resolveProjectKey } from "./project-key.js";
 import { readWikiConfig } from "./wiki/config.js";
 import { importChatGptExport } from "./wiki/chatgpt.js";
-import { readFileSync } from "node:fs";
-import path from "node:path";
+import { inspectMemorySource, readMemorySourceFile, type SessionSourceReader } from "./memory-source.js";
 
 /**
  * The exact shape `editor.add` accepts, derived from the context rather than
@@ -93,6 +93,8 @@ export type RetrievalDeps = {
   readonly embedBatch?: number;
   /** Raw `opencode.jsonc` options, for the wiki corpus settings. */
   readonly options?: unknown;
+  /** Read-only host context; absent hosts still return file-level source evidence. */
+  readonly readSession?: SessionSourceReader;
 };
 
 const DEFAULT_LIMIT = 8;
@@ -192,17 +194,8 @@ const GET_MAX_LINES = 2_000;
  * hand this to a host that already owns the path; mem-plus has to open the file itself,
  * which is the whole reason the check exists.
  */
-function readMemoryFile(
-  relative: string,
-): { ok: true; lines: string[] } | { ok: false; reason: "outside" | "missing" } {
-  const home = memoryHomeDir();
-  const resolved = path.resolve(home, relative);
-  if (!isPathStrictlyInside(home, resolved)) return { ok: false, reason: "outside" };
-  try {
-    return { ok: true, lines: readFileSync(resolved, "utf8").split(/\r?\n/) };
-  } catch {
-    return { ok: false, reason: "missing" };
-  }
+function readMemoryFile(relative: string) {
+  return readMemorySourceFile(memoryHomeDir(), relative);
 }
 
 /** Truncate on a word boundary where one is close by. */
@@ -237,7 +230,7 @@ function dayOf(hit: SearchHit): string {
  *     `memory_get` takes `path`, so `path#L4-L9` is both the human-readable pointer and the
  *     argument the follow-up call needs.
  */
-function renderHit(hit: SearchHit, index: number): string[] {
+function renderHit(hit: SearchHit, index: number, explain: boolean, mode: SearchMode): string[] {
   const label = [hit.source, dayOf(hit), hit.project].filter(Boolean).join(" · ");
   const lines = [`### ${index + 1}. ${hit.path}`];
   // Only the label is conditional. The blank lines around the snippet are structural --
@@ -245,10 +238,21 @@ function renderHit(hit: SearchHit, index: number): string[] {
   // shape, and filtering every empty string would collapse them.
   if (label.length > 0) lines.push(`\`${label}\``);
   lines.push("", excerpt(hit.snippet), "", `Source: ${hit.citation ?? hit.path}`, "");
+  if (explain) {
+    const reasons = [
+      ...(hit.textScore !== undefined ? [`keyword score ${hit.textScore.toFixed(4)}`] : []),
+      ...(hit.vectorScore !== undefined ? [`semantic score ${hit.vectorScore.toFixed(4)}`] : []),
+      `returned score ${hit.score.toFixed(4)}`,
+    ];
+    if (mode === "hybrid") {
+      reasons.push(hit.score >= RANKING.minScore ? "passed hybrid floor" : "keyword fallback below hybrid floor");
+    }
+    lines.push(`Recall evidence: ${reasons.join("; ")}.`, "");
+  }
   return lines;
 }
 
-function renderHits(hits: readonly SearchHit[], mode: SearchMode, projects: number): string {
+function renderHits(hits: readonly SearchHit[], mode: SearchMode, projects: number, explain = false): string {
   if (hits.length === 0) {
     return [
       "No memory matched.",
@@ -267,7 +271,7 @@ function renderHits(hits: readonly SearchHit[], mode: SearchMode, projects: numb
   ];
 
   hits.forEach((hit, index) => {
-    lines.push(...renderHit(hit, index + 1));
+    lines.push(...renderHit(hit, index, explain, mode));
   });
 
   lines.push("Use memory_get with a `path` to read one in full.");
@@ -499,6 +503,7 @@ async function runSearch(
   }
 
   const errors: string[] = [];
+  const activeProjectKeys = [await resolveProjectKey(deps.workspaceDir)];
   const ranked = await search({
     db,
     query: termQuery,
@@ -506,6 +511,7 @@ async function runSearch(
     filters,
     limit,
     currentProject: projectSlug(deps.workspaceDir),
+    activeProjectKeys,
     queryVector,
     model: deps.model ?? "fts-only",
     halfLifeDays: searchCfg.halfLifeDays,
@@ -552,8 +558,24 @@ async function runSearch(
   // Global home documents carry the empty project; the header counts projects,
   // not documents, so the global side is excluded from the count.
   const projects = new Set(hits.map((hit) => hit.project).filter(Boolean)).size;
+  const explain = bool(input, "explain", false);
+  const ranking = mode === "hybrid" ? {
+    vectorWeight: RANKING.vectorWeight,
+    textWeight: RANKING.textWeight,
+    halfLifeDays: searchCfg.halfLifeDays,
+    mmrLambda: RANKING.mmrLambda,
+    hybridFloor: RANKING.minScore,
+    activeProjectKeys,
+    adjustments: ["temporal-decay", "importance", "project-ranking", "mmr"],
+  } : { lane: mode };
   const content = [
-    renderHits(hits, mode, projects),
+    renderHits(hits, mode, projects, explain),
+    explain && mode === "hybrid"
+      ? `\nHybrid settings: semantic weight ${RANKING.vectorWeight}, keyword weight ${RANKING.textWeight}, ` +
+        `decay half-life ${searchCfg.halfLifeDays} days, MMR lambda ${RANKING.mmrLambda}, floor ${RANKING.minScore}. ` +
+        "Lane scores are raw retrieval diagnostics. Returned scores include decay, importance and project ranking; " +
+        "MMR can change order. Individual adjustment deltas are not recorded."
+      : "",
     // Stated explicitly, because a silently degraded search teaches the model
     // that memories do not exist.
     errors.length > 0 ? `\n**Search degraded:** ${errors.join("; ")}` : "",
@@ -577,6 +599,8 @@ async function runSearch(
       limit,
       hits: hits.length,
       projects,
+      ranking,
+      ...(minScore === undefined ? {} : { callerMinScore: minScore }),
       // Upstream's fields, so the metadata block is a projection of `MemorySearchResult`
       // rather than a parallel vocabulary. `citation` is included because it is what the
       // model should pass back to `memory_get`, and `chunkId` is not: it is a row hash and
@@ -590,13 +614,19 @@ async function runSearch(
         day: hit.day,
         project: hit.project,
         score: hit.score,
+        vectorScore: hit.vectorScore,
+        textScore: hit.textScore,
+        importance: hit.importance,
+        triggers: hit.triggers,
+        projectKey: hit.projectKey,
+        provenance: hit.provenance,
       })),
       ...(errors.length > 0 ? { errors } : {}),
     },
   };
 }
 
-async function runGet(deps: RetrievalDeps, input: RawInput): Promise<{
+async function runGet(deps: RetrievalDeps, input: RawInput, signal?: AbortSignal): Promise<{
   content: string;
   metadata: Record<string, unknown>;
 }> {
@@ -624,6 +654,8 @@ async function runGet(deps: RetrievalDeps, input: RawInput): Promise<{
       content:
         read.reason === "outside"
           ? `\`${path}\` is outside the memory home. Read it with your own tools.`
+          : read.reason === "too-large"
+            ? `\`${path}\` exceeds the 4 MiB memory_get file limit. Read it with your own tools.`
           : `No memory file at \`${path}\`. It may have been reindexed away; ` +
             "run memory_reindex and search again.",
       metadata: { error: read.reason, path },
@@ -644,6 +676,11 @@ async function runGet(deps: RetrievalDeps, input: RawInput): Promise<{
   if (hasMore) {
     body.push("", `_More content follows: memory_get { path: "${path}", from: ${start + slice.length} }._`);
   }
+  const source = bool(input, "source", false) ? await inspectMemorySource({
+    home: memoryHomeDir(), relativePath: path, file: read, from: start,
+    count: slice.length, readSession: deps.readSession, signal,
+  }) : undefined;
+  if (source) body.push("", source.content);
 
   return {
     content: body.join("\n"),
@@ -653,6 +690,7 @@ async function runGet(deps: RetrievalDeps, input: RawInput): Promise<{
       lines: slice.length,
       totalLines: lines.length,
       hasMore,
+      ...(source ? { source: source.metadata } : {}),
     },
   };
 }
@@ -805,6 +843,10 @@ const SEARCH_INPUT = {
       description:
         '"text" is fast and needs no model. "hybrid" blends keyword and semantic ranking (recommended). "vector" is semantic only.',
     },
+    explain: {
+      type: "boolean",
+      description: "Include raw keyword/semantic scores, returned score and actual ranking settings. Default false.",
+    },
     kind: {
       type: "string",
       enum: ["entry", "turn", "memory", "wiki"],
@@ -942,6 +984,8 @@ export function buildMemoryTools(deps: RetrievalDeps): RetrievalTools {
       "",
       "Use it when a hit looks relevant but was truncated, or when you need the exact",
       "detail -- a path, a command, a config value -- rather than the summary.",
+      "Pass source true to inspect declared source files, independent file-write provenance,",
+      "and original host message excerpts when a session snapshot can be matched.",
     ].join("\n"),
     input: {
       type: "object",
@@ -951,12 +995,13 @@ export function buildMemoryTools(deps: RetrievalDeps): RetrievalTools {
         path: { type: "string", description: "The memory file path a memory_search result reported." },
         from: { type: "integer", minimum: 1, description: "First line to read. Default 1." },
         lines: { type: "integer", minimum: 1, description: "How many lines to read." },
+        source: { type: "boolean", description: "Inspect bounded source evidence and available original snapshot messages. Default false." },
         },
       required: ["path"],
       additionalProperties: false,
     },
-    execute: async (input) => {
-      const { content, metadata } = await runGet(deps, raw(input));
+    execute: async (input, context) => {
+      const { content, metadata } = await runGet(deps, raw(input), context?.signal);
       return { content, metadata } satisfies ToolResult;
     },
   };

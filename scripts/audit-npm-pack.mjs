@@ -21,6 +21,8 @@
 //   node scripts/audit-npm-pack.mjs          # report
 //   node scripts/audit-npm-pack.mjs --check  # report; exit 1 on drift (prepack)
 //   node scripts/audit-npm-pack.mjs --write  # rewrite package.json + spec
+//   node scripts/audit-npm-pack.mjs --runtime-only --missing-dynamic
+//     # JSON inventory of missing lazy targets and source-level paths; no writes
 //
 // The closure is static (regex import scan); the tsx import smoke test after
 // `npm pack` is the runtime proof.
@@ -36,6 +38,12 @@ const args = new Set(process.argv.slice(2));
 const writeMode = args.has("--write");
 const checkMode = args.has("--check");
 const trace = args.has("--trace");
+const runtimeOnly = args.has("--runtime-only");
+const entrypointClosure = args.has("--entrypoint-closure");
+const reportMissingDynamic = args.has("--missing-dynamic");
+if (reportMissingDynamic && (writeMode || checkMode)) {
+  throw new Error("--missing-dynamic is an inventory; do not combine it with --write or --check");
+}
 
 const rootPkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8"));
 const pluginPkg = JSON.parse(readFileSync(path.join(ROOT, "plugin", "package.json"), "utf8"));
@@ -68,13 +76,15 @@ function walk(dir) {
   }
   return out;
 }
-const entries = [
-  path.join(ROOT, "index.ts"),
-  ...(existsSync(path.join(ROOT, "bootstrap.ts")) ? [path.join(ROOT, "bootstrap.ts")] : []),
-  ...walk(path.join(ROOT, "plugin", "src")),
-  ...walk(path.join(ROOT, "plugin", "serve")),
-  ...walk(path.join(ROOT, "plugin", "scripts")),
-];
+const entries = runtimeOnly || entrypointClosure
+  ? [path.join(ROOT, "index.ts")]
+  : [
+      path.join(ROOT, "index.ts"),
+      ...(existsSync(path.join(ROOT, "bootstrap.ts")) ? [path.join(ROOT, "bootstrap.ts")] : []),
+      ...walk(path.join(ROOT, "plugin", "src")),
+      ...walk(path.join(ROOT, "plugin", "serve")),
+      ...walk(path.join(ROOT, "plugin", "scripts")),
+    ];
 
 // --- import scanning -----------------------------------------------------------
 // Precise scanning: strip comments first (string-literal aware), then match
@@ -192,7 +202,7 @@ function extractSpecs(code) {
           const isTypeQuery = b >= 5 && code.slice(b - 5, b + 1) === "typeof";
           if (!isTypeQuery) {
             const end = pastString(k);
-            found.push({ spec: code.slice(k + 1, end - 1), kind: "dynamic" });
+            found.push({ spec: code.slice(k + 1, end - 1), kind: "dynamic", at: i });
           }
         }
         // advance to the closing paren (string-aware). pastString lands just
@@ -489,6 +499,10 @@ function aliasTarget(spec) {
 }
 
 const closure = new Set(entries.filter(existsSync));
+// First-discovery paths prove source reachability, not that a function is called.
+// Spawned roots are separate: the table alone does not establish host dispatch.
+const importParents = new Map([...closure].map((file) => [file, { root: "entry" }]));
+const missingDynamic = [];
 const missingEntries = entries.filter((e) => !existsSync(e));
 if (missingEntries.length) unresolvable.push({ file: "-", spec: "", why: "missing entry " + missingEntries.map(relPosix).join(",") });
 
@@ -533,7 +547,10 @@ if (existsSync(ENTRYPOINT_TABLE)) {
       .map((p) => (p.endsWith(".js") && !existsSync(p) ? p.slice(0, -3) + ".ts" : p))
       .find((p) => existsSync(p));
     SPAWNED.set(name, hit ?? null);
-    if (hit && !closure.has(hit)) closure.add(hit);
+    if (hit && !closure.has(hit)) {
+      closure.add(hit);
+      importParents.set(hit, { root: "spawned", name });
+    }
   }
 }
 
@@ -541,7 +558,7 @@ const queue = [...closure];
 while (queue.length) {
   const file = queue.shift();
   if (file.endsWith(".d.ts")) continue;
-  for (const { spec, kind } of scan(file)) {
+  for (const { spec, kind, at } of scan(file)) {
     if (spec.startsWith("node:") || spec.startsWith("bun:") || spec.startsWith("data:") || spec.startsWith("file:")) continue;
 
     // Type-only edges (`import type`, `export type ... from`). These are erased
@@ -553,7 +570,8 @@ while (queue.length) {
     // type-checked, and chasing their type graph drags in entire unused
     // packages (agent-core, gateway-protocol, gateway-client, acp-core), so
     // their type-only edges stay out of the closure.
-    if (kind === "type") {
+      if (kind === "type" && runtimeOnly) continue;
+      if (kind === "type") {
       const owner = relPosix(file);
       if (!owner.startsWith("plugin/") && !owner.startsWith("extensions/")) continue;
     }
@@ -589,11 +607,16 @@ while (queue.length) {
       }
       if (!relative) continue;
       const target = resolveRelative(path.dirname(file), spec.replace(/\\/g, "/"));
+      if (!target && reportMissingDynamic) {
+        const line = readFileSync(file, "utf8").slice(0, at).split("\n").length;
+        missingDynamic.push({ file, spec, line });
+      }
       if (!target || !target.startsWith(ROOT + path.sep)) continue;
       if (!existsSync(target)) continue; // trimmed away upstream: nothing to ship
       dynamicTargets.add(relPosix(target));
       if (!closure.has(target)) {
         closure.add(target);
+        importParents.set(target, { file, spec, kind });
         queue.push(target);
       }
       continue;
@@ -712,12 +735,34 @@ while (queue.length) {
           warnings.push(`test file reached at runtime: ${relPosix(target)} (from ${relPosix(file)})`);
         }
         closure.add(target);
+        importParents.set(target, { file, spec, kind });
         queue.push(target);
       }
     } else if (external) {
       recordExternal(external);
     }
   }
+}
+
+if (reportMissingDynamic) {
+  const pathTo = (file) => {
+    const edges = [];
+    let current = file;
+    let parent = importParents.get(current);
+    while (parent?.file) {
+      edges.push({ from: relPosix(parent.file), to: relPosix(current), kind: parent.kind, spec: parent.spec });
+      current = parent.file;
+      parent = importParents.get(current);
+    }
+    return { root: relPosix(current), rootKind: parent?.root, ...(parent?.name ? { worker: parent.name } : {}), edges: edges.reverse() };
+  };
+  console.log(JSON.stringify({
+    coverage: "Literal relative dynamic import candidates from the existing source scanner. Paths describe module reachability, not executed calls. Inline import types may remain; nonliteral imports and unresolved static imports are not covered by this inventory. Missing spawned entries are unresolved catalog entries, not proof of host dispatch.",
+    closureFiles: closure.size,
+    missingDynamic: missingDynamic.map(({ file, spec, line }) => ({ file: relPosix(file), line, spec, ...pathTo(file) })),
+    missingSpawned: [...SPAWNED].filter(([, target]) => target === null).map(([name]) => name),
+  }, null, 2));
+  process.exit(0);
 }
 
 // --- data-file pass --------------------------------------------------------------
@@ -757,6 +802,21 @@ for (const file of [...closure]) {
   }
 }
 if (dataFiles.length) console.log(`data files added: ${dataFiles.join(", ")}`);
+
+if (runtimeOnly || entrypointClosure) {
+  const byTop = new Map();
+  for (const file of closure) {
+    const top = relPosix(file).split("/")[0];
+    byTop.set(top, (byTop.get(top) ?? 0) + 1);
+  }
+  console.log(`${runtimeOnly ? "runtime" : "entrypoint"} closure: ${closure.size} files`);
+  for (const [top, count] of [...byTop].sort((a, b) => b[1] - a[1])) {
+    console.log(`  ${String(count).padStart(5)}  ${top}`);
+  }
+  console.log("runtime closure files:");
+  for (const file of [...closure].map(relPosix).sort()) console.log(file);
+  process.exit(unresolvable.length ? 1 : 0);
+}
 
 // --- path-spawned entrypoint report -----------------------------------------------
 // The seeding happened before the walk; the *warning* has to wait until after it,

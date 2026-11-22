@@ -1,46 +1,13 @@
 /**
  * Runtime SDK type surface for plugin-scoped keyed state stores.
  */
-import type { PluginRuntime } from "../plugins/runtime/types.js";
-
-export function createPluginStateErrorReporter(
-  getRuntime: () => Pick<PluginRuntime, "logging"> | null | undefined,
-  plugin: string,
-  feature: string,
-  message: string,
-  formatError = (error: unknown): Record<string, unknown> => ({ error: String(error) }),
-) {
-  return (error: unknown): void => {
-    try {
-      getRuntime()?.logging.getChildLogger({ plugin, feature }).warn(message, formatError(error));
-    } catch {
-      // State fallback must remain available even when logger setup or formatting fails.
-    }
-  };
-}
-
-export { configureSqliteConnectionPragmas } from "../infra/sqlite-wal.js";
-export {
-  migrateSqliteSchemaToStrict,
-  type SqliteStrictMigrationOptions,
-  type SqliteStrictMigrationResult,
-} from "../infra/sqlite-strict.js";
+// Port: docs/memory-chain.md §§1–3. OpenCode supplies the keyed store adapter;
+// only upstream's type contracts are consumed, not its SQLite store lifecycle.
 export type {
-  OpenAsyncKeyedStoreOptions,
-  OpenRetainedKeyedStoreOptions,
   OpenKeyedStoreOptions,
   PluginStateCompareIntent,
   PluginStateCompareResult,
   PluginStateEntry,
-  PluginStateKeyRange,
   PluginStateKeyedStore,
-  PluginStateMoveEntries,
   PluginStateObservation,
-  PluginStateSyncKeyedStore,
 } from "../plugin-state/plugin-state-store.js";
-export type {
-  OpenBlobStoreOptions,
-  PluginBlobEntry,
-  PluginBlobEntryInfo,
-  PluginBlobStore,
-} from "../plugin-state/plugin-blob-store.js";

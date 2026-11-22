@@ -342,6 +342,7 @@ export function createServiceClient(
     const spawnFlags = readRuntimeSpawnFlags(service);
     const extraArgs = [
       ...(spawnFlags.autoPrepareRuntime ? [] : ["--no-auto-prepare"]),
+      ...(spawnFlags.autoDeleteRuntime ? [] : ["--no-auto-delete"]),
       ...(opts?.forcePrepare ? ["--force-prepare"] : []),
     ];
     log(

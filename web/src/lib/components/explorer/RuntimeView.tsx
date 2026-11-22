@@ -31,10 +31,10 @@ type VariantInfo = {
   selectable: boolean;
 };
 
-/** GET /api/runtime/files 的一行：一个已下载文件（解压目录或 zip）。 */
+/** GET /api/runtime/files 的一行：一个已安装版本目录。 */
 type RuntimeFileEntry = {
   name: string;
-  kind: "directory" | "zip";
+  kind: "directory";
   tag: string | null;
   sizeBytes: number | null;
   /** true = 生效引擎正在用的当前 tag 目录，不能删（服务端也拦）。 */
@@ -66,6 +66,7 @@ type RuntimeStatus = {
   /** 自动对齐把 runtime.json 写新后：重启 OpenCode 生效（换 spawn 用的运行时）。 */
   tagPending: boolean;
   autoPrepareRuntime: boolean;
+  autoDeleteRuntime: boolean;
   variants: VariantInfo[];
   service: {
     url: string;
@@ -79,17 +80,16 @@ type RuntimeStatus = {
 
 type RuntimeAction = { ok: boolean; detail: string };
 type UpdatesResult = { pinned: string; latest: string | null; newer: boolean; note: string };
-type Busy = "select" | "toggle" | "prepare" | "release" | null;
+type Busy = "select" | "toggle" | "prepare" | "release" | "restart" | null;
 
 /** 十进制 MB（LM Studio 的口径：7.65 MB / 236.17 MB 都是 /1e6）。 */
 function mb(bytes: number): string {
   return String(Math.round(bytes / 1e6));
 }
 
-// Row/Section 两个助手随底部状态区一并删除——LM 没有那块（机主 2026-11-05 指令）。
 /** 区标题（卡上方的正文行，LM「Runtime Selections」的位置与字号）。 */
 function Heading({ children }: { children: ReactNode }) {
-  return <div className="px-4 pt-1 pb-2 text-sm font-medium text-foreground/90">{children}</div>;
+  return <h2 className="px-4 pt-1 pb-2 text-sm font-medium text-foreground/90">{children}</h2>;
 }
 
 /** LM 式卡：圆角描边容器，行间细分隔。不裁剪（行内菜单要伸出）。 */
@@ -101,16 +101,22 @@ function Card({ children }: { children: ReactNode }) {
 function CardRow({
   label,
   children,
+  stackOnMobile = false,
 }: {
   label: ReactNode;
   children: ReactNode;
+  stackOnMobile?: boolean;
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+    <div className={stackOnMobile
+      ? "flex flex-col items-stretch gap-2 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+      : "flex items-center justify-between gap-3 px-3.5 py-2.5"}>
       <div className="min-w-0">
         <div className="flex items-center gap-1.5 text-sm text-foreground/90">{label}</div>
       </div>
-      <div className="flex shrink-0 items-center gap-2">{children}</div>
+      <div className={stackOnMobile ? "flex min-w-0 items-center gap-2 sm:flex-none" : "flex min-w-0 items-center gap-2"}>
+        {children}
+      </div>
     </div>
   );
 }
@@ -135,7 +141,6 @@ export function RuntimeView() {
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState("");
   const [filterCompat, setFilterCompat] = useState("all");
-  const [filterType, setFilterType] = useState("all");
   // 「删除已下载文件」弹层：点开列表选具体文件删（机主 2026-11-05 拍板，
   // 不一键清空整个引擎）。
   const [filesFor, setFilesFor] = useState<VariantInfo | null>(null);
@@ -238,6 +243,17 @@ export function RuntimeView() {
     }
   }
 
+  async function toggleAutoDelete(next: boolean) {
+    setBusy("toggle");
+    try {
+      const r = await post<{ enabled: boolean }>("/api/runtime/auto-delete", { enabled: next });
+      if (r.ok) {
+        toast.success(t("rt-retention-saved"));
+        await load();
+      } else toast.error(t("rt-action-failed"), { description: r.error });
+    } finally { setBusy(null); }
+  }
+
   /** 行内「安装 / 重新下载」：火速后台取件，灯亮后轮询。 */
   async function prepareRow(v: VariantInfo, force: boolean) {
     setBusy("prepare");
@@ -318,6 +334,18 @@ export function RuntimeView() {
     }
   }
 
+  async function restartService() {
+    setBusy("restart");
+    try {
+      const r = await post<RuntimeAction>("/api/runtime/restart", {}, 60_000);
+      if (r.ok && r.data) toast[r.data.ok ? "success" : "warning"](r.data.detail);
+      else toast.error(t("rt-action-failed"), { description: r.error });
+      await load();
+    } finally {
+      setBusy(null);
+    }
+  }
+
   const usable = status?.actionsAvailable === true;
   const busyAny = busy !== null;
 
@@ -331,12 +359,9 @@ export function RuntimeView() {
       disabled: !v.compatible,
     }));
 
-  // 真过滤（LM 的搜索/仅兼容/类型三件，对真数据生效）。类型枚举照 LM 三选
-  // 保留 Engines/Frameworks/All types；framework 行已删，「框架」选出来是
-  // 空态 + 清除筛选（格式与 LM 一致，数据如实为空）。
+  // 真过滤：搜索与兼容性筛选。当前列表只有三种引擎，不伪造空的 framework 筛选。
   const shownVariants = (status?.variants ?? []).filter((v) => {
     if (filterCompat === "compatible" && !v.compatible) return false;
-    if (filterType !== "all" && v.kind !== filterType) return false;
     const needle = filterQuery.trim().toLowerCase();
     if (needle.length > 0) {
       const haystack = `${v.label} ${v.reason ?? ""} ${v.id}`.toLowerCase();
@@ -376,18 +401,34 @@ export function RuntimeView() {
           {status?.variantPending ? (
             <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-sm text-amber-700 dark:text-amber-300">
               <TriangleAlert className="mt-0.5 size-4 shrink-0" />
-              <span>
-                {t("rt-variant-pending", {
-                  variant: variantLabel(status.variantSelected),
-                  active: variantLabel(status.variantActive),
-                })}
-              </span>
+              <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2">
+                <span>
+                  {t("rt-variant-pending", {
+                    variant: variantLabel(status.variantSelected),
+                    active: variantLabel(status.variantActive),
+                  })}
+                </span>
+                {status.service ? (
+                  <Button size="sm" variant="outline" disabled={busyAny} onClick={() => void restartService()}>
+                    <RefreshCw className={`size-3.5 ${busy === "restart" ? "animate-spin" : ""}`} />
+                    {busy === "restart" ? t("rt-busy-restart") : t("rt-restart")}
+                  </Button>
+                ) : null}
+              </div>
             </div>
           ) : null}
           {status?.tagPending ? (
             <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-sm text-amber-700 dark:text-amber-300">
               <TriangleAlert className="mt-0.5 size-4 shrink-0" />
-              <span>{t("rt-tag-pending", { tag: status.tag })}</span>
+              <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2">
+                <span>{t("rt-tag-pending", { tag: status.tag })}</span>
+                {status.service && !status.variantPending ? (
+                  <Button size="sm" variant="outline" disabled={busyAny} onClick={() => void restartService()}>
+                    <RefreshCw className={`size-3.5 ${busy === "restart" ? "animate-spin" : ""}`} />
+                    {busy === "restart" ? t("rt-busy-restart") : t("rt-restart")}
+                  </Button>
+                ) : null}
+              </div>
             </div>
           ) : null}
         </div>
@@ -402,6 +443,7 @@ export function RuntimeView() {
               <Card>
                 <CardRow
                   label="GGUF"
+                  stackOnMobile
                   children={
                     <Picker
                       className="w-full sm:w-80"
@@ -423,11 +465,22 @@ export function RuntimeView() {
                     />
                   }
                 />
+                <CardRow label={<label htmlFor="runtime-auto-delete">{t("rt-sel-auto-delete")}</label>}>
+                  <input
+                    id="runtime-auto-delete"
+                    type="checkbox"
+                    role="switch"
+                    checked={status.autoDeleteRuntime}
+                    onChange={(event) => void toggleAutoDelete(event.target.checked)}
+                    disabled={busyAny}
+                    className="h-6 w-11 shrink-0 cursor-pointer appearance-none rounded-full border-2 border-transparent bg-input before:block before:size-5 before:rounded-full before:bg-background before:shadow-sm before:transition-transform checked:bg-primary checked:before:translate-x-5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50"
+                  />
+                </CardRow>
+                <p className="px-3.5 py-2 text-xs text-muted-foreground">{t("rt-retention-help")}</p>
               </Card>
 
               <div className="mt-4">
-                {/* 机主 2026-11-06 指令：搜索栏放回本区（缩短到 w-48，不占整行），
-                    「运行时更新」段落整段删除，检查更新按钮并入本行最右。 */}
+                {/* 搜索与过滤紧贴引擎列表，窄屏自然换行。 */}
                 <Heading>{t("rt-engines-heading")}</Heading>
                 <div className="flex flex-wrap items-center gap-2 px-4 pb-2">
                   <div className="relative w-48">
@@ -447,16 +500,6 @@ export function RuntimeView() {
                       { value: "all", label: t("rt-filter-all") },
                     ]}
                     onChange={setFilterCompat}
-                  />
-                  <Picker
-                    className="w-32"
-                    value={filterType}
-                    options={[
-                      { value: "engine", label: t("rt-filter-type-engine") },
-                      { value: "framework", label: t("rt-filter-type-framework") },
-                      { value: "all", label: t("rt-filter-type-all") },
-                    ]}
-                    onChange={setFilterType}
                   />
                   <Button
                     size="sm"
@@ -478,7 +521,6 @@ export function RuntimeView() {
                         variant="outline"
                         onClick={() => {
                           setFilterCompat("all");
-                          setFilterType("all");
                           setFilterQuery("");
                         }}
                       >
@@ -487,7 +529,7 @@ export function RuntimeView() {
                     </div>
                   ) : (
                     shownVariants.map((v) => (
-                      <div key={v.id} className="flex items-start justify-between gap-3 px-3.5 py-3">
+                      <div key={v.id} className="flex flex-col gap-2 px-3.5 py-3 sm:flex-row sm:items-start sm:justify-between">
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
                             {v.id === "vulkan" ? (
@@ -518,25 +560,6 @@ export function RuntimeView() {
                                 </Badge>
                               </>
                             ) : null}
-                            {v.selectable && (!v.installed || v.updateAvailable) ? (
-                              <Button
-                                size="sm"
-                                className="ms-1 h-6 px-2 text-xs"
-                                disabled={!usable || v.preparing || busyAny}
-                                onClick={() => void prepareRow(v, false)}
-                              >
-                                {v.preparing ? (
-                                  <>
-                                    <RefreshCw className="me-1 inline size-3 animate-spin" />
-                                    {t("rt-act-preparing")}
-                                  </>
-                                ) : v.updateAvailable ? (
-                                  t("rt-act-update-plain")
-                                ) : (
-                                  t("rt-act-install-plain")
-                                )}
-                              </Button>
-                            ) : null}
                           </div>
                           <p className="mt-0.5 truncate text-xs text-muted-foreground">
                             {v.id === "cuda"
@@ -554,7 +577,7 @@ export function RuntimeView() {
                             <p className="mt-0.5 text-xs text-primary">{t("rt-engine-downloading")}</p>
                           ) : null}
                         </div>
-                        <div className="flex shrink-0 items-center gap-2">
+                        <div className="flex w-full shrink-0 items-center justify-end gap-2 sm:w-auto">
                           {/* LM 行右侧只有三件：不适配红字 chip、下载/更新按钮、
                               ⋮ 菜单。「已安装/可更新/未下载」药丸已删（机主
                               2026-11-05 截图比对：LM 的安装态由版本徽章对表达，
@@ -568,42 +591,57 @@ export function RuntimeView() {
                               {t("rt-engine-incompatible")}
                             </span>
                           ) : null}
-                          {v.selectable ? (
-                          <div className="relative">
+                          {v.selectable && (!v.installed || v.updateAvailable) ? (
                             <Button
-                              variant="ghost"
-                              size="icon"
-                              className="size-8"
-                              aria-label="更多操作"
-                              disabled={!usable}
-                              onClick={() => setMenuFor(menuFor === v.id ? null : v.id)}
+                              size="sm"
+                              className="h-7 px-2.5 text-xs"
+                              disabled={!usable || v.preparing || busyAny}
+                              onClick={() => void prepareRow(v, false)}
                             >
-                              <MoreVertical className="size-4" />
+                              {v.preparing ? <RefreshCw className="size-3 animate-spin" /> : null}
+                              {v.preparing
+                                ? t("rt-act-preparing")
+                                : v.updateAvailable
+                                  ? t("rt-act-update-plain")
+                                  : t("rt-act-install-plain")}
                             </Button>
-                            {menuFor === v.id ? (
-                              <>
-                                <div className="fixed inset-0 z-40" onClick={() => setMenuFor(null)} />
-                                <div className="absolute end-0 bottom-full z-50 mb-1 w-44 overflow-hidden rounded-lg border border-border bg-popover py-1 shadow-lg">
-                                  <button
-                                    type="button"
-                                    className="w-full px-3 py-1.5 text-start text-sm hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
-                                    disabled={v.preparing || busyAny}
-                                    onClick={() => void prepareRow(v, true)}
-                                  >
-                                    {t("rt-menu-redownload")}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="w-full px-3 py-1.5 text-start text-sm text-destructive hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
-                                    disabled={v.preparing || busyAny}
-                                    onClick={() => void openFiles(v)}
-                                  >
-                                    {t("rt-menu-release")}
-                                  </button>
-                                </div>
-                              </>
-                            ) : null}
-                          </div>
+                          ) : null}
+                          {v.selectable ? (
+                            <div className="relative">
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="size-8"
+                                aria-label="更多操作"
+                                disabled={!usable}
+                                onClick={() => setMenuFor(menuFor === v.id ? null : v.id)}
+                              >
+                                <MoreVertical className="size-4" />
+                              </Button>
+                              {menuFor === v.id ? (
+                                <>
+                                  <div className="fixed inset-0 z-40" onClick={() => setMenuFor(null)} />
+                                  <div className="absolute end-0 bottom-full z-50 mb-1 w-44 overflow-hidden rounded-lg border border-border bg-popover py-1 shadow-lg">
+                                    <button
+                                      type="button"
+                                      className="w-full px-3 py-1.5 text-start text-sm hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+                                      disabled={v.preparing || busyAny}
+                                      onClick={() => void prepareRow(v, true)}
+                                    >
+                                      {t("rt-menu-redownload")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="w-full px-3 py-1.5 text-start text-sm text-destructive hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+                                      disabled={v.preparing || busyAny}
+                                      onClick={() => void openFiles(v)}
+                                    >
+                                      {t("rt-menu-release")}
+                                    </button>
+                                  </div>
+                                </>
+                              ) : null}
+                            </div>
                           ) : null}
                         </div>
                       </div>
@@ -612,9 +650,7 @@ export function RuntimeView() {
                 </Card>
               </div>
 
-              {/* 「已下载文件」弹层（LM「管理版本」弹窗的对应物）：该引擎
-                  全部 tag 的目录/zip 逐条列出，选哪条删哪条（机主 2026-11-05
-                  拍板，不一键清空）；生效引擎正在用的当前 tag 目录禁删，
+                  {/* 「已安装版本」弹层：只列已解压的 tag 目录；生效版本禁删，
                   服务端另有一道 409。 */}
               {filesFor ? (
                 <>
@@ -653,13 +689,12 @@ export function RuntimeView() {
                         files.map((f) => (
                           <div key={f.name} className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-muted">
                             <div className="min-w-0 flex-1">
-                              <p className="truncate font-mono text-xs" title={f.name}>
-                                {f.name}
+                              <p className="truncate text-sm font-medium">
+                                {f.tag ?? f.name}
                               </p>
                               <p className="truncate text-[11px] text-muted-foreground">
                                 {[
                                   f.sizeBytes !== null ? `${mb(f.sizeBytes)} MB` : "",
-                                  f.tag ?? "",
                                   f.inUse ? t("rt-file-in-use") : "",
                                 ]
                                   .filter((piece) => piece.length > 0)
@@ -672,7 +707,7 @@ export function RuntimeView() {
                               className="size-7 shrink-0 text-destructive"
                               disabled={f.inUse || busyAny}
                               title={f.inUse ? t("rt-file-in-use") : undefined}
-                              aria-label={t("rt-file-delete")}
+                              aria-label={t("rt-file-delete", { tag: f.tag ?? f.name })}
                               onClick={() => void releaseFile(f.name)}
                             >
                               <Trash2 className="size-3.5" />

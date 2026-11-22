@@ -749,6 +749,7 @@ export async function handleRuntimeStatus(deps: MemoryApiDeps): Promise<Response
     // 「待重启」，是「下次启动用它」——选中的值背后没有在跑的实例可落后。
     variantPending: servedVariant !== null && servedVariant !== selected,
     autoPrepareRuntime: serviceCfg.autoPrepareRuntime,
+    autoDeleteRuntime: serviceCfg.autoDeleteRuntime,
     // 自动对齐（一直保持最新）把 runtime.json 写新后，装载期 tag 与现值不等：
     // 与变体 pending 同款语义，横幅提示重启（行身份不变，重启只为换 spawn
     // 用的运行时）。
@@ -1065,6 +1066,15 @@ export function setAutoPrepareRuntime(body: unknown): Response {
   return ok({ enabled });
 }
 
+/** POST /api/runtime/auto-delete — independent of automatic updates. */
+export function setAutoDeleteRuntime(body: unknown): Response {
+  const enabled = (body as { enabled?: unknown } | null)?.enabled;
+  if (typeof enabled !== "boolean") return fail("enabled 必须是 true 或 false", 400);
+  const saved = saveServiceOptions({ autoDeleteRuntime: enabled });
+  if (!saved.ok) return fail(saved.error ?? "保存失败", saved.status ?? 500);
+  return ok({ enabled });
+}
+
 /**
  * POST /api/runtime/prepare { variant, force? } — 后台取件：server.mjs
  * `--variant X --ensure`（下载→sha 校验→解压即退，不起服务、不校验 GPU）。
@@ -1096,9 +1106,9 @@ export async function prepareRuntimeVariant(
 }
 
 /**
- * GET /api/runtime/files?variant=X — 该变体在盘上的全部已下载文件（所有
- * tag：当前的、旧 tag 孤儿、残留 zip 都在）。`inUse` = 生效引擎正在用的
- * 当前 tag 目录：页面据此禁用那一行的删除按钮，删除接口还有一道 409。
+ * GET /api/runtime/files?variant=X — 该变体已安装的版本目录（所有 tag，
+ * 不暴露下载用的临时 zip）。`inUse` = 生效引擎正在用的当前 tag 目录：页面
+ * 据此禁用那一行的删除按钮，删除接口还有一道 409。
  */
 export function listRuntimeFilesApi(deps: MemoryApiDeps, requestUrl: string): Response {
   const variant = new URL(requestUrl).searchParams.get("variant");
@@ -1114,10 +1124,12 @@ export function listRuntimeFilesApi(deps: MemoryApiDeps, requestUrl: string): Re
   const currentDir = path.basename(effectiveRuntimeDirPath(variant));
   const active = deps.runtime.activeVariant;
   return ok({
-    files: listRuntimeFiles(variant).map((entry) => ({
-      ...entry,
-      inUse: variant === active && entry.name === currentDir,
-    })),
+    files: listRuntimeFiles(variant)
+      .filter((entry) => entry.kind === "directory")
+      .map((entry) => ({
+        ...entry,
+        inUse: variant === active && entry.name === currentDir,
+      })),
   });
 }
 

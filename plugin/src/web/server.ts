@@ -55,6 +55,7 @@ import {
   selectRuntimeVariant,
   checkRuntimeUpdates,
   setAutoPrepareRuntime,
+  setAutoDeleteRuntime,
   prepareRuntimeVariant,
   releaseRuntimeVariant,
   listRuntimeFilesApi,
@@ -380,15 +381,15 @@ export async function startWebServer(
           });
         }
       }
-      if (pathname === "/api/runtime/auto-prepare" && request.method === "POST") {
+      if ((pathname === "/api/runtime/auto-prepare" || pathname === "/api/runtime/auto-delete") && request.method === "POST") {
         try {
           const body = await request.json().catch(() => ({}));
-          const response = setAutoPrepareRuntime(body);
-          if (response.ok) log("api POST /api/runtime/auto-prepare: ok");
+          const response = pathname.endsWith("auto-delete") ? setAutoDeleteRuntime(body) : setAutoPrepareRuntime(body);
+          if (response.ok) log(`api POST ${pathname}: ok`);
           return response;
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
-          log("api POST /api/runtime/auto-prepare failed", detail);
+          log(`api POST ${pathname} failed`, detail);
           return new Response(JSON.stringify({ success: false, error: detail }), {
             status: 500,
             headers: { "content-type": "application/json; charset=utf-8" },

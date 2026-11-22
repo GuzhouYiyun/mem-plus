@@ -93,9 +93,11 @@ export function createDreamingRun(deps: DreamingRunDeps): () => Promise<void> {
         complete: async ({
           message,
           extraSystemPrompt,
+          timeoutMs,
         }: {
           message: string;
           extraSystemPrompt?: string;
+          timeoutMs?: number;
         }) => {
           const result = await completeThroughHost(
             ctx,
@@ -103,6 +105,7 @@ export function createDreamingRun(deps: DreamingRunDeps): () => Promise<void> {
               purpose: "promotion consolidation",
               prompt: message,
               ...(extraSystemPrompt ? { systemPrompt: extraSystemPrompt } : {}),
+              ...(timeoutMs ? { timeoutMs } : {}),
               ...(hostedModel ? { model: hostedModel } : {}),
             },
             log,
@@ -125,6 +128,7 @@ export function createDreamingRun(deps: DreamingRunDeps): () => Promise<void> {
       const result = await runDreamingSweepPhases({
         agentId: "main",
         workspaceDir: memoryHomeDir(),
+        includeProjectDailyNotes: true,
         pluginConfig: {
           dreaming: {
             enabled: true,

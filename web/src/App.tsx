@@ -97,11 +97,12 @@ export default function App() {
             </Button>
             <a
               href={ROUTES.promptFiles}
-              className="truncate text-[13px] font-medium text-foreground"
+              className="min-w-0 truncate text-[13px] font-medium text-foreground"
               onClick={onHomeClick}
             >
               {t("brand")}
             </a>
+            <span className="shrink-0 text-[10px] text-muted-foreground">v{__APP_VERSION__}</span>
           </div>
 
           <div className="mx-auto flex w-full max-w-[76rem] flex-1 flex-col gap-5 overflow-y-auto overflow-x-hidden px-4 py-5 [scrollbar-gutter:stable] md:px-8 md:py-7">

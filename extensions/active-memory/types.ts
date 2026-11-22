@@ -1,3 +1,4 @@
+// Port: docs/memory-chain.md §5; this contract needs no host plugin registration runtime.
 import type { OpenClawPluginToolContext } from "openclaw/plugin-sdk/plugin-entry";
 import type { SessionTranscriptTargetParams } from "openclaw/plugin-sdk/session-transcript-runtime";
 

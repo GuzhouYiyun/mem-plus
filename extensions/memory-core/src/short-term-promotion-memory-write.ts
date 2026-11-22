@@ -20,9 +20,16 @@ export function buildPromotionMarker(candidateKey: string): string {
 
 export function extractPromotionKeys(content: string): string[] {
   // Source paths can contain spaces; the comment boundary terminates a key.
-  return [...content.matchAll(/<!--\s*openclaw-memory-promotion:([^\n]*?)\s*-->/giu)]
+  const keys = [...content.matchAll(/<!--\s*openclaw-memory-promotion:([^\n]*?)\s*-->/giu)]
     .map((match) => match[1]?.trim())
     .filter((key): key is string => Boolean(key));
+  // Keep every L2 contributor reachable for session forget and origin retention.
+  // A scene is review-only; these keys do not make its prose promotion evidence.
+  for (const scene of content.matchAll(/<!-- mem-plus-scene:(.*?) -->/gu)) {
+    try { keys.push(...scene[1]!.split(" ").map(key => decodeURIComponent(key))); }
+    catch { /* A malformed owner-edited marker supplies no source identity. */ }
+  }
+  return [...new Set(keys)];
 }
 
 export class MemoryWriteConflictError extends Error {
