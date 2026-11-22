@@ -386,6 +386,9 @@ MIT。其中包含的第三方代码：
 | 来源 | 范围 | 许可 | 版权 |
 |---|---|---|---|
 | [openclaw](https://github.com/openclaw/openclaw) | `src/`、`extensions/`、`packages/` 下记忆相关模块的副本 | MIT | Copyright (c) 2026 OpenClaw Foundation |
-| [opencode-mem](https://github.com/tickernelz/opencode-mem) | 记忆浏览器的界面布局与前端框架 | MIT | Copyright (c) 2025 Zhafron Adani Kautsar |
+| [opencode-mem](https://github.com/tickernelz/opencode-mem) | 记忆浏览器的界面布局与前端框架，`extensions/memory-core/src/capture/` 捕获管线 | MIT | Copyright (c) 2025 Zhafron Adani Kautsar |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) | 安装器内嵌的向量推理运行时 zip（`llama-server`） | MIT | Copyright (c) 2023-2026 The ggml authors |
+
+另有仅借设计、未抄代码的参考项目（TencentDB-Agent-Memory、Kelivo、AstrBot memory-core、Dsh-GuLu 等），列在 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) 末节。
 
 完整许可文本见 [LICENSE](./LICENSE) 与 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
