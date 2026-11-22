@@ -440,13 +440,23 @@ async function applyLatestNightly() {
  * zip 删掉的代价 = 目录半截损坏时没有本地重解的自愈，改走重下载；这正是
  * LM 自己的行为（pack 装完即弃，修复 = 重新下载）。被运行中的 llama-server
  * 锁住就跳过记日志——best-effort，下次对齐再清，绝不让清理弄崩准备流程。
+ *
+ * 下载/解压半成品（`.part` / `.tmp`）也归本函数清：失败当场清是一道
+ * （downloadTo / extractZip 的 catch），这里兜崩溃残留——2026-11-22 实测
+ * 本机攒了 43 个 .part + 5 个 .tmp 共 984 MB，两周无人扫。
  */
 function sweepRuntimeOrphans(dir) {
   const runtimeRoot = path.dirname(dir);
   const family = releaseVariantString(config.variant);
   const keep = new Set([path.basename(dir)]);
-  // 目录与 ZIP 只清当前家族，避免删掉其他变体并行准备时尚未解压的包。
-  const zipRe = new RegExp(`^llama-b\\d+-bin-win-${family.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-x64\\.zip$`);
+  const famEsc = family.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // 目录、ZIP 与半成品只清当前家族，避免删掉其他变体并行准备时尚未解压的包。
+  const zipRe = new RegExp(`^llama-b\\d+-bin-win-${famEsc}-x64\\.zip$`);
+  // 同家族半成品只可能在持有本家族锁时产生——下载与解压全在
+  // ensureRuntimeLocked 内，本函数的调用点也全在锁内——锁内见到即孤儿。
+  // 别的家族在自己的锁里可能正下着、正解着，按家族过滤不碰。
+  const partRe = new RegExp(`^llama-b\\d+-bin-win-${famEsc}-x64\\.zip\\.\\d+\\.part$`);
+  const tmpRe = new RegExp(`^llama-b\\d+-win-${famEsc}-x64\\.tmp$`);
   let entries;
   try {
     entries = readdirSync(runtimeRoot);
@@ -464,7 +474,8 @@ function sweepRuntimeOrphans(dir) {
     } catch {
       continue; // 扫的刹那被删了，正合我意
     }
-    if (isDir || !zipRe.test(entry)) continue;
+    const orphan = isDir ? tmpRe.test(entry) : zipRe.test(entry) || partRe.test(entry);
+    if (!orphan) continue;
     try {
       rmSync(full, { recursive: true, force: true });
       removed += 1;
@@ -625,7 +636,14 @@ async function ensureRuntimeLocked() {
       // 共用 .part 会互踩（实测 rename ENOENT）。
       const partPath = `${zipPath}.${process.pid}.part`;
       log(`downloading runtime ${pack.file} (${Math.round(pack.sizeBytes / 1e6)} MB) from GitHub releases`);
-      await downloadTo(downloadUrl(pack.file), partPath);
+      try {
+        await downloadTo(downloadUrl(pack.file), partPath);
+      } catch (error) {
+        // 失败当场清半截包：不留 39 MB 的 .part 等两周后的清扫（2026-11-22
+        // 实测 43 个残包 477 MB）。锁内清自己刚写的文件，无并发问题。
+        rmSync(partPath, { force: true });
+        throw error;
+      }
       renameSync(partPath, zipPath);
       log(`runtime downloaded: ${zipPath}`);
     }
@@ -643,11 +661,17 @@ async function ensureRuntimeLocked() {
   const tmp = `${dir}.tmp`;
   rmSync(tmp, { recursive: true, force: true });
   mkdirSync(tmp, { recursive: true });
-  for (const pack of packs) {
-    await extractZip(path.join(runtimeRoot, pack.file), tmp);
-  }
-  if (!existsSync(path.join(tmp, "llama-server.exe"))) {
-    throw new Error(`runtime zip extracted but llama-server.exe missing in ${tmp}`);
+  try {
+    for (const pack of packs) {
+      await extractZip(path.join(runtimeRoot, pack.file), tmp);
+    }
+    if (!existsSync(path.join(tmp, "llama-server.exe"))) {
+      throw new Error(`runtime zip extracted but llama-server.exe missing in ${tmp}`);
+    }
+  } catch (error) {
+    // 失败当场清半截目录：同上，不留 100 MB 的 .tmp 等下次 tag 漂移才被扫。
+    rmSync(tmp, { recursive: true, force: true });
+    throw error;
   }
   rmSync(dir, { recursive: true, force: true });
   renameSync(tmp, dir);

@@ -124,6 +124,44 @@ try {
   context.httpGet = async () => ({ status: 200, body: JSON.stringify({ service: "mem-plus", variant: "cpu" }) });
   await vm.runInContext("ensureRuntime()", context);
   check("legacy service postpones eviction", () => assert.ok(fs.existsSync(dir(1, "cpu", runtimeRoot))));
+
+  // Half-finished staging: same-family .part/.tmp are orphans under the lock
+  // and get swept; another family's staging is left alone (its own lock may be
+  // mid-download/mid-extract right now).
+  const stalePart = path.join(runtimeRoot, "llama-b9-bin-win-cpu-x64.zip.424242.part");
+  const staleTmp = path.join(runtimeRoot, "llama-b9-win-cpu-x64.tmp");
+  const otherPart = path.join(runtimeRoot, "llama-b9-bin-win-vulkan-x64.zip.424242.part");
+  const otherTmp = path.join(runtimeRoot, "llama-b9-win-vulkan-x64.tmp");
+  fs.writeFileSync(stalePart, "half");
+  fs.mkdirSync(staleTmp); fs.writeFileSync(path.join(staleTmp, "x"), "x");
+  fs.writeFileSync(otherPart, "half");
+  fs.mkdirSync(otherTmp); fs.writeFileSync(path.join(otherTmp, "x"), "x");
+  await vm.runInContext("ensureRuntime()", context);
+  check("stale same-family staging swept", () => {
+    assert.equal(fs.existsSync(stalePart), false);
+    assert.equal(fs.existsSync(staleTmp), false);
+  });
+  check("other family staging preserved", () => {
+    assert.ok(fs.existsSync(otherPart));
+    assert.ok(fs.existsSync(otherTmp));
+  });
+
+  // A failed download/extract must not leave its own staging behind.
+  fs.rmSync(current, { recursive: true, force: true });
+  context.downloadTo = async (_, file) => { fs.writeFileSync(file, "half"); throw new Error("network down"); };
+  await assert.rejects(() => vm.runInContext("ensureRuntime()", context), /network down/);
+  check("failed download leaves no .part", () => {
+    assert.deepEqual(fs.readdirSync(runtimeRoot).filter((n) => /^llama-b\d+-bin-win-cpu-x64\.zip\.\d+\.part$/.test(n)), []);
+  });
+  context.downloadTo = async (_, file) => fs.writeFileSync(file, "zip");
+  context.extractZip = async (_, target) => {
+    fs.writeFileSync(path.join(target, "half.exe"), "half");
+    throw new Error("extract boom");
+  };
+  await assert.rejects(() => vm.runInContext("ensureRuntime()", context), /extract boom/);
+  check("failed extraction leaves no .tmp", () => {
+    assert.equal(fs.existsSync(path.join(runtimeRoot, "llama-b8-win-cpu-x64.tmp")), false);
+  });
   console.log(`${passed} probes passed`);
 } finally {
   if (worker && worker.exitCode === null) {
