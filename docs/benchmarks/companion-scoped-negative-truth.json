@@ -1,0 +1,50 @@
+[
+  {
+    "query": "只看 2026-11-16 的 C++ 项目记录，0-1 背包示例的背包容量和物品总数分别是多少？",
+    "workspace": "C:\\Users\\21991\\repos\\c++",
+    "activeProjectKeys": ["path:C:\\Users\\21991\\repos\\c++"],
+    "filters": {"project": "c--e0ae4a", "since": "2026-11-16", "until": "2026-11-16"},
+    "expected": [],
+    "kind": "negative",
+    "noAnswer": true,
+    "reviewedScope": {"memory/c--e0ae4a/2026-11-16.md": "1b02a792ace48bc38cd49c483126147fb984d4d6a3126a5f2ec1a93a10fed6d7"}
+  },
+  {
+    "query": "只看 2026-11-16 的 C++ 项目记录，N 皇后从 829ms 加速到 17ms 的测试使用哪款 CPU、哪个编译器版本？",
+    "workspace": "C:\\Users\\21991\\repos\\c++",
+    "activeProjectKeys": ["path:C:\\Users\\21991\\repos\\c++"],
+    "filters": {"project": "c--e0ae4a", "since": "2026-11-16", "until": "2026-11-16"},
+    "expected": [],
+    "kind": "negative",
+    "noAnswer": true,
+    "reviewedScope": {"memory/c--e0ae4a/2026-11-16.md": "1b02a792ace48bc38cd49c483126147fb984d4d6a3126a5f2ec1a93a10fed6d7"}
+  },
+  {
+    "query": "只看 2026-11-16 用户目录的记录，X87S 键盘购买价格和订单号分别是多少？",
+    "workspace": "C:\\Users\\21991",
+    "activeProjectKeys": ["path:C:\\Users\\21991"],
+    "filters": {"project": "21991--712362", "since": "2026-11-16", "until": "2026-11-16"},
+    "expected": [],
+    "kind": "negative",
+    "noAnswer": true,
+    "reviewedScope": {
+      "memory/21991--712362/2026-11-16-image-question.md": "e8d99421f36cbc74284f613e764ad795f778a0304689c324ee3141d471a349ab",
+      "memory/21991--712362/2026-11-16-pavise-exe-阻止定时息屏.md": "03c170ec7450d8a6dfdf708250f65d231c62c22d462525e8cbffe51f8e247a82",
+      "memory/21991--712362/2026-11-16.md": "2d646e8bfb7851a7bcbeba28644c41c4db6af72db8fd688fc560b69edef6ab52"
+    }
+  },
+  {
+    "query": "只看 2026-11-16 用户目录的记录，X87S 固件升级包的 SHA-256 校验值是什么？",
+    "workspace": "C:\\Users\\21991",
+    "activeProjectKeys": ["path:C:\\Users\\21991"],
+    "filters": {"project": "21991--712362", "since": "2026-11-16", "until": "2026-11-16"},
+    "expected": [],
+    "kind": "negative",
+    "noAnswer": true,
+    "reviewedScope": {
+      "memory/21991--712362/2026-11-16-image-question.md": "e8d99421f36cbc74284f613e764ad795f778a0304689c324ee3141d471a349ab",
+      "memory/21991--712362/2026-11-16-pavise-exe-阻止定时息屏.md": "03c170ec7450d8a6dfdf708250f65d231c62c22d462525e8cbffe51f8e247a82",
+      "memory/21991--712362/2026-11-16.md": "2d646e8bfb7851a7bcbeba28644c41c4db6af72db8fd688fc560b69edef6ab52"
+    }
+  }
+]

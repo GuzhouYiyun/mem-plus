@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { evaluateMemoryRetrieval, type EvalOptions } from "./eval-memory-retrieval.mts";
 import { indexDocument, indexPath, openIndexAt, search, storeVector } from "../plugin/src/memory-index.ts";
-import { memoryHomeDir } from "../plugin/src/paths.ts";
+import { memoryHomeDir, projectSlug } from "../plugin/src/paths.ts";
 import { resolveProjectKey } from "../plugin/src/project-key.ts";
 
 const scratch = process.platform === "win32" ? path.join(os.tmpdir(), "opencode") : os.tmpdir();
@@ -82,7 +82,11 @@ try {
   // Same model name is insufficient: malformed cached vectors must be re-embedded.
   fs.writeFileSync(cache, JSON.stringify({ model: "probe", vectors: Object.fromEntries(queries.map(query => [query, [1, 0]])) }));
   const before = Date.now();
+  const revisionBeforeEval = db.prepare("SELECT revision FROM memory_index_state WHERE id = 1").get();
   const report = await evaluateMemoryRetrieval(options);
+  check("evaluation never reconciles or mutates its frozen snapshot", () => {
+    assert.deepEqual(db.prepare("SELECT revision FROM memory_index_state WHERE id = 1").get(), revisionBeforeEval);
+  });
   check("dimensions are checked and only indexed cases are embedded", () => {
     assert.equal(fetches, 4); assert.equal(report.dimensions, 3);
     assert.deepEqual(report.cases.map(item => item.evaluated), [true, true, true, false, false, false]);
@@ -170,6 +174,54 @@ try {
     assert.equal(negativeReport.negatives.hybrid.rejectionRate, 0.5);
     assert.ok(negativeReport.cases.every(item => item.evaluated));
   });
+  const scopedTruth = path.join(root, "scoped-truth.json");
+  const scopedWorkspace = path.join(root, "second-workspace");
+  const scopedSlug = projectSlug(scopedWorkspace);
+  const scopedSource = `memory/${scopedSlug}/2026-11-01.md`;
+  put(scopedSource);
+  put("MEMORY.md");
+  fs.writeFileSync(scopedTruth, JSON.stringify([
+    { ...anchored, workspace: scopedWorkspace, activeProjectKeys: [key], expected: [`${scopedSource}#L3`], sourceHashes: undefined,
+      filters: { currentProjectOnly: true, since: "2026-11-01", until: "2026-11-01" } },
+    { ...anchored, filters: { project: "probe", since: "2026-11-01", until: "2026-11-01" } },
+    { ...anchored, workspace: scopedWorkspace, filters: { currentProjectOnly: true },
+      expected: ["MEMORY.md#L3"], sourceHashes: undefined },
+  ]));
+  const scopedReport = await evaluateMemoryRetrieval({ ...options, truth: scopedTruth });
+  const scopedKey = await resolveProjectKey(scopedWorkspace);
+  check("case workspace and explicit SQL scopes reach all production search modes", () => {
+    assert.equal(scopedReport.cases[0]!.workspace, scopedWorkspace);
+    assert.equal(scopedReport.cases[0]!.currentProject, scopedSlug);
+    assert.deepEqual(scopedReport.cases[2]!.activeProjectKeys, [scopedKey]);
+    // Deliberately different keys: ranking context must not replace directory isolation.
+    assert.deepEqual(scopedReport.cases[0]!.activeProjectKeys, [key]);
+    for (const mode of ["text", "hybrid", "vector"] as const) {
+      assert.ok(scopedReport.cases[0]!.modes[mode].hits.length > 0);
+      assert.ok(scopedReport.cases[1]!.modes[mode].availableRank > 0);
+      assert.ok(scopedReport.cases[0]!.modes[mode].hits.every(hit => hit.path === scopedSource));
+      assert.ok(scopedReport.cases[1]!.modes[mode].hits.every(hit => hit.path === present));
+      assert.ok(scopedReport.cases[2]!.modes[mode].hits.some(hit => hit.path === "MEMORY.md"));
+      assert.ok(scopedReport.cases[2]!.modes[mode].hits.every(hit => hit.path === scopedSource || hit.path === "MEMORY.md"));
+    }
+  });
+  const auditedTruth = path.join(root, "audited-truth.json");
+  const audited = { query: "quartzprobe unrecorded price", expected: [], kind: "negative", noAnswer: true,
+    filters: { project: scopedSlug, since: "2026-11-01", until: "2026-11-01" },
+    reviewedScope: { [scopedSource]: fileHash(path.join(home, scopedSource)) } };
+  fs.writeFileSync(auditedTruth, JSON.stringify([audited]));
+  const auditedReport = await evaluateMemoryRetrieval({ ...options, truth: auditedTruth });
+  const scopedText = fs.readFileSync(path.join(home, scopedSource), "utf8");
+  fs.appendFileSync(path.join(home, scopedSource), "unreviewed content\n");
+  await assert.rejects(evaluateMemoryRetrieval({ ...options, truth: auditedTruth }), /Reviewed scope differs from file/);
+  fs.writeFileSync(path.join(home, scopedSource), scopedText);
+  put(`memory/${scopedSlug}/2026-11-01-extra.md`);
+  await assert.rejects(evaluateMemoryRetrieval({ ...options, truth: auditedTruth }), /Reviewed scope differs from snapshot/);
+  check("bounded no-answer labels reject changed files and unreviewed sources", () => {
+    assert.equal(auditedReport.truth.scopeBoundNegativeCases, 1);
+    assert.equal(auditedReport.all.hybrid.total, 0);
+    assert.equal(auditedReport.negatives.hybrid.total, 1);
+  });
+  const snapshotControl = await evaluateMemoryRetrieval(options);
   const snapshotHash = fileHash(snapshot);
   const truthHash = fileHash(truth);
   fs.mkdirSync(path.dirname(indexPath()), { recursive: true });
@@ -193,7 +245,7 @@ try {
     snapshot: path.join(root, "prepared.db"), output: path.join(root, "prepared.json") });
   check("VACUUM INTO evaluates an isolated snapshot without changing the source index", () => {
     assert.equal(fileHash(indexPath()), liveHash);
-    assert.deepEqual(prepared.availableOnly, report.availableOnly);
+    assert.deepEqual(prepared.availableOnly, snapshotControl.availableOnly);
   });
   const invalid = path.join(root, "invalid.json");
   fs.writeFileSync(invalid, JSON.stringify([{ query: "escape", expected: ["../secret.md"], kind: "experience" }]));
@@ -204,9 +256,18 @@ try {
     { query: "empty positive", expected: [], kind: "experience" },
     { query: "contradictory label", expected: [present], kind: "negative", noAnswer: true },
     { ...anchored, sourceHashes: { [present]: "invalid" } },
+    { ...anchored, workspace: "relative-project" },
+    { ...anchored, filters: { corpus: "all" } },
+    { ...anchored, filters: { project: "../probe" } },
+    { ...anchored, filters: { project: "probe", currentProjectOnly: true } },
+    { ...anchored, filters: { since: "2026-02-30" } },
+    { ...anchored, filters: { since: "2026-11-02", until: "2026-11-01" } },
+    { ...anchored, reviewedScope: { [present]: "f".repeat(64) } },
+    { ...audited, filters: { currentProjectOnly: true } },
+    { ...audited, reviewedScope: { [`${scopedSource}#L3`]: "f".repeat(64) } },
   ]) {
     fs.writeFileSync(invalid, JSON.stringify([item]));
-    await assert.rejects(evaluateMemoryRetrieval({ ...options, truth: invalid }), /Invalid truth case|Invalid source hashes/);
+    await assert.rejects(evaluateMemoryRetrieval({ ...options, truth: invalid }), /Invalid truth case|Invalid source hashes|Invalid case|Invalid reviewed scope/);
   }
   check("invalid truth and options fail without creating an empty database", () => {
     assert.equal(fs.existsSync(path.join(root, "absent.db")), false);

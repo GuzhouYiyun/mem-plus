@@ -122,6 +122,12 @@ SHA-256 为 `e89b20af45fd0bca2e2e8034242a0f81e2d9b2d71a6bcad7d254bce711ba56b9`�
 `eval-old-final-2026-11-26.json` 与 `eval-answer-ranking-diagnosis-2026-11-26.json`。
 其中试验接入 hybrid 的报告另列为 `eval-answer-after-2026-11-26.json`，不代表当前行为。
 
+## 多项目与限定语料后续评估
+
+同一旧快照的其他三个项目十题、实际跨项目上下文、项目隔离对照和四条限定语料负例，见
+[多项目评估记录](companion-cross-project-baseline.md)。该记录区分各自在来源项目中查询与
+从 mem-plus 查询其他项目，保留了后者 hybrid 前八 0/10 的真实缺口；不据此调整生产参数。
+
 ## 复测
 
 已有快照和向量缓存时可离线重跑。缺少查询向量时要求嵌入服务已经热启动；评估器不启动服务。

@@ -1,0 +1,82 @@
+[
+  {
+    "query": "Harmony_oldman 清理时，节点固件迁到哪个源文件，由哪个脚本同步？",
+    "workspace": "C:\\Users\\21991\\Desktop\\Harmony_oldman",
+    "expected": ["memory/harmony_oldman--6973dd/2026-11-14.md#L7", "memory/harmony_oldman--6973dd/2026-11-14.md#L21"],
+    "kind": "experience",
+    "activeProjectKeys": ["path:C:\\Users\\21991\\Desktop\\Harmony_oldman"],
+    "sourceHashes": {"memory/harmony_oldman--6973dd/2026-11-14.md": "a12b53b8b8bde3930ad02c1b2536e32bfb8f024501118f69fdef78b4b20f7ba2"}
+  },
+  {
+    "query": "当时查出的 iot_db 是比赛项目的数据，还是哪个键鼠程序的残留？",
+    "workspace": "C:\\Users\\21991\\Desktop\\Harmony_oldman",
+    "expected": ["memory/harmony_oldman--6973dd/2026-10-18-鸿蒙老头.md#L398-L404"],
+    "kind": "experience",
+    "activeProjectKeys": ["path:C:\\Users\\21991\\Desktop\\Harmony_oldman"],
+    "sourceHashes": {"memory/harmony_oldman--6973dd/2026-10-18-鸿蒙老头.md": "15a9c38bce96205bac1d9c850a4c0b3c2e62ff4752bd3076abe727f4bbedaa7f"}
+  },
+  {
+    "query": "之前推导零一背包时，一维 DP 的容量循环用什么顺序，为什么？",
+    "workspace": "C:\\Users\\21991\\repos\\c++",
+    "expected": ["memory/c--e0ae4a/2026-11-16.md#L17"],
+    "kind": "experience",
+    "activeProjectKeys": ["path:C:\\Users\\21991\\repos\\c++"],
+    "sourceHashes": {"memory/c--e0ae4a/2026-11-16.md": "1b02a792ace48bc38cd49c483126147fb984d4d6a3126a5f2ec1a93a10fed6d7"}
+  },
+  {
+    "query": "N 皇后逐格回溯为何退化成单路径贪心，当时漏了哪条分支？",
+    "workspace": "C:\\Users\\21991\\repos\\c++",
+    "expected": ["memory/c--e0ae4a/2026-11-16.md#L31", "memory/c--e0ae4a/2026-11-16.md#L45"],
+    "kind": "experience",
+    "activeProjectKeys": ["path:C:\\Users\\21991\\repos\\c++"],
+    "sourceHashes": {"memory/c--e0ae4a/2026-11-16.md": "1b02a792ace48bc38cd49c483126147fb984d4d6a3126a5f2ec1a93a10fed6d7"}
+  },
+  {
+    "query": "讨论页面卡顿时，我提出禁用滚动，另外希望增加哪两种查看方式？",
+    "workspace": "C:\\Users\\21991\\repos\\c++",
+    "expected": ["memory/c--e0ae4a/2026-11-18.md#L3"],
+    "kind": "decision",
+    "activeProjectKeys": ["path:C:\\Users\\21991\\repos\\c++"],
+    "sourceHashes": {"memory/c--e0ae4a/2026-11-18.md": "4b1c55bddccb975cf5c9505c37e57afc7ea1bed944af4b4417edfe9f3ebc9bba"}
+  },
+  {
+    "query": "那次搜索前确认题目状态，具体读取了哪三个 sc 截图文件？",
+    "workspace": "C:\\Users\\21991\\repos\\c++",
+    "expected": ["memory/c--e0ae4a/2026-11-19.md#L44"],
+    "kind": "experience",
+    "activeProjectKeys": ["path:C:\\Users\\21991\\repos\\c++"],
+    "sourceHashes": {"memory/c--e0ae4a/2026-11-19.md": "8b5430a267cede801489e5e1e6bebf833b659e0fb5bce7bf86979189e73627e9"}
+  },
+  {
+    "query": "film 组件连不上时，用什么 FilmCraft 命令查看 MCP 帮助？",
+    "workspace": "C:\\Users\\21991",
+    "expected": ["memory/21991--712362/2026-11-09.md#L21"],
+    "kind": "experience",
+    "activeProjectKeys": ["path:C:\\Users\\21991"],
+    "sourceHashes": {"memory/21991--712362/2026-11-09.md": "8065d8ed51b62e8ca523e505b1c588b8dd87818a0ac66c7e77f0770e6b0eeba6"}
+  },
+  {
+    "query": "添加 DreamEaters 时应该选哪个 exe，为什么不选外层启动器？",
+    "workspace": "C:\\Users\\21991",
+    "expected": ["memory/21991--712362/2026-11-15.md#L7"],
+    "kind": "experience",
+    "activeProjectKeys": ["path:C:\\Users\\21991"],
+    "sourceHashes": {"memory/21991--712362/2026-11-15.md": "ac5d1592d6b247ea1a6dc002b5a58c30c4c250de6c28e22d8c36b4cb49f7e156"}
+  },
+  {
+    "query": "X87S 充电灯一直亮时，之前建议用什么组合键确认真实电量？",
+    "workspace": "C:\\Users\\21991",
+    "expected": ["memory/21991--712362/2026-11-16.md#L17"],
+    "kind": "experience",
+    "activeProjectKeys": ["path:C:\\Users\\21991"],
+    "sourceHashes": {"memory/21991--712362/2026-11-16.md": "2d646e8bfb7851a7bcbeba28644c41c4db6af72db8fd688fc560b69edef6ab52"}
+  },
+  {
+    "query": "ID_3280 的 X87S 灯效该装哪代 E HUB，能否使用 3.0 或联名版驱动？",
+    "workspace": "C:\\Users\\21991",
+    "expected": ["memory/21991--712362/2026-11-16.md#L31"],
+    "kind": "experience",
+    "activeProjectKeys": ["path:C:\\Users\\21991"],
+    "sourceHashes": {"memory/21991--712362/2026-11-16.md": "2d646e8bfb7851a7bcbeba28644c41c4db6af72db8fd688fc560b69edef6ab52"}
+  }
+]

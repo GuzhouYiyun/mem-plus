@@ -1,5 +1,5 @@
-// Run with bun. The live index is read only through VACUUM INTO; all schema
-// reconciliation and searches use the snapshot. Embeddings reuse a warm service.
+// Run with bun. The live index is read only through VACUUM INTO; searches open
+// an existing production-schema snapshot read-only. Embeddings reuse a warm service.
 // Truth labels accept relative paths or path#Lx-Ly. Optional sourceHashes bind
 // labels to reviewed UTF-8 source hashes in both the snapshot and source home.
 // A no-answer case uses noAnswer: true and expected: []; rejection is reported
@@ -11,16 +11,21 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { search, openIndexAt, indexPath, RANKING, type SearchHit } from "../plugin/src/memory-index.ts";
+import { search, indexPath, RANKING, type SearchFilters, type SearchHit } from "../plugin/src/memory-index.ts";
 import { memoryHomeDir, projectSlug } from "../plugin/src/paths.ts";
 import { resolveProjectKey } from "../plugin/src/project-key.ts";
 
 type TruthCase = {
   query: string; expected: string[]; kind: string; activeProjectKeys?: string[];
+  /** Ranking context and SQL scope are separate; a project key does not isolate retrieval. */
+  workspace?: string;
+  filters?: Omit<SearchFilters, "corpus">;
   /** Explicit no-answer labels are scored separately from positive recall. */
   noAnswer?: boolean;
   /** Bind passage labels to the reviewed source version, without changing old truth sets. */
   sourceHashes?: Record<string, string>;
+  /** Optional closed-corpus audit for no-answer labels with explicit project/date bounds. */
+  reviewedScope?: Record<string, string>;
 };
 type Expected = { path: string; from?: number; to?: number };
 export type EvalOptions = {
@@ -62,12 +67,38 @@ function readTruth(text: string): TruthCase[] {
         item.activeProjectKeys.some((key: unknown) => typeof key !== "string" || !key.trim())))) {
       throw new Error("Invalid truth case: query, expected sources and kind are required");
     }
+    if (item.workspace !== undefined && (typeof item.workspace !== "string" || !path.isAbsolute(item.workspace))) {
+      throw new Error("Invalid case workspace: use an absolute path");
+    }
+    if (item.filters !== undefined) {
+      const filters = item.filters;
+      const validDay = (day: unknown) => typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day) &&
+        Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0, 10) === day;
+      if (!filters || typeof filters !== "object" || Array.isArray(filters) ||
+        Object.keys(filters).some(key => !["project", "since", "until", "currentProjectOnly"].includes(key)) ||
+        (filters.project !== undefined && (typeof filters.project !== "string" || !filters.project.trim() || /[\\/]/.test(filters.project) || [".", ".."].includes(filters.project))) ||
+        (filters.currentProjectOnly !== undefined && typeof filters.currentProjectOnly !== "boolean") ||
+        (filters.project !== undefined && filters.currentProjectOnly === true) ||
+        (filters.since !== undefined && !validDay(filters.since)) || (filters.until !== undefined && !validDay(filters.until)) ||
+        (filters.since !== undefined && filters.until !== undefined && filters.since > filters.until)) {
+        throw new Error("Invalid case filters: use a project slug, currentProjectOnly or ISO date bounds");
+      }
+    }
     item.expected.forEach(parseExpected);
     if (item.sourceHashes !== undefined) {
       const paths = new Set(item.expected.map((value: string) => parseExpected(value).path));
       if (!item.sourceHashes || typeof item.sourceHashes !== "object" || Array.isArray(item.sourceHashes) ||
         Object.entries(item.sourceHashes).some(([file, digest]) => !paths.has(file) || typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest))) {
         throw new Error("Invalid source hashes: use expected paths and lowercase SHA-256 digests");
+      }
+    }
+    if (item.reviewedScope !== undefined) {
+      if (item.noAnswer !== true || !item.filters?.project || !item.filters.since || !item.filters.until ||
+        !item.reviewedScope || typeof item.reviewedScope !== "object" || Array.isArray(item.reviewedScope) ||
+        !Object.keys(item.reviewedScope).length ||
+        Object.entries(item.reviewedScope).some(([file, digest]) => parseExpected(file).path !== file ||
+          typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest))) {
+        throw new Error("Invalid reviewed scope: no-answer labels need explicit project/date bounds and source hashes");
       }
     }
   }
@@ -131,8 +162,9 @@ export async function evaluateMemoryRetrieval(options: EvalOptions) {
     finally { live.close(); }
   }
   if (!fs.existsSync(snapshot)) throw new Error("Snapshot does not exist; use --prepare to create it");
-  const db = openIndexAt(snapshot, console.error);
-  if (!db) throw new Error("Could not open snapshot");
+  // Production opening performs date backfills even on undated sources, which
+  // fires revision/FTS triggers. Evaluation must not reconcile its frozen input.
+  const db = new DatabaseSync(snapshot, { readOnly: true });
   try {
     const modelRow = db.prepare(`SELECT model, count(*) AS n, min(length(embedding)) AS minBytes,
       max(length(embedding)) AS maxBytes FROM memory_index_chunks WHERE source = 'memory'
@@ -142,6 +174,25 @@ export async function evaluateMemoryRetrieval(options: EvalOptions) {
     const { model } = modelRow;
     const dimensions = modelRow.minBytes / Float64Array.BYTES_PER_ELEMENT;
     if (!Number.isInteger(dimensions) || modelRow.minBytes !== modelRow.maxBytes) throw new Error("Inconsistent snapshot vector dimensions");
+    // This audits the entire explicitly bounded source set, not just returned hits.
+    // A new/removed/changed source invalidates a no-answer label before retrieval.
+    // It cannot prove semantic absence or human review; those remain label judgments.
+    for (const item of truth) {
+      if (!item.reviewedScope) continue;
+      const filters = item.filters!;
+      const prefix = `memory/${filters.project}/`.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
+      const sources = (db.prepare(`SELECT path, hash FROM memory_index_sources
+        WHERE source = 'memory' AND day >= ? AND day <= ? AND path LIKE ? ESCAPE '\\'`)
+        .all(filters.since!, filters.until!, `${prefix}%`) as { path: string; hash: string }[]);
+      if (sources.length !== Object.keys(item.reviewedScope).length || sources.some(source => item.reviewedScope![source.path] !== source.hash)) {
+        throw new Error(`Reviewed scope differs from snapshot: ${item.query}`);
+      }
+      for (const source of sources) {
+        if (!presentFile(home, source.path) || hash(fs.readFileSync(path.join(home, source.path), "utf8")) !== source.hash) {
+          throw new Error(`Reviewed scope differs from file: ${source.path}`);
+        }
+      }
+    }
     const entries = truth.map(item => ({ ...item, sources: item.expected.map(value => {
       const expected = parseExpected(value);
       // Chain §5: file and range identity belong to the memory corpus. A wiki
@@ -179,8 +230,10 @@ export async function evaluateMemoryRetrieval(options: EvalOptions) {
       }
     }
     type EvalCase = typeof entries[number] & {
+      workspace: string; currentProject: string; filters: SearchFilters;
       activeProjectKeys: string[]; indexed: boolean; sourcePresent: boolean; available: boolean; evaluated: boolean;
-      modes: Record<typeof MODES[number], { rank: number; availableRank: number; hits: unknown[] }>;
+      modes: Record<typeof MODES[number], { rank: number; availableRank: number;
+        hits: (Pick<SearchHit, "path" | "score" | "textScore" | "vectorScore" | "importance" | "projectKey"> & { from: number; to: number })[] }>;
       rankWithoutDecay: number; halfLifeRanks: Record<string, number>;
     };
     const cases: EvalCase[] = [];
@@ -189,7 +242,11 @@ export async function evaluateMemoryRetrieval(options: EvalOptions) {
       const sourcePresent = item.sources.some(source => source.sourcePresent);
       const available = item.sources.some(source => source.indexed && source.sourcePresent);
       const evaluated = indexed || item.noAnswer === true;
-      const keys = item.activeProjectKeys ?? activeProjectKeys;
+      const caseWorkspace = item.workspace ? path.resolve(item.workspace) : workspace;
+      const currentProject = projectSlug(caseWorkspace);
+      const keys = item.activeProjectKeys ?? options.activeProjectKeys ??
+        (item.workspace ? [await resolveProjectKey(caseWorkspace)] : activeProjectKeys);
+      const filters: SearchFilters = { ...item.filters, corpus: "memory" };
       if (evaluated && !vectors[item.query]) {
         const response = await fetch(`${service}/embed`, {
           method: "POST", headers: { "content-type": "application/json" },
@@ -208,8 +265,8 @@ export async function evaluateMemoryRetrieval(options: EvalOptions) {
       const run = async (mode: typeof MODES[number], days = halfLifeDays) => {
         if (!evaluated) return [];
         const errors: string[] = [];
-        const hits = await search({ db, query: item.query, mode, filters: { corpus: "memory" },
-          currentProject: projectSlug(workspace), activeProjectKeys: keys,
+        const hits = await search({ db, query: item.query, mode, filters,
+          currentProject, activeProjectKeys: keys,
           limit: 8, model, queryVector: vectors[item.query], nowMs, halfLifeDays: days,
           onError: error => errors.push(error) });
         if (errors.length) throw new Error(errors.join("; "));
@@ -228,7 +285,7 @@ export async function evaluateMemoryRetrieval(options: EvalOptions) {
       const rankWithoutDecay = item.noAnswer ? 0 : expectedRank(await run("hybrid", 1e12), true);
       const halfLifeRanks: Record<string, number> = {};
       for (const days of sweep) halfLifeRanks[String(days)] = item.noAnswer ? 0 : expectedRank(await run("hybrid", days), true);
-      cases.push({ ...item, activeProjectKeys: keys, indexed, sourcePresent, available,
+      cases.push({ ...item, workspace: caseWorkspace, currentProject, filters, activeProjectKeys: keys, indexed, sourcePresent, available,
         evaluated, modes, rankWithoutDecay, halfLifeRanks });
     }
     const summarize = (items: EvalCase[], availableOnly = false) => {
@@ -249,6 +306,7 @@ export async function evaluateMemoryRetrieval(options: EvalOptions) {
       snapshot, model, dimensions, nowMs, evaluatedAt: new Date().toISOString(),
       truth: { path: truthPath, sha256: hash(truthText),
         positiveCases: positives.length, negativeCases: negatives.length,
+        scopeBoundNegativeCases: negatives.filter(item => item.reviewedScope).length,
         hashBoundCases: entries.filter(item => item.sources.length && item.sources.every(source => item.sourceHashes?.[source.path])).length,
         uniqueExpectedFiles: new Set(entries.flatMap(item => item.sources.map(source => source.path))).size,
         availableExpectedFiles: new Set(available.flatMap(item => item.sources.filter(source => source.indexed && source.sourcePresent).map(source => source.path))).size,
@@ -259,6 +317,8 @@ export async function evaluateMemoryRetrieval(options: EvalOptions) {
         "Unindexed positive cases are not searched or embedded; all includes their zero ranks as coverage failures.",
         "File-only labels measure file retrieval, not whether the returned passage answers the query.",
         "No-answer cases are searched and scored separately; an empty result measures retrieval rejection, not assistant abstention.",
+        "Each case reports its actual workspace, directory slug, SQL filters and ranking keys; ranking keys alone do not isolate projects.",
+        "Reviewed scopes bind every source in an explicit project/date slice; this validates versions, not semantic absence or independent human review.",
         "Available-only ranks cannot claim a hit from a missing alternative source.",
         "Negligible-decay and half-life sweeps are diagnostics; they do not change production defaults."],
       sourceMissing: positives.filter(item => !item.sourcePresent).length,
