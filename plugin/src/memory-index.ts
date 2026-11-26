@@ -41,6 +41,7 @@ import {
   readMemoryRecallMetadata,
 } from "../../packages/memory-host-sdk/src/host/memory-recall-metadata.js";
 import { truncateUtf16Safe } from "../../packages/normalization-core/src/utf16-slice.js";
+import { extractKeywords } from "../../packages/memory-host-sdk/src/host/query-expansion.js";
 import {
   cosineSimilarity,
   decodeMemoryEmbedding,
@@ -638,6 +639,52 @@ export function searchText(params: {
     params.onError?.(`text search failed: ${describe(error)}`);
     return [];
   }
+}
+
+/**
+ * Chain §5 lane 1b: upstream `MemoryKeywordRetrieval.searchKeywordWithFallback`,
+ * `resolveKeywordFallbackTerms` and the body-only part of `mergeKeywordSearchHits`.
+ * Keep the six-probe cap and the guard that preserves already-matching keyword
+ * queries. Use the vendored extractor rather than a host-specific stop-word list.
+ *
+ * Adapter seam: this index owns a synchronous body-only reader, not upstream's
+ * worker/path-result manager. Every probe reuses that reader and its corpus,
+ * project, date and live-chunk predicates; merging uses real chunk IDs and the
+ * strongest existing BM25 score. This does not port path precedence, lexical
+ * boosts or worker lifecycle, and does not replace any existing admission gate.
+ * Apply only to standalone text mode: adding these relaxed candidates to the
+ * hybrid lane regressed the fixed answer benchmark (8/10 to 7/10 at eight).
+ * Hybrid keeps its strict lane until that relevance regression is resolved.
+ */
+function searchTextWithFallback(params: Parameters<typeof searchText>[0]): SearchHit[] {
+  if (params.limit <= 0) return [];
+  const strictQuery = toMatchExpression(params.query);
+  if (!strictQuery) return [];
+  const fullQueryResults = searchText(params);
+  if (fullQueryResults.length >= params.limit) return fullQueryResults;
+
+  const normalizedQuery = params.query.trim().toLowerCase();
+  const fallbackTerms = extractKeywords(params.query, { ftsTokenizer: "unicode61" })
+    .filter((term) => term !== normalizedQuery)
+    .slice(0, 6);
+  if (fallbackTerms.length === 0) return fullQueryResults;
+  if (fullQueryResults.length > 0 &&
+    strictQuery.toLowerCase() === toMatchExpression(fallbackTerms.join(" "))?.toLowerCase()) {
+    return fullQueryResults;
+  }
+
+  const seen = new Map(fullQueryResults.map((hit) => [hit.chunkId, hit]));
+  for (const term of fallbackTerms) {
+    for (const hit of searchText({ ...params, query: term })) {
+      const existing = seen.get(hit.chunkId);
+      if (!existing || hit.score > existing.score) seen.set(hit.chunkId, hit);
+    }
+  }
+  return [...seen.values()]
+    .sort((left, right) => right.score - left.score ||
+      left.path.localeCompare(right.path) || left.startLine - right.startLine ||
+      left.chunkId.localeCompare(right.chunkId))
+    .slice(0, params.limit);
 }
 
 function describe(error: unknown): string {
@@ -1284,7 +1331,7 @@ export function search(params: {
     // Plain text search is already a single lane, so it keeps the caller's limit
     // and is not subject to the hybrid floor: the user asked for text matches,
     // not "the best text match".
-    return Promise.resolve(searchText({ ...params, db: params.db }));
+    return Promise.resolve(searchTextWithFallback({ ...params, db: params.db }));
   }
   if (!params.queryVector) return Promise.resolve([]);
   if (params.mode === "vector") {

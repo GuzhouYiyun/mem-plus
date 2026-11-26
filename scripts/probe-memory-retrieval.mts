@@ -134,6 +134,12 @@ try {
   });
   const plain = await searchTool.execute({ query: "quartzprobe" });
   check("explanation defaults off", () => assert.doesNotMatch(plain.content, /Recall evidence:|Hybrid settings:/));
+  const conversational = await searchTool.execute({ query: "How did quartzprobe behave?", mode: "text" });
+  check("public text search recovers conversational keyword evidence", () => {
+    const metadata = conversational.metadata as { mode?: string; chunks?: { path: string }[] };
+    assert.equal(metadata.mode, "text");
+    assert.ok(metadata.chunks?.some(hit => hit.path === relative));
+  });
   const original = await getTool.execute({ path: snapshotPath, source: true });
   check("new snapshot links real message IDs and file-write hash", () => {
     const source = (original.metadata as any).source;

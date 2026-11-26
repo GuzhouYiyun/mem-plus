@@ -1,105 +1,304 @@
 // Run with bun. The live index is read only through VACUUM INTO; all schema
 // reconciliation and searches use the snapshot. Embeddings reuse a warm service.
+// Truth labels accept relative paths or path#Lx-Ly. Optional sourceHashes bind
+// labels to reviewed UTF-8 source hashes in both the snapshot and source home.
+// A no-answer case uses noAnswer: true and expected: []; rejection is reported
+// separately and never changes positive recall denominators. Synthetic negative
+// probes verify the evaluator, not the real embedding model's rejection quality.
 import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { search, openIndexAt, indexPath, searchText, searchVector, fuseRankings, RANKING } from "../plugin/src/memory-index.ts";
-import { memoryHomeDir } from "../plugin/src/paths.ts";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { search, openIndexAt, indexPath, RANKING, type SearchHit } from "../plugin/src/memory-index.ts";
+import { memoryHomeDir, projectSlug } from "../plugin/src/paths.ts";
+import { resolveProjectKey } from "../plugin/src/project-key.ts";
 
-const { values } = parseArgs({ options: {
-  snapshot: { type: "string" }, output: { type: "string" }, cache: { type: "string" },
-  prepare: { type: "boolean", default: false },
-  service: { type: "string", default: "http://127.0.0.1:4748" },
-} });
-if (!values.snapshot || !values.output || !values.cache) {
-  throw new Error("Required: --snapshot <db> --output <json> --cache <json> [--prepare]");
-}
-const home = memoryHomeDir();
-const snapshot = path.resolve(values.snapshot);
-if (snapshot === path.resolve(indexPath())) throw new Error("Refusing the live index");
-fs.mkdirSync(path.dirname(snapshot), { recursive: true });
-if (values.prepare) {
-  if (fs.existsSync(snapshot)) throw new Error("Snapshot already exists");
-  const live = new DatabaseSync(indexPath(), { readOnly: true });
-  try { live.exec(`VACUUM INTO '${snapshot.replaceAll("'", "''")}'`); }
-  finally { live.close(); }
-}
-const db = openIndexAt(snapshot, console.error);
-if (!db) throw new Error("Could not open snapshot");
-try {
-  const models = db.prepare(`SELECT model, count(*) AS n FROM memory_index_chunks
-    WHERE length(embedding) > 0 GROUP BY model ORDER BY n DESC`).all() as { model: string; n: number }[];
-  const model = models[0]?.model;
-  if (!model) throw new Error("No vectors in snapshot; cannot measure hybrid");
-  const truth = JSON.parse(fs.readFileSync(new URL("../docs/benchmarks/companion-truth.json", import.meta.url), "utf8")) as {
-    query: string; expected: string[]; kind: string;
-  }[];
-  const cached = fs.existsSync(values.cache) ? JSON.parse(fs.readFileSync(values.cache, "utf8")) : {};
-  const vectors: Record<string, number[]> = cached.model === model ? cached.vectors : {};
-  if (truth.some(item => !vectors[item.query])) {
-    const healthResponse = await fetch(`${values.service}/health`, { signal: AbortSignal.timeout(3000) });
-    const health = await healthResponse.json() as { ok?: boolean; loaded?: { embed?: boolean }; models?: { embed?: string } };
-    if (!healthResponse.ok || !health.ok || !health.loaded?.embed) throw new Error("Embedding service is not warm");
-    if (health.models?.embed && !model.startsWith(health.models.embed)) throw new Error("Snapshot model differs from warm service");
+type TruthCase = {
+  query: string; expected: string[]; kind: string; activeProjectKeys?: string[];
+  /** Explicit no-answer labels are scored separately from positive recall. */
+  noAnswer?: boolean;
+  /** Bind passage labels to the reviewed source version, without changing old truth sets. */
+  sourceHashes?: Record<string, string>;
+};
+type Expected = { path: string; from?: number; to?: number };
+export type EvalOptions = {
+  snapshot: string; output: string; cache: string; prepare?: boolean;
+  truth?: string; home?: string; workspace?: string; service?: string;
+  nowMs?: number; halfLifeDays?: number; sweep?: number[]; activeProjectKeys?: string[];
+};
+const MODES = ["text", "hybrid", "vector"] as const;
+const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+const summarizeRanks = (ranks: number[]) => ({
+  total: ranks.length, recallAt1: ranks.filter(rank => rank === 1).length,
+  recallAt8: ranks.filter(rank => rank > 0).length,
+  mrr: ranks.length ? ranks.reduce((sum, rank) => sum + (rank ? 1 / rank : 0), 0) / ranks.length : null,
+});
+
+function parseExpected(value: string): Expected {
+  const match = /^([^#]+?)(?:#L([1-9]\d*)(?:-L?([1-9]\d*))?)?$/.exec(value);
+  const file = match?.[1]?.replaceAll("\\", "/");
+  if (!file || path.isAbsolute(file) || /^[A-Za-z]:/.test(file) || file.split("/").includes("..")) {
+    throw new Error(`Invalid expected source: ${value}`);
   }
-  const cases = [];
+  const from = match?.[2] ? Number(match[2]) : undefined;
+  const to = match?.[3] ? Number(match[3]) : from;
+  if (from !== undefined && (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to! < from)) {
+    throw new Error(`Invalid expected range: ${value}`);
+  }
+  return { path: file.replace(/^\.\//, ""), from, to };
+}
+
+function readTruth(text: string): TruthCase[] {
+  const truth: unknown = JSON.parse(text);
+  if (!Array.isArray(truth) || !truth.length) throw new Error("Truth set must be a non-empty array");
   for (const item of truth) {
-    if (!vectors[item.query]) {
-      const response = await fetch(`${values.service}/embed`, {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ input: item.query }), signal: AbortSignal.timeout(15000),
-      });
-      const body = await response.json() as { vector?: number[] };
-      if (!response.ok || !body.vector?.length) throw new Error(`Embedding failed: ${response.status}`);
-      vectors[item.query] = body.vector;
+    if (!item || typeof item.query !== "string" || !item.query.trim() || typeof item.kind !== "string" ||
+      !Array.isArray(item.expected) || item.expected.some((file: unknown) => typeof file !== "string") ||
+      (item.noAnswer !== undefined && typeof item.noAnswer !== "boolean") ||
+      (item.noAnswer === true ? item.expected.length !== 0 : item.expected.length === 0) ||
+      (item.activeProjectKeys !== undefined && (!Array.isArray(item.activeProjectKeys) ||
+        item.activeProjectKeys.some((key: unknown) => typeof key !== "string" || !key.trim())))) {
+      throw new Error("Invalid truth case: query, expected sources and kind are required");
     }
-    const indexed = item.expected.some(file => db.prepare("SELECT 1 FROM memory_index_chunks WHERE path = ?").get(file));
-    const sourcePresent = item.expected.some(file => fs.existsSync(path.join(home, file)));
-    const modes: Record<string, unknown> = {};
-    for (const mode of ["text", "hybrid", "vector"] as const) {
-      const errors: string[] = [];
-      const hits = await search({ db, query: item.query, mode, filters: { corpus: "memory" },
-        limit: 8, model, queryVector: vectors[item.query], nowMs: Date.UTC(2026, 10, 20),
-        onError: error => errors.push(error) });
-      if (errors.length) throw new Error(errors.join("; "));
-      modes[mode] = {
-        rank: hits.findIndex(hit => item.expected.includes(hit.path)) + 1,
-        hits: hits.map(hit => ({ path: hit.path, from: hit.startLine, score: hit.score,
-          textScore: hit.textScore, vectorScore: hit.vectorScore, importance: hit.importance })),
-      };
+    item.expected.forEach(parseExpected);
+    if (item.sourceHashes !== undefined) {
+      const paths = new Set(item.expected.map((value: string) => parseExpected(value).path));
+      if (!item.sourceHashes || typeof item.sourceHashes !== "object" || Array.isArray(item.sourceHashes) ||
+        Object.entries(item.sourceHashes).some(([file, digest]) => !paths.has(file) || typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest))) {
+        throw new Error("Invalid source hashes: use expected paths and lowercase SHA-256 digests");
+      }
     }
-    // Ablation only: keep production weights/MMR/floor and make decay negligible.
-    // No config is written, and these results are not the measured production mode.
-    const laneParams = { db, filters: { corpus: "memory" as const }, limit: RANKING.topKPerLane };
-    const text = searchText({ ...laneParams, query: item.query });
-    const vector = searchVector({ ...laneParams, query: vectors[item.query]!, model });
-    const noDecay = await fuseRankings({ text, vector, limit: 8,
-      halfLifeDays: 1e12, nowMs: Date.UTC(2026, 10, 20) });
-    const rankWithoutDecay = noDecay.findIndex(hit => item.expected.includes(hit.path)) + 1;
-    cases.push({ ...item, indexed, sourcePresent, modes, rankWithoutDecay });
   }
-  const summarize = (items: typeof cases) => Object.fromEntries(["text", "hybrid", "vector"].map(mode => {
-    const ranks = items.map(item => (item.modes[mode] as { rank: number }).rank);
-    return [mode, { total: items.length, recallAt1: ranks.filter(rank => rank === 1).length,
-      recallAt8: ranks.filter(rank => rank > 0).length,
-      mrr: ranks.reduce((sum, rank) => sum + (rank ? 1 / rank : 0), 0) / (items.length || 1) }];
-  }));
-  const report = { snapshot, model, nowMs: Date.UTC(2026, 10, 20),
-    diagnosticWithoutDecay: (() => {
-      const measured = cases.filter(item => item.indexed);
-      const ranks = measured.map(item => item.rankWithoutDecay);
-      return { total: measured.length,
-        recallAt1: ranks.filter(rank => rank === 1).length,
-        recallAt8: ranks.filter(rank => rank > 0).length,
-        mrr: ranks.reduce((sum, rank) => sum + (rank ? 1 / rank : 0), 0) / (measured.length || 1) };
-    })(),
-    sourceMissing: cases.filter(item => !item.sourcePresent).length,
-    indexMissing: cases.filter(item => !item.indexed).length,
-    all: summarize(cases), indexedOnly: summarize(cases.filter(item => item.indexed)), cases };
-  fs.writeFileSync(values.cache, JSON.stringify({ model, vectors }));
-  fs.writeFileSync(values.output, JSON.stringify(report, null, 2));
-  console.log(JSON.stringify({ sourceMissing: report.sourceMissing, indexMissing: report.indexMissing,
-    all: report.all, indexedOnly: report.indexedOnly,
-    diagnosticWithoutDecay: report.diagnosticWithoutDecay }, null, 2));
-} finally { db.close(); }
+  return truth;
+}
+
+function presentFile(root: string, relative: string): boolean {
+  try {
+    const file = fs.realpathSync(path.join(root, relative));
+    const resolved = path.relative(fs.realpathSync(root), file);
+    return !path.isAbsolute(resolved) && resolved !== ".." && !resolved.startsWith(`..${path.sep}`) && fs.statSync(file).isFile();
+  } catch { return false; }
+}
+
+// Resolve aliases before opening a DB or writing artifacts. An output/cache that
+// aliases the snapshot or live index would otherwise truncate the database.
+function identity(file: string): string {
+  const absolute = path.resolve(file);
+  let resolved: string;
+  try { resolved = fs.realpathSync(absolute); }
+  catch {
+    const parent = path.dirname(absolute);
+    resolved = parent === absolute ? absolute : path.join(identity(parent), path.basename(absolute));
+  }
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function validVector(value: unknown, dimensions: number): value is number[] {
+  return Array.isArray(value) && value.length === dimensions &&
+    value.every(component => typeof component === "number" && Number.isFinite(component)) &&
+    value.some(component => component !== 0);
+}
+
+export async function evaluateMemoryRetrieval(options: EvalOptions) {
+  const snapshot = path.resolve(options.snapshot);
+  const truthPath = path.resolve(options.truth ?? fileURLToPath(new URL("../docs/benchmarks/companion-truth.json", import.meta.url)));
+  const artifacts = [indexPath(), snapshot, options.output, options.cache, truthPath];
+  if (new Set(artifacts.map(identity)).size !== artifacts.length) throw new Error("Refusing overlapping evaluation paths or the live index");
+  const inodes = artifacts.flatMap(file => {
+    try {
+      const stat = fs.statSync(file, { bigint: true });
+      return stat.ino ? [`${stat.dev}:${stat.ino}`] : [];
+    } catch { return []; }
+  });
+  if (new Set(inodes).size !== inodes.length) throw new Error("Refusing overlapping evaluation files (hard link)");
+  const truthText = fs.readFileSync(truthPath, "utf8");
+  const truth = readTruth(truthText);
+  const nowMs = options.nowMs ?? Date.now();
+  const halfLifeDays = options.halfLifeDays ?? RANKING.halfLifeDays;
+  const sweep = [...new Set(options.sweep ?? [])];
+  if (!Number.isFinite(nowMs) || !Number.isFinite(new Date(nowMs).getTime())) throw new Error("Invalid evaluation time");
+  if ([halfLifeDays, ...sweep].some(days => !Number.isFinite(days) || days <= 0)) throw new Error("Half-lives must be finite positive days");
+  const home = path.resolve(options.home ?? memoryHomeDir());
+  const workspace = path.resolve(options.workspace ?? process.cwd());
+  const activeProjectKeys = options.activeProjectKeys ?? [await resolveProjectKey(workspace)];
+  if (options.prepare) {
+    if (fs.existsSync(snapshot)) throw new Error("Snapshot already exists");
+    fs.mkdirSync(path.dirname(snapshot), { recursive: true });
+    const live = new DatabaseSync(indexPath(), { readOnly: true });
+    try { live.exec(`VACUUM INTO '${snapshot.replaceAll("'", "''")}'`); }
+    finally { live.close(); }
+  }
+  if (!fs.existsSync(snapshot)) throw new Error("Snapshot does not exist; use --prepare to create it");
+  const db = openIndexAt(snapshot, console.error);
+  if (!db) throw new Error("Could not open snapshot");
+  try {
+    const modelRow = db.prepare(`SELECT model, count(*) AS n, min(length(embedding)) AS minBytes,
+      max(length(embedding)) AS maxBytes FROM memory_index_chunks WHERE source = 'memory'
+      AND length(embedding) > 0 GROUP BY model ORDER BY n DESC, model`).get() as
+      { model: string; n: number; minBytes: number; maxBytes: number } | undefined;
+    if (!modelRow) throw new Error("No memory vectors in snapshot; cannot measure hybrid");
+    const { model } = modelRow;
+    const dimensions = modelRow.minBytes / Float64Array.BYTES_PER_ELEMENT;
+    if (!Number.isInteger(dimensions) || modelRow.minBytes !== modelRow.maxBytes) throw new Error("Inconsistent snapshot vector dimensions");
+    const entries = truth.map(item => ({ ...item, sources: item.expected.map(value => {
+      const expected = parseExpected(value);
+      // Chain §5: file and range identity belong to the memory corpus. A wiki
+      // row at the same path cannot make a missing memory source measurable.
+      const indexed = !!db.prepare(`SELECT 1 FROM memory_index_chunks WHERE source = 'memory'
+        AND path = ? AND (? IS NULL OR (end_line >= ? AND start_line <= ?))`).get(
+        expected.path, expected.from ?? null, expected.from ?? null, expected.to ?? null);
+      const sourcePresent = presentFile(home, expected.path);
+      const sourceHash = item.sourceHashes?.[expected.path];
+      if (sourceHash !== undefined) {
+        const row = db.prepare("SELECT hash FROM memory_index_sources WHERE source = 'memory' AND path = ?").get(expected.path) as { hash: string } | undefined;
+        if ((row && row.hash !== sourceHash) || (indexed && !row)) throw new Error(`Expected source hash differs from snapshot: ${expected.path}`);
+        if (sourcePresent && hash(fs.readFileSync(path.join(home, expected.path), "utf8")) !== sourceHash) {
+          throw new Error(`Expected source hash differs from file: ${expected.path}`);
+        }
+      }
+      return { ...expected, indexed, sourcePresent,
+        archived: presentFile(home, `archive/${expected.path}`) };
+    }) }));
+    const cached = fs.existsSync(options.cache) ? JSON.parse(fs.readFileSync(options.cache, "utf8")) : {};
+    const vectors: Record<string, number[]> = Object.create(null);
+    if (cached?.model === model && cached.vectors && typeof cached.vectors === "object") {
+      for (const [query, vector] of Object.entries(cached.vectors)) {
+        if (validVector(vector, dimensions)) vectors[query] = vector;
+      }
+    }
+    const service = (options.service ?? "http://127.0.0.1:4748").replace(/\/+$/, "");
+    const needsVector = entries.some(item => (item.noAnswer || item.sources.some(source => source.indexed)) && !vectors[item.query]);
+    if (needsVector) {
+      const response = await fetch(`${service}/health`, { signal: AbortSignal.timeout(3000) });
+      const health = await response.json() as { ok?: boolean; loaded?: { embed?: boolean }; models?: { embed?: string } };
+      if (!response.ok || !health.ok || !health.loaded?.embed) throw new Error("Embedding service is not warm");
+      if (health.models?.embed && model !== health.models.embed && !model.startsWith(`${health.models.embed}@`)) {
+        throw new Error("Snapshot model differs from warm service");
+      }
+    }
+    type EvalCase = typeof entries[number] & {
+      activeProjectKeys: string[]; indexed: boolean; sourcePresent: boolean; available: boolean; evaluated: boolean;
+      modes: Record<typeof MODES[number], { rank: number; availableRank: number; hits: unknown[] }>;
+      rankWithoutDecay: number; halfLifeRanks: Record<string, number>;
+    };
+    const cases: EvalCase[] = [];
+    for (const item of entries) {
+      const indexed = item.sources.some(source => source.indexed);
+      const sourcePresent = item.sources.some(source => source.sourcePresent);
+      const available = item.sources.some(source => source.indexed && source.sourcePresent);
+      const evaluated = indexed || item.noAnswer === true;
+      const keys = item.activeProjectKeys ?? activeProjectKeys;
+      if (evaluated && !vectors[item.query]) {
+        const response = await fetch(`${service}/embed`, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ input: item.query }), signal: AbortSignal.timeout(15000),
+        });
+        const body = await response.json() as { vector?: unknown };
+        if (!response.ok || !validVector(body.vector, dimensions)) throw new Error(`Invalid embedding (${response.status}); expected ${dimensions} finite nonzero dimensions`);
+        vectors[item.query] = body.vector;
+      }
+      const expectedRank = (hits: SearchHit[], availableOnly = false) => hits.findIndex(hit => item.sources.some(source =>
+        source.indexed && (!availableOnly || source.sourcePresent) && hit.path === source.path &&
+        (source.from === undefined || (hit.endLine >= source.from && hit.startLine <= source.to!)))) + 1;
+      // All diagnostics call the production entry point with the same project,
+      // mtimes, filters and time. Only the stated half-life differs (§5 lane 1b).
+      // This avoids mistaking an omitted adapter argument for a decay effect.
+      const run = async (mode: typeof MODES[number], days = halfLifeDays) => {
+        if (!evaluated) return [];
+        const errors: string[] = [];
+        const hits = await search({ db, query: item.query, mode, filters: { corpus: "memory" },
+          currentProject: projectSlug(workspace), activeProjectKeys: keys,
+          limit: 8, model, queryVector: vectors[item.query], nowMs, halfLifeDays: days,
+          onError: error => errors.push(error) });
+        if (errors.length) throw new Error(errors.join("; "));
+        return hits;
+      };
+      const modes = {} as EvalCase["modes"];
+      for (const mode of MODES) {
+        const hits = await run(mode);
+        modes[mode] = { rank: expectedRank(hits), availableRank: expectedRank(hits, true), hits: hits.map(hit => ({
+          path: hit.path, from: hit.startLine, to: hit.endLine, score: hit.score,
+          textScore: hit.textScore, vectorScore: hit.vectorScore, importance: hit.importance, projectKey: hit.projectKey,
+        })) };
+      }
+      // Ablation only: keep production weights/MMR/floor and make decay negligible.
+      // No config is written, and these results are not the measured production mode.
+      const rankWithoutDecay = item.noAnswer ? 0 : expectedRank(await run("hybrid", 1e12), true);
+      const halfLifeRanks: Record<string, number> = {};
+      for (const days of sweep) halfLifeRanks[String(days)] = item.noAnswer ? 0 : expectedRank(await run("hybrid", days), true);
+      cases.push({ ...item, activeProjectKeys: keys, indexed, sourcePresent, available,
+        evaluated, modes, rankWithoutDecay, halfLifeRanks });
+    }
+    const summarize = (items: EvalCase[], availableOnly = false) => {
+      const modeSummary = (mode: typeof MODES[number]) => summarizeRanks(items.map(item =>
+        availableOnly ? item.modes[mode].availableRank : item.modes[mode].rank));
+      return { text: modeSummary("text"), hybrid: modeSummary("hybrid"), vector: modeSummary("vector") };
+    };
+    const positives = cases.filter(item => !item.noAnswer);
+    const negatives = cases.filter(item => item.noAnswer);
+    const summarizeNegatives = (mode: typeof MODES[number]) => {
+      const rejected = negatives.filter(item => item.modes[mode].hits.length === 0).length;
+      return { total: negatives.length, rejected, falsePositiveQueries: negatives.length - rejected,
+        rejectionRate: negatives.length ? rejected / negatives.length : null };
+    };
+    const indexed = cases.filter(item => item.indexed);
+    const available = cases.filter(item => item.available);
+    const report = {
+      snapshot, model, dimensions, nowMs, evaluatedAt: new Date().toISOString(),
+      truth: { path: truthPath, sha256: hash(truthText),
+        positiveCases: positives.length, negativeCases: negatives.length,
+        hashBoundCases: entries.filter(item => item.sources.length && item.sources.every(source => item.sourceHashes?.[source.path])).length,
+        uniqueExpectedFiles: new Set(entries.flatMap(item => item.sources.map(source => source.path))).size,
+        availableExpectedFiles: new Set(available.flatMap(item => item.sources.filter(source => source.indexed && source.sourcePresent).map(source => source.path))).size,
+        rangeLabeledCases: entries.filter(item => item.sources.length && item.sources.every(source => source.from !== undefined)).length },
+      home, workspace, activeProjectKeys,
+      ranking: { ...RANKING, halfLifeDays, limit: 8, source: "index defaults plus explicit evaluation overrides" },
+      notes: ["Source availability is checked against home at evaluation time, not frozen by the index snapshot.",
+        "Unindexed positive cases are not searched or embedded; all includes their zero ranks as coverage failures.",
+        "File-only labels measure file retrieval, not whether the returned passage answers the query.",
+        "No-answer cases are searched and scored separately; an empty result measures retrieval rejection, not assistant abstention.",
+        "Available-only ranks cannot claim a hit from a missing alternative source.",
+        "Negligible-decay and half-life sweeps are diagnostics; they do not change production defaults."],
+      sourceMissing: positives.filter(item => !item.sourcePresent).length,
+      indexMissing: positives.filter(item => !item.indexed).length,
+      archivedCases: cases.filter(item => item.sources.some(source => source.archived)).length,
+      unavailable: positives.filter(item => !item.available).map(item => ({ query: item.query, sources: item.sources })),
+      all: summarize(positives), indexedOnly: summarize(indexed), availableOnly: summarize(available, true),
+      negatives: { text: summarizeNegatives("text"), hybrid: summarizeNegatives("hybrid"), vector: summarizeNegatives("vector") },
+      diagnosticWithoutDecay: summarizeRanks(available.map(item => item.rankWithoutDecay)),
+      diagnosticHalfLives: Object.fromEntries(sweep.map(days =>
+        [String(days), summarizeRanks(available.map(item => item.halfLifeRanks[String(days)]!))])), cases,
+    };
+    for (const file of [options.cache, options.output]) fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+    fs.writeFileSync(options.cache, JSON.stringify({ model, vectors }));
+    fs.writeFileSync(options.output, JSON.stringify(report, null, 2));
+    return report;
+  } finally { db.close(); }
+}
+
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  const { values } = parseArgs({ options: {
+    snapshot: { type: "string" }, output: { type: "string" }, cache: { type: "string" },
+    prepare: { type: "boolean", default: false }, truth: { type: "string" }, home: { type: "string" },
+    workspace: { type: "string" }, service: { type: "string" }, now: { type: "string" },
+    "half-life-days": { type: "string" }, sweep: { type: "string" },
+    "project-key": { type: "string", multiple: true }, unscoped: { type: "boolean", default: false },
+  } });
+  if (!values.snapshot || !values.output || !values.cache) {
+    throw new Error("Required: --snapshot <db> --output <json> --cache <json> [--prepare] [--now <ISO date>] [--sweep 60,90,180]");
+  }
+  if (values.unscoped && values["project-key"]) throw new Error("Choose --unscoped or --project-key, not both");
+  if (values.now && !/^\d{4}-\d{2}-\d{2}(?:T.*(?:Z|[+-]\d{2}:\d{2}))?$/.test(values.now)) throw new Error("--now requires an ISO date or timestamp with timezone");
+  const report = await evaluateMemoryRetrieval({ ...values, snapshot: values.snapshot, output: values.output, cache: values.cache,
+    nowMs: values.now ? Date.parse(values.now) : undefined,
+    halfLifeDays: values["half-life-days"] === undefined ? undefined : Number(values["half-life-days"]),
+    sweep: values.sweep?.split(",").map(Number),
+    activeProjectKeys: values.unscoped ? [] : values["project-key"],
+  });
+  console.log(JSON.stringify({ nowMs: report.nowMs, activeProjectKeys: report.activeProjectKeys,
+    truth: report.truth, sourceMissing: report.sourceMissing, indexMissing: report.indexMissing,
+    archivedCases: report.archivedCases, all: report.all, availableOnly: report.availableOnly, negatives: report.negatives,
+    diagnosticWithoutDecay: report.diagnosticWithoutDecay, diagnosticHalfLives: report.diagnosticHalfLives }, null, 2));
+}

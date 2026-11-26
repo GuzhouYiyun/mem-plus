@@ -1,0 +1,20 @@
+[
+  {
+    "query": "为防止并行下载时误删别的运行时变体，ZIP 清理范围怎么限定？",
+    "expected": ["memory/mem-plus--83e5df/2026-11-20.md#L4-L7", "MEMORY.md#L16-L16"],
+    "kind": "experience",
+    "sourceHashes": {
+      "memory/mem-plus--83e5df/2026-11-20.md": "9919af8828c3b5bbee0417dbfce9742e5384a627822ec0de3a432a9324edc810",
+      "MEMORY.md": "a59a45e1237910e090f21cbf32238474b1c3c685c2261d33db9cfa7cce3d9ea4"
+    }
+  },
+  {
+    "query": "chunkMarkdown 的 entryStartLine 曾导致什么注解失效，修复后注解放在哪里？",
+    "expected": ["memory/mem-plus--83e5df/2026-11-16.md#L8-L8", "MEMORY.md#L22-L22"],
+    "kind": "experience",
+    "sourceHashes": {
+      "memory/mem-plus--83e5df/2026-11-16.md": "762d06c29a5bb56176ecb2770f87bbc037eab682e637eea78b2b34f0120b8d72",
+      "MEMORY.md": "a59a45e1237910e090f21cbf32238474b1c3c685c2261d33db9cfa7cce3d9ea4"
+    }
+  }
+]

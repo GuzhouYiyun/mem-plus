@@ -829,7 +829,7 @@ const SEARCH_INPUT = {
     query: {
       type: "string",
       description:
-        "Words you remember, not instructions. Several terms are combined with AND, so start specific and relax if nothing matches.",
+        'Words you remember, not instructions. Tries all terms together first. In "text" mode, thin results may be supplemented by up to six extracted keywords. Start specific.',
     },
     scope: {
       type: "string",

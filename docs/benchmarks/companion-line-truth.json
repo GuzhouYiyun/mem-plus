@@ -1,0 +1,62 @@
+[
+  {
+    "query": "restore-plan 为什么把 types.base.ts 算了两次，去重后剩多少项？",
+    "expected": ["memory/mem-plus--83e5df/2026-11-22.md#L17-L17"],
+    "kind": "experience",
+    "sourceHashes": {"memory/mem-plus--83e5df/2026-11-22.md": "a1660310ed21f54d015fc9645338b0d495d6e266bd06d84b0dcf8c65d50c9799"}
+  },
+  {
+    "query": "补梦失败重试、日期排序和 SOUL 注入验收时，自有路径和上游裁剪各有多少类型错误？",
+    "expected": ["memory/mem-plus--83e5df/2026-11-21.md#L4-L6"],
+    "kind": "experience",
+    "sourceHashes": {"memory/mem-plus--83e5df/2026-11-21.md": "95d7de039e1aa88bea0c5bca6093354a95e9c4dcb34aa6813be2f706c9ee1a63"}
+  },
+  {
+    "query": "为防止并行下载时误删别的运行时变体，ZIP 清理范围怎么限定？",
+    "expected": ["memory/mem-plus--83e5df/2026-11-20.md#L4-L7"],
+    "kind": "experience",
+    "sourceHashes": {"memory/mem-plus--83e5df/2026-11-20.md": "9919af8828c3b5bbee0417dbfce9742e5384a627822ec0de3a432a9324edc810"}
+  },
+  {
+    "query": "为什么说了“以后改用 B”仍未学会偏好，而且被替代的旧偏好还会注入？当时优先修哪两项？",
+    "expected": ["memory/mem-plus--83e5df/2026-11-19.md#L31-L31"],
+    "kind": "experience",
+    "sourceHashes": {"memory/mem-plus--83e5df/2026-11-19.md": "1cb751185143342d9eea045f4c9f854f90c5022a797e3e4daf6ccbce9177e680"}
+  },
+  {
+    "query": "嵌入引擎每天冷启动多少次、每次耗时多久，最后把 idleMinutes 调成多少？",
+    "expected": ["memory/mem-plus--83e5df/2026-11-17.md#L73-L73"],
+    "kind": "decision",
+    "sourceHashes": {"memory/mem-plus--83e5df/2026-11-17.md": "9df34f64034edaea9b02f43fdbb22e649de4a4be50b68609a6fbe6b0a6ab63c3"}
+  },
+  {
+    "query": "chunkMarkdown 的 entryStartLine 曾导致什么注解失效，修复后注解放在哪里？",
+    "expected": ["memory/mem-plus--83e5df/2026-11-16.md#L8-L8"],
+    "kind": "experience",
+    "sourceHashes": {"memory/mem-plus--83e5df/2026-11-16.md": "762d06c29a5bb56176ecb2770f87bbc037eab682e637eea78b2b34f0120b8d72"}
+  },
+  {
+    "query": "电池供电时暂停后台嵌入的开关叫什么，WMI 电源状态缓存多久？",
+    "expected": ["memory/mem-plus--83e5df/2026-11-09.md#L7-L7"],
+    "kind": "experience",
+    "sourceHashes": {"memory/mem-plus--83e5df/2026-11-09.md": "58944a9d86365c31e4e0233678a73dff5018d2252d9e50521fe9ff928edfc5be"}
+  },
+  {
+    "query": "多窗口让同一天的梦境日记重复追加时，如何修改日记写法和 marker 锁？",
+    "expected": ["memory/mem-plus--83e5df/2026-11-08.md#L38-L39"],
+    "kind": "experience",
+    "sourceHashes": {"memory/mem-plus--83e5df/2026-11-08.md": "2c6fc3224d092c6b7a6c6b5327facd2483827a7bd1126305f73c895c9be7ad05"}
+  },
+  {
+    "query": "日期查询漏掉带主题后缀的日记，FTS 又保留时间措辞，当时分别怎样修复？",
+    "expected": ["memory/mem-plus--83e5df/2026-11-07.md#L115-L115"],
+    "kind": "experience",
+    "sourceHashes": {"memory/mem-plus--83e5df/2026-11-07.md": "910222512bee855ebf43f03c3e0d30dcd3a2873acd9c70a85c5f43a394811e35"}
+  },
+  {
+    "query": "llama-server 遇到超过 512 token 的文本报 500，当时根因是什么，启动参数怎样修？",
+    "expected": ["memory/mem-plus--83e5df/2026-11-04.md#L117-L117"],
+    "kind": "experience",
+    "sourceHashes": {"memory/mem-plus--83e5df/2026-11-04.md": "4b6e043c39be9a7b83396e43e163463fce009a80eaa790aac7c9d99558c79a1b"}
+  }
+]
