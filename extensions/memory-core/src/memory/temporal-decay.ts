@@ -74,6 +74,14 @@ async function extractTimestamp(params: {
     const mtime = params.sessionSourceMtimes?.get(params.filePath);
     return mtime !== undefined && Number.isFinite(mtime) ? new Date(mtime) : null;
   }
+  if (params.source === "memory" && params.sessionSourceMtimes?.has(params.filePath)) {
+    // Host adapter, chain §5 lane 1b: OpenCode snapshots stay in the memory corpus,
+    // named by session creation day. Their indexed header identifies them before
+    // the daily-note rule below; use indexed activity like upstream sessions do.
+    // This map contains only canonical snapshot headers, never ordinary daily notes.
+    const mtime = params.sessionSourceMtimes.get(params.filePath);
+    return mtime !== undefined && Number.isFinite(mtime) ? new Date(mtime) : null;
+  }
   const fromPath = parseMemoryDateFromPath(params.filePath);
   if (fromPath) {
     return fromPath;

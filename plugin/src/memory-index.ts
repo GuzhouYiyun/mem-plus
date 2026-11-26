@@ -1202,6 +1202,8 @@ export async function fuseRankings(params: {
   limit: number;
   /** Canonical repository keys, never the memory directory slug (§5 project scoping). */
   activeProjectKeys?: readonly string[];
+  /** Indexed activity for explicitly identified session snapshots in the memory corpus. */
+  sessionSourceMtimes?: ReadonlyMap<string, number | undefined>;
   memorySourceMtimes?: ReadonlyMap<string, number | undefined>;
   /**
    * Override for the temporal-decay half-life (companion-plan Phase 3 item 2,
@@ -1280,6 +1282,8 @@ export async function fuseRankings(params: {
     activeProjectKeys: params.activeProjectKeys,
     // Chain §5.1b: dated notes use their filename; other non-evergreen memory
     // artifacts use indexed mtimes. Never resolve relative paths against the repo.
+    // Snapshot headers opt into upstream's session-activity rule before daily dates.
+    sessionSourceMtimes: params.sessionSourceMtimes,
     memorySourceMtimes: params.memorySourceMtimes,
     nowMs: params.nowMs,
   });
@@ -1297,6 +1301,43 @@ export async function fuseRankings(params: {
     // matched this exact source. Keep the host's closed MemorySource type.
     return [{ ...hit, ...entry, source: hit.source }];
   });
+}
+
+/**
+ * Chain §5 lane 1b; upstream `MemoryKeywordRetrieval.loadSourceMtimes` and
+ * `temporal-decay.extractTimestamp`. Upstream sessions have a separate source;
+ * OpenCode's Markdown snapshots share the memory corpus with daily notes. Only
+ * the indexed first-line marker from `renderSessionSnapshot` selects session
+ * activity. Keep corpus, provenance, filename dates and filters untouched.
+ * Read the header independently of the retrieved body chunk, from the indexed
+ * source. No filesystem reads, schema writes or reindex are needed.
+ */
+function readSearchSourceTimes(db: DatabaseSync, hits: readonly SearchHit[]): {
+  sessionSourceMtimes: ReadonlyMap<string, number | undefined>;
+  memorySourceMtimes: ReadonlyMap<string, number | undefined>;
+} {
+  const sessionSourceMtimes = new Map<string, number | undefined>();
+  const memorySourceMtimes = new Map<string, number | undefined>();
+  const paths = [...new Set(hits.filter((hit) => hit.source === "memory").map((hit) => hit.path))];
+  if (paths.length === 0) return { sessionSourceMtimes, memorySourceMtimes };
+  const rows = db.prepare(`
+    SELECT s.path, s.mtime,
+           (SELECT substr(c.text, 1, 200) FROM memory_index_chunks c
+             WHERE c.path = s.path AND c.source = s.source AND c.start_line = 1
+             LIMIT 1) AS header
+      FROM memory_index_sources s
+     WHERE s.source = 'memory' AND s.path IN (${paths.map(() => "?").join(", ")})
+  `).all(...paths) as { path: string; mtime: number; header: string | null }[];
+  for (const row of rows) {
+    memorySourceMtimes.set(row.path, row.mtime);
+    // Same bounded first-line grammar as memory_get's source inspection. A marker
+    // quoted later in a note or carried by a wiki source is not a snapshot header.
+    const firstLine = (row.header ?? "").split(/\r?\n/u, 1)[0] ?? "";
+    if (/^<!-- mem-plus-session:[A-Za-z0-9_-]{1,160} -->$/u.test(firstLine)) {
+      sessionSourceMtimes.set(row.path, row.mtime);
+    }
+  }
+  return { sessionSourceMtimes, memorySourceMtimes };
 }
 
 export function search(params: {
@@ -1353,11 +1394,7 @@ export function search(params: {
     vector,
     limit: params.limit,
     activeProjectKeys: params.activeProjectKeys,
-    memorySourceMtimes: new Map(
-      (params.db.prepare("SELECT path, mtime FROM memory_index_sources WHERE source = 'memory'")
-        .all() as { path: string; mtime: number }[])
-        .map((row) => [row.path, row.mtime]),
-    ),
+    ...readSearchSourceTimes(params.db, [...text, ...vector]),
     halfLifeDays: params.halfLifeDays,
     nowMs: params.nowMs,
   });
