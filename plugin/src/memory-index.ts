@@ -32,7 +32,8 @@ import {
 } from "../../extensions/memory-core/src/memory/hybrid.js";
 import { memoryHomeDir, stateRoot } from "./paths.js";
 import { clearSource, writeSourceChunks } from "./memory-index-write.js";
-import { dayOf, ensureMemoryIndexSchema } from "./memory-index-schema.js";
+import { CJK_FTS_TABLE, dayOf, ensureMemoryIndexSchema } from "./memory-index-schema.js";
+import { searchKeyword } from "./memory-keyword.js";
 import { sourceOf, WIKI_SOURCE, type IndexRoot, type MemPlusSource } from "./memory-corpus.js";
 import type { MemoryEntryProvenance, MemorySearchResult } from "../../packages/memory-host-sdk/src/host/types.js";
 import {
@@ -236,7 +237,7 @@ export function openIndexAt(
     // unless asked. `memory_index_chunks_vec` and the FTS tables are virtual and cannot
     // cascade at all, which is why `clearSource` deletes those rows explicitly.
     db.exec("PRAGMA foreign_keys = ON");
-    ensureMemoryIndexSchema(db);
+    ensureMemoryIndexSchema(db, log);
     return db;
   } catch (error) {
     log?.(
@@ -685,6 +686,81 @@ function searchTextWithFallback(params: Parameters<typeof searchText>[0]): Searc
       left.path.localeCompare(right.path) || left.startLine - right.startLine ||
       left.chunkId.localeCompare(right.chunkId))
     .slice(0, params.limit);
+}
+
+function hasCjkFallback(db: DatabaseSync, query: string): boolean {
+  if (!/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(query)) return false;
+  const row = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?")
+    .get(CJK_FTS_TABLE) as { sql: string } | undefined;
+  if (
+    !row ||
+    !/\bUSING\s+fts5\s*\(/iu.test(row.sql) ||
+    !/\btokenize\s*=\s*(['"])trigram case_sensitive 0\1/iu.test(row.sql)
+  ) {
+    return false;
+  }
+  const columns = db.prepare("SELECT name FROM pragma_table_info(?) ORDER BY cid")
+    .all(CJK_FTS_TABLE) as { name: string }[];
+  return columns.map((column) => column.name).join(",") ===
+    "text,id,path,source,model,start_line,end_line";
+}
+
+/**
+ * Chain §5 lane 1b. Upstream searchKeywordWithFallback supplies the six ordered
+ * probes, original ranking query, independent score maxima and ID-based merge.
+ * Host divergences: an auxiliary trigram body reader repairs CJK whole-token
+ * misses without changing canonical unicode61 scores; any successful full AND
+ * query keeps its pool, a stronger guard than upstream's unchanged-expression
+ * check. Fixed-corpus tests found that broadening an already successful full
+ * query displaced correct results. Non-CJK searches retain the existing reader.
+ * No path precedence or worker/lifecycle/admission contract is replaced here.
+ */
+function searchTextWithCjkFallback(params: Parameters<typeof searchText>[0]): SearchHit[] {
+  if (params.limit <= 0 || !toMatchExpression(params.query)) return [];
+  const primary = searchText(params);
+  if (primary.length > 0) return primary;
+  const filter = filtersSql(params.filters, CJK_FTS_TABLE, params.currentProject);
+  const run = (query: string, boostFallbackRanking = false) => searchKeyword({
+    db: params.db, ftsTable: CJK_FTS_TABLE, query, ftsTokenizer: "trigram",
+    limit: params.limit, snippetMaxChars: SNIPPET_MAX_CHARS,
+    sourceFilter: { sql: filter.clause, params: filter.params },
+    boostFallbackRanking, rankingQuery: params.query,
+  });
+  try {
+    const strict = run(params.query);
+    const seen = new Map(strict.map((hit) => [hit.id, hit]));
+    if (strict.length === 0) {
+      const normalizedQuery = params.query.trim().toLowerCase();
+      const terms = extractKeywords(params.query, { ftsTokenizer: "trigram" })
+        .filter((term) => term !== normalizedQuery).slice(0, 6);
+      // Each upstream reader consumes SQLite synchronously, including its Unicode
+      // predicate. Bound fan-out and finish all probes before projecting metadata.
+      // Do not yield between these reads: the current connection has no leased
+      // worker generation, so a host-side forget must not interleave with probes.
+      for (const term of terms) {
+        for (const hit of run(term, true)) {
+          const existing = seen.get(hit.id);
+          if (!existing) seen.set(hit.id, hit);
+          else {
+            existing.textScore = Math.max(existing.textScore, hit.textScore);
+            existing.score = Math.max(existing.score, hit.score);
+            if (hit.snippet.length > existing.snippet.length) existing.snippet = hit.snippet;
+          }
+        }
+      }
+    }
+    const selected = [...seen.values()].sort((left, right) => right.score - left.score ||
+      right.textScore - left.textScore || left.path.localeCompare(right.path) ||
+      left.startLine - right.startLine || left.id.localeCompare(right.id)).slice(0, params.limit);
+    const hits = rowsToHits(params.db, selected.map((hit) => ({
+      id: hit.id, path: hit.path, source: hit.source, start_line: hit.startLine,
+      end_line: hit.endLine, text: hit.snippet, rank: hit.score,
+    })));
+    return hits.map((hit, index) => ({ ...hit, textScore: selected[index]!.textScore }));
+  } catch (error) {
+    params.onError?.(`CJK text search failed: ${describe(error)}`);
+    return [];
+  }
 }
 
 function describe(error: unknown): string {
@@ -1245,7 +1321,11 @@ export async function fuseRankings(params: {
       projectKey: hit.projectKey,
       importance: hit.importance,
       triggers: hit.triggers,
-      textScore: hit.score,
+      // Chain §5: substring recall has zero BM25 confidence. Upstream's lexical
+      // boost ranks candidates separately; it must not become public textScore.
+      textScore: hit.textScore ?? hit.score,
+      rankingScore: hit.score,
+      hasBodyMatch: true,
       ...(hit.provenance ? { provenance: hit.provenance } : {}),
     });
   }
@@ -1372,7 +1452,9 @@ export function search(params: {
     // Plain text search is already a single lane, so it keeps the caller's limit
     // and is not subject to the hybrid floor: the user asked for text matches,
     // not "the best text match".
-    return Promise.resolve(searchTextWithFallback({ ...params, db: params.db }));
+    return hasCjkFallback(params.db, params.query)
+      ? Promise.resolve(searchTextWithCjkFallback(params))
+      : Promise.resolve(searchTextWithFallback({ ...params, db: params.db }));
   }
   if (!params.queryVector) return Promise.resolve([]);
   if (params.mode === "vector") {
@@ -1382,7 +1464,12 @@ export function search(params: {
   }
   // TOP_K_PER_LANE: both lanes are fetched wide, because the fusion weights
   // reward depth -- a hit ranked 150th by text can still win on the vector lane.
-  const text = searchText({ ...params, db: params.db, limit: RANKING.topKPerLane });
+  const textParams = { ...params, db: params.db, limit: RANKING.topKPerLane };
+  // Historical unicode61 fallback above remains text-only. CJK has its own
+  // strict-first reader; preserve raw BM25 and private ranking signals in fusion.
+  const text = hasCjkFallback(params.db, params.query)
+    ? searchTextWithCjkFallback(textParams)
+    : searchText(textParams);
   const vector = searchVector({
     ...params,
     db: params.db,

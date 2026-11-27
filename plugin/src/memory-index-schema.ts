@@ -41,6 +41,8 @@ import {
   ensureMemoryChunkFtsTriggers,
   ensureMemoryPathFtsSchema,
   ensureMemoryPathFtsTriggers,
+  MEMORY_CHUNK_FTS_TRIGGER_DEFINITIONS,
+  rebuildMemoryChunkFts,
 } from "../../packages/memory-host-sdk/src/host/memory-schema-fts.js";
 import { encodeMemoryEmbedding } from "../../packages/memory-host-sdk/src/host/embedding-vector.js";
 
@@ -53,6 +55,42 @@ import { encodeMemoryEmbedding } from "../../packages/memory-host-sdk/src/host/e
  * tokenizer option" and "exactly `tokenize = 'unicode61'`" as the same accepted shape.
  */
 const TOKENIZE_CLAUSE = "";
+
+/** Separate derived fallback; the canonical unicode61 index keeps its BM25 corpus. */
+export const CJK_FTS_TABLE = "memory_index_chunks_cjk_fts";
+const CJK_FTS_TRIGGERS = MEMORY_CHUNK_FTS_TRIGGER_DEFINITIONS.map((trigger) => ({
+  name: trigger.name.replaceAll("memory_index_chunks_fts", CJK_FTS_TABLE),
+  sql: trigger.sql.replaceAll("memory_index_chunks_fts", CJK_FTS_TABLE),
+}));
+
+/**
+ * Chain §5 lane 1b: reuse upstream's trigram builder and rowid maintenance SQL.
+ * Host divergence: keep unicode61 intact and add a second body index only for
+ * CJK queries with no strict match. Replacing the original tokenizer changed
+ * successful keyword rankings. This index stores the same text/IDs/line spans;
+ * it neither rewrites sources nor recomputes embeddings.
+ */
+export function ensureCjkFtsSchema(db: DatabaseSync, log?: (message: string) => void): void {
+  db.exec("SAVEPOINT ensure_mem_plus_cjk_fts");
+  try {
+    const maintained = CJK_FTS_TRIGGERS.every((trigger) => db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = ?")
+      .get(trigger.name));
+    ensureMemoryChunkFtsSchema({
+      db, ftsTable: CJK_FTS_TABLE, tokenizeClause: ", tokenize='trigram case_sensitive 0'",
+    });
+    // Upstream owns canonical trigger detection. A custom table must establish
+    // rowid identity before installing its own copy, even if counts already match.
+    if (!maintained) rebuildMemoryChunkFts(db, CJK_FTS_TABLE);
+    for (const trigger of CJK_FTS_TRIGGERS) db.exec(trigger.sql);
+    db.exec("RELEASE ensure_mem_plus_cjk_fts");
+  } catch (error) {
+    db.exec("ROLLBACK TO ensure_mem_plus_cjk_fts");
+    db.exec("RELEASE ensure_mem_plus_cjk_fts");
+    // A runtime without trigram still has the original text/vector index.
+    log?.(`CJK text index unavailable: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 
 /**
  * The `YYYY-MM-DD` in a day file's basename, or null when the name has no date.
@@ -92,7 +130,7 @@ export function dayOf(relativePath: string): string | null {
  * returns zero results" rather than like a schema problem, which is the same class of
  * invisible cause the existing search error handling was written to avoid.
  */
-export function ensureMemoryIndexSchema(db: DatabaseSync): void {
+export function ensureMemoryIndexSchema(db: DatabaseSync, log?: (message: string) => void): void {
   db.exec(
     buildMemoryIndexStrictSchema({
       embeddingCacheTable: MEMORY_EMBEDDING_CACHE_TABLE,
@@ -103,6 +141,7 @@ export function ensureMemoryIndexSchema(db: DatabaseSync): void {
   ensureMemoryPathFtsSchema({ db, tokenizeClause: TOKENIZE_CLAUSE });
   ensureMemoryChunkFtsTriggers(db);
   ensureMemoryPathFtsTriggers(db);
+  ensureCjkFtsSchema(db, log);
 
   // The revision fence. Upstream `memory-schema.ts:363-378`, verbatim in structure:
   //
