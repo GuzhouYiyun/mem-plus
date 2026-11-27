@@ -40,7 +40,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { hashText } from "../../packages/memory-host-sdk/src/host/hash.js";
 import { chunkEmbeddingColumn, dayOf } from "./memory-index-schema.js";
-import { chunkMemorySource, DEFAULT_MEMORY_CHUNKING } from "./memory-chunking.js";
+import { chunkMemorySource, chunkingIdentity, chunkingMetadataKey, DEFAULT_MEMORY_CHUNKING } from "./memory-chunking.js";
 import type { MemPlusSource } from "./memory-corpus.js";
 
 /**
@@ -117,9 +117,6 @@ export function writeSourceChunks(params: {
     for (const row of rows) preserved.set(row.id, row.embedding);
   }
 
-  // Upstream: `this.clear(entry.path, source)` -- the whole de-duplication story.
-  const cleared = clearSource(db, relativePath, source);
-
   const chunks = chunkMemorySource({
     content: params.content,
     source,
@@ -180,6 +177,7 @@ export function writeSourceChunks(params: {
 
   const now = params.mtime || Date.now();
   let written = 0;
+  let cleared = 0;
   // Upstream's own guard, from `memory-schema-provenance.ts:41-46`: the writer may be
   // called from inside a caller's transaction, and a bare `BEGIN` there is "cannot start a
   // transaction within a transaction" -- which would abort the caller's whole unit of work
@@ -187,6 +185,10 @@ export function writeSourceChunks(params: {
   const own = !db.isTransaction;
   if (own) db.exec("BEGIN");
   try {
+    // Upstream: `this.clear(entry.path, source)` -- the whole de-duplication story.
+    // Publication and its identity share this transaction. Parsing or a failed
+    // insert must leave the previous chunk generation available (chain §2).
+    cleared = clearSource(db, relativePath, source);
     for (const chunk of chunks) {
       // Upstream's row identity, verbatim.
       const id = hashText(
@@ -218,6 +220,8 @@ export function writeSourceChunks(params: {
       written += 1;
     }
     upsertSource.run(relativePath, source, params.hash, params.mtime, params.bytes, dayOf(relativePath) ?? "");
+    db.prepare("INSERT INTO memory_index_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(chunkingMetadataKey(source, relativePath), chunkingIdentity(params.chunking));
     if (own) db.exec("COMMIT");
   } catch (error) {
     if (own) db.exec("ROLLBACK");
@@ -243,6 +247,7 @@ export function clearSource(db: DatabaseSync, relativePath: string, source: MemP
   try {
     db.prepare("DELETE FROM memory_index_chunks WHERE path = ? AND source = ?").run(relativePath, source);
     db.prepare("DELETE FROM memory_index_sources WHERE path = ? AND source = ?").run(relativePath, source);
+    db.prepare("DELETE FROM memory_index_meta WHERE key = ?").run(chunkingMetadataKey(source, relativePath));
     if (own) db.exec("COMMIT");
   } catch (error) {
     if (own) db.exec("ROLLBACK");

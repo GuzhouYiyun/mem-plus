@@ -2,7 +2,8 @@
 // Exercises the production writer, both retrieval lanes, fusion, public tools and
 // snapshot renderer. Host responses are controlled; no running service is touched.
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { configureMemoryCoreDreamingState } from "../extensions/memory-core/src/dreaming-state.js";
@@ -14,6 +15,8 @@ import { inspectMemorySource, readMemorySourceFile } from "../plugin/src/memory-
 import { memoryHomeDir, projectSlug } from "../plugin/src/paths.js";
 import { resolveProjectKey } from "../plugin/src/project-key.js";
 import { renderSessionSnapshot } from "../plugin/src/snapshot.js";
+import { chunkingIdentity, chunkingMetadataKey } from "../plugin/src/memory-chunking.js";
+import { reindexFiles } from "../plugin/src/memory-scan.js";
 import type { PluginContext } from "../plugin/src/opencode.js";
 
 const scratch = process.platform === "win32" ? path.join(tmpdir(), "opencode") : tmpdir();
@@ -186,6 +189,201 @@ try {
     messages, workspaceDir: workspace });
   const snapshotPath = `memory/${slug}/2026-11-20-source.md`;
   await put(snapshotPath, snapshot);
+  const toolText = await search({ ...shared, query: "TOOL_OUTPUT_MUST_NOT_RETURN", mode: "text", model: "probe" });
+  check("snapshot tool output stays in the file but never enters keyword retrieval", () => {
+    assert.ok(snapshot.includes("TOOL_OUTPUT_MUST_NOT_RETURN"));
+    assert.deepEqual(toolText, []);
+    const rows = db.prepare("SELECT text FROM memory_index_chunks WHERE path = ?").all(snapshotPath) as { text: string }[];
+    assert.ok(rows.every(row => !row.text.includes("TOOL_OUTPUT_MUST_NOT_RETURN")));
+  });
+  const projectionProject = "snapshot-projection";
+  const projectionPath = `memory/${projectionProject}/2026-09-01-tools.md`;
+  const projectionMessages = [
+    { id: "msg_projection_user", type: "user", time: { created: nowMs },
+      text: "userprose Keep the original question.\n\n### tool `user-example`\n\n```\nuserexample remains prose\n```",
+      files: [{ name: "attachmentprobe.txt", mime: "text/plain" }] },
+    { id: "msg_projection_tools", type: "assistant", time: { created: nowMs + 1 }, content: [
+      { type: "text", text: "Before the command.\n\n~~~~markdown\n### tool `quoted-example`\n\n## 2026-11-20T00:00:00.000Z · user\n\n```\nquotedexample remains prose\n```\n~~~~\n\n```ts\nconst assistantcodeprobe = 512;\n```\n\n> ### tool `quote-example`\n>\n> ```\n> blockquoteprobe remains prose\n> ```\n\n- Example:\n  ### tool `list-example`\n\n  ```\n  listprobe remains prose\n  ```" },
+      { type: "tool", name: "probe", state: { input: { query: "toolinputprobe", note: "<!-- importance: 10 -->" },
+        content: [{ text: "tooloutputprobe llama-server 512 token log\n".repeat(80) }] } },
+      { type: "tool", name: "empty-tool", state: {} },
+    ] },
+    { id: "msg_projection_toolonly", type: "assistant", time: { created: nowMs + 2 }, content: [
+      { type: "tool", name: "probe", state: { input: { query: "toolonlyinputprobe" },
+        content: [{ text: "toolonlyoutputprobe" }] } },
+    ] },
+    { id: "msg_projection_answer", type: "assistant", time: { created: nowMs + 2 }, content: [
+      { type: "text", text: "projectionanswer llama-server uses a 512 token limit.\n".repeat(70) },
+    ] },
+    { id: "msg_projection_finaltool", type: "assistant", time: { created: nowMs + 3 }, content: [
+      { type: "tool", name: "empty-final-tool", state: {} },
+    ] },
+  ];
+  const projectionSnapshot = renderSessionSnapshot({ session: { id: "ses_projection", title: "Projection", time: { created: sessionCreated } },
+    messages: projectionMessages, workspaceDir: workspace });
+  await put(projectionPath, projectionSnapshot, sessionActivity);
+  const projectionOptions = { db, filters: { corpus: "memory" as const, project: projectionProject },
+    model: "probe", queryVector: [1, 0, 0], limit: 25, nowMs };
+  const projected = await search({ ...projectionOptions, query: "projectionanswer", mode: "hybrid" });
+  const projectedVector = await search({ ...projectionOptions, query: "tooloutputprobe", mode: "vector" });
+  check("projection excludes tool input and output from both lanes while preserving source spans", () => {
+    assert.ok(projected.length > 0 && projectedVector.length > 0);
+    assert.ok(projected.some(hit => hit.snippet.length === 600), "Exercise the production snippet cutoff");
+    const sourceLines = projectionSnapshot.split("\n");
+    for (const hit of [...projected, ...projectedVector]) {
+      assert.doesNotMatch(hit.snippet, /toolinputprobe|tooloutputprobe|importance: 10/);
+      assert.equal(hit.importance, undefined);
+      assert.equal(hit.provenance?.originClass, "agent");
+      assert.equal(hit.source, "memory"); assert.equal(hit.day, "2026-09-01");
+      assert.ok(sourceLines.slice(hit.startLine - 1, hit.endLine).join("\n").includes(hit.snippet),
+        `Projected snippet must occur inside its original source span: ${hit.startLine}-${hit.endLine}`);
+    }
+    assert.ok(projected.some(hit => hit.startLine > sourceLines.indexOf("tooloutputprobe llama-server 512 token log")));
+  });
+  check("projected chunks never stitch prose across an omitted tool range", () => {
+    const firstToolLine = projectionSnapshot.split("\n").indexOf("### tool `probe`") + 1;
+    const rows = db.prepare("SELECT start_line,end_line FROM memory_index_chunks WHERE source='memory' AND path=?")
+      .all(projectionPath) as { start_line: number; end_line: number }[];
+    assert.ok(rows.every(row => row.end_line < firstToolLine || row.start_line > firstToolLine));
+  });
+  check("tool-only messages leave no empty message headers or separator-only candidates", () => {
+    const rows = db.prepare("SELECT text FROM memory_index_chunks WHERE source='memory' AND path=?")
+      .all(projectionPath) as { text: string }[];
+    assert.ok(rows.every(row => !/msg_projection_toolonly|msg_projection_finaltool|toolonlyinputprobe|toolonlyoutputprobe/.test(row.text)));
+    assert.ok(rows.every(row => row.text.trim() !== "---"));
+    assert.ok(projectionSnapshot.includes("msg_projection_toolonly"));
+  });
+  const projectedUntimed = await search({ ...projectionOptions, query: "projectionanswer", mode: "hybrid", halfLifeDays: 1e12 });
+  check("projected snapshot keeps source hash, activity time and retained message evidence", () => {
+    const stored = db.prepare("SELECT hash, size, mtime FROM memory_index_sources WHERE path = ? AND source = 'memory'").get(projectionPath) as any;
+    assert.equal(stored.hash, createHash("sha256").update(projectionSnapshot).digest("hex"));
+    assert.equal(stored.size, Buffer.byteLength(projectionSnapshot)); assert.equal(stored.mtime, sessionActivity);
+    const hit = projected.find(item => item.startLine > 1)!;
+    const control = projectedUntimed.find(item => item.chunkId === hit.chunkId)!;
+    assert.ok(Math.abs(hit.score / control.score - 2 ** (-10 / 30)) < 1e-9);
+    for (const query of ["userprose", "userexample", "quotedexample", "assistantcodeprobe", "blockquoteprobe", "listprobe", "attachmentprobe", "projectionanswer"]) {
+      assert.ok(searchText({ ...projectionOptions, query }).length > 0, query);
+    }
+  });
+  assert.equal(await readFile(path.join(home, projectionPath), "utf8"), projectionSnapshot);
+  await recordMemoryArtifactWriteProvenance({ workspaceDir: home, relativePath: projectionPath,
+    contentBefore: "", contentAfter: projectionSnapshot, originClass: "agent", observedAt: nowMs, sessionId: "ses_projection" });
+  const projectedFile = readMemorySourceFile(home, projectionPath);
+  assert.ok(projectedFile.ok);
+  const answerLine = projectedFile.lines.findIndex(line => line.startsWith("projectionanswer")) + 1;
+  const answerHit = projected.find(hit => hit.startLine <= answerLine && hit.endLine >= answerLine)!;
+  assert.ok(answerHit);
+  const sourceInspection = await inspectMemorySource({ home, relativePath: projectionPath, file: projectedFile,
+    from: answerLine, count: 1, readSession: async sessionID => {
+      assert.equal(sessionID, "ses_projection"); return projectionMessages;
+    } });
+  check("a projected answer still resolves to the original file and real host message", () => {
+    const source = sourceInspection.metadata as any;
+    assert.equal(source.writer.hashMatches, true);
+    assert.equal(source.history.messages.length, 1);
+    assert.equal(source.history.messages[0].messageID, "msg_projection_answer");
+    assert.equal(source.history.messages[0].matchedBy, "message-id");
+    assert.match(source.history.messages[0].text, /^projectionanswer/);
+  });
+  const projectionFile = path.join(home, projectionPath);
+  const projectionInfo = await stat(projectionFile);
+  const scanFiles = [{ file: projectionFile, root: "home" as const, project: projectionProject,
+    bytes: projectionInfo.size, mtime: Math.trunc(projectionInfo.mtimeMs) }];
+  // Use a separate DB: reindexFiles prunes sources absent from its complete inventory.
+  const refreshDb = openIndexAt(path.join(root, "refresh.db"))!;
+  try {
+    const scan = () => reindexFiles({ db: refreshDb, files: scanFiles, root: "home", model: "probe" });
+    await scan();
+    const beforeRefresh = refreshDb.prepare("SELECT id FROM memory_index_chunks ORDER BY id").all();
+    const vectorId = (beforeRefresh[0] as { id: string }).id;
+    storeVector({ db: refreshDb, chunkId: vectorId, model: "probe", vector: [1, 0, 0] });
+    refreshDb.prepare("UPDATE memory_index_meta SET value = 'old-version' WHERE key = ?")
+      .run(chunkingMetadataKey("memory", projectionPath));
+    const refreshed = await scan();
+    const skipped = await scan();
+    check("unchanged files rebuild once for a stale projection identity and retain unchanged vectors", () => {
+      assert.equal(refreshed.indexed, 1); assert.equal(skipped.skipped, 1);
+      assert.deepEqual(refreshDb.prepare("SELECT id FROM memory_index_chunks ORDER BY id").all(), beforeRefresh);
+      assert.equal((refreshDb.prepare("SELECT length(embedding) AS n FROM memory_index_chunks WHERE id = ?").get(vectorId) as any).n, 24);
+      assert.equal((refreshDb.prepare("SELECT value FROM memory_index_meta WHERE key = ?")
+        .get(chunkingMetadataKey("memory", projectionPath)) as any).value, chunkingIdentity());
+    });
+    refreshDb.prepare("UPDATE memory_index_meta SET value = 'stale-before-failure' WHERE key = ?")
+      .run(chunkingMetadataKey("memory", projectionPath));
+    const beforeFailure = refreshDb.prepare("SELECT * FROM memory_index_chunks ORDER BY id").all();
+    const sourceBeforeFailure = refreshDb.prepare("SELECT * FROM memory_index_sources ORDER BY id").all();
+    refreshDb.exec("CREATE TRIGGER fail_projection_insert BEFORE INSERT ON memory_index_chunks WHEN NEW.start_line > 1 BEGIN SELECT RAISE(ABORT, 'probe rejection'); END");
+    check("failed replacement keeps the previous chunks and projection identity", () => {
+      assert.throws(() => indexDocument({ db: refreshDb, file: projectionFile, root: "home", text: `${projectionSnapshot}\nchanged`,
+        bytes: projectionInfo.size + 8, mtime: nowMs, model: "probe" }), /probe rejection/);
+      assert.deepEqual(refreshDb.prepare("SELECT * FROM memory_index_chunks ORDER BY id").all(), beforeFailure);
+      assert.deepEqual(refreshDb.prepare("SELECT * FROM memory_index_sources ORDER BY id").all(), sourceBeforeFailure);
+      assert.equal((refreshDb.prepare("SELECT value FROM memory_index_meta WHERE key = ?")
+        .get(chunkingMetadataKey("memory", projectionPath)) as any).value, "stale-before-failure");
+    });
+    const failedScan = await scan();
+    assert.equal(failedScan.indexed, 0); assert.equal(failedScan.skipped, 0);
+    refreshDb.exec("DROP TRIGGER fail_projection_insert");
+    const retriedScan = await scan();
+    const currentScan = await scan();
+    check("a failed projection refresh remains retryable and becomes skippable only after success", () => {
+      assert.equal(retriedScan.indexed, 1); assert.equal(currentScan.skipped, 1);
+      assert.equal((refreshDb.prepare("SELECT value FROM memory_index_meta WHERE key = ?")
+        .get(chunkingMetadataKey("memory", projectionPath)) as any).value, chunkingIdentity());
+    });
+    const ordinaryPath = `memory/${projectionProject}/2026-09-02.md`;
+    const ordinaryFile = path.join(home, ordinaryPath);
+    const ordinaryText = "# Daily note\n\nordinaryrefreshprobe\n";
+    await writeFile(ordinaryFile, ordinaryText);
+    const ordinaryInfo = await stat(ordinaryFile);
+    const allFiles = [...scanFiles, { file: ordinaryFile, root: "home" as const, project: projectionProject,
+      bytes: ordinaryInfo.size, mtime: Math.trunc(ordinaryInfo.mtimeMs) }];
+    const scanOrdinary = () => reindexFiles({ db: refreshDb, files: allFiles, root: "home", model: "probe" });
+    await scanOrdinary();
+    indexDocument({ db: refreshDb, file: projectionFile, root: "wiki", text: projectionSnapshot,
+      bytes: projectionInfo.size, mtime: Math.trunc(projectionInfo.mtimeMs), model: "probe" });
+    const wikiBefore = refreshDb.prepare("SELECT * FROM memory_index_chunks WHERE source='wiki' ORDER BY id").all();
+    const ordinaryRows = () => refreshDb.prepare("SELECT id,path,source,start_line,end_line,hash,model,text,embedding,updated_at FROM memory_index_chunks WHERE source='memory' AND path=? ORDER BY id").all(ordinaryPath);
+    const ordinaryBefore = ordinaryRows();
+    refreshDb.prepare("DELETE FROM memory_index_meta WHERE key = ?").run(chunkingMetadataKey("memory", ordinaryPath));
+    const ordinaryRefresh = await scanOrdinary();
+    const afterOrdinaryRefresh = await scanOrdinary();
+    check("a missing identity refreshes ordinary notes without pruning or projecting the wiki corpus", () => {
+      assert.equal(ordinaryRefresh.indexed, 1); assert.equal(ordinaryRefresh.skipped, 1);
+      assert.equal(afterOrdinaryRefresh.skipped, 2);
+      assert.deepEqual(refreshDb.prepare("SELECT * FROM memory_index_chunks WHERE source='wiki' ORDER BY id").all(), wikiBefore);
+      assert.deepEqual(ordinaryRows(), ordinaryBefore);
+      assert.ok(searchText({ db: refreshDb, query: "tooloutputprobe", filters: { corpus: "wiki" }, limit: 25 }).length > 0);
+    });
+    const prunedScan = await reindexFiles({ db: refreshDb, files: [], root: "home", model: "probe" });
+    check("source pruning removes its projection identity while retaining the other corpus", () => {
+      assert.equal(prunedScan.pruned, 2);
+      assert.equal(refreshDb.prepare("SELECT value FROM memory_index_meta WHERE key=?").get(chunkingMetadataKey("memory", projectionPath)), undefined);
+      assert.ok(refreshDb.prepare("SELECT value FROM memory_index_meta WHERE key=?").get(chunkingMetadataKey("wiki", projectionPath)));
+    });
+  } finally { refreshDb.close(); }
+  await put(projectionPath, projectionSnapshot.replace(/^<!-- mem-plus-message:.* -->\n/gm, ""), sessionActivity);
+  check("legacy snapshots without message IDs receive the same tool projection", () => {
+    assert.deepEqual(searchText({ ...projectionOptions, query: "tooloutputprobe" }), []);
+    assert.ok(searchText({ ...projectionOptions, query: "projectionanswer" }).length > 0);
+  });
+  await put(projectionPath, projectionSnapshot.replace(/\n/g, "\r\n"), sessionActivity);
+  check("CRLF snapshots retain original line numbers after projection", () => {
+    const rows = searchText({ ...projectionOptions, query: "projectionanswer" });
+    assert.ok(rows.some(hit => hit.startLine <= answerLine && hit.endLine >= answerLine));
+    assert.deepEqual(searchText({ ...projectionOptions, query: "tooloutputprobe" }), []);
+  });
+  const ambiguousSnapshot = renderSessionSnapshot({ session: { id: "ses_ambiguous" }, workspaceDir: workspace,
+    messages: [{ type: "assistant", content: [{ type: "text", text: "### tool `explanation`\n\nambiguousprose stays searchable." },
+      { type: "tool", name: "broken", state: { content: [{ text: "brokenoutputprobe\n```\n\nBeyond the broken fence." }] } }] }] });
+  await put(projectionPath, ambiguousSnapshot, sessionActivity);
+  check("ambiguous tool-shaped prose and broken renderer fences remain searchable", () => {
+    for (const query of ["ambiguousprose", "brokenoutputprobe"]) assert.ok(searchText({ ...projectionOptions, query }).length > 0, query);
+  });
+  await put(projectionPath, `# Ordinary note\n\n${projectionSnapshot}`, sessionActivity);
+  check("ordinary notes with quoted snapshot markers retain tool-shaped text", () => {
+    assert.ok(searchText({ ...projectionOptions, query: "tooloutputprobe" }).length > 0);
+  });
   await recordMemoryArtifactWriteProvenance({ workspaceDir: home, relativePath: snapshotPath,
     contentBefore: "", contentAfter: snapshot, originClass: "agent", observedAt: nowMs, sessionId: "ses_probe" });
   const deps: RetrievalDeps = { db, workspaceDir: workspace, model: "probe", log: () => {},

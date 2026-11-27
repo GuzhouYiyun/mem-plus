@@ -4,6 +4,8 @@
 // (`packages/memory-host-sdk/src/host/markdown-chunks.ts`, 241 lines, vendored and
 // byte-identical, previously unreferenced by `plugin/`). This file supplies its one
 // argument and does not reimplement it.
+// The snapshot projection below is host-specific preprocessing; upstream's
+// chunker and line remapper still own the chunk contents and source positions.
 //
 // WHY THE CHUNKER, AND NOT A PARSER OF OUR OWN
 //   This host used to index `MemoryUnit[]`, produced by a mem-plus parser of its own. That
@@ -38,8 +40,10 @@
 import {
   chunkMarkdown,
   MEMORY_CHUNKING_VERSION,
+  remapChunkLines,
   type MemoryChunk,
 } from "../../packages/memory-host-sdk/src/host/markdown-chunks.js";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import {
   extractCuratedEntryRecallMetadata,
   stripMemoryAnnotationCarriers,
@@ -55,6 +59,122 @@ export type ChunkWithRecall = MemoryChunk & {
 
 /** Upstream's resolved defaults, verbatim from `src/agents/memory-search.ts`. */
 export const DEFAULT_MEMORY_CHUNKING = { tokens: 400, overlap: 80 } as const;
+
+// Independent of upstream's chunker: changing this Markdown adapter must also
+// refresh sources whose bytes, timestamps and embedding model did not change.
+const SNAPSHOT_PROJECTION_VERSION = 1;
+
+/** Per-source completion marker; a partial scan must not mark other files current. */
+export function chunkingMetadataKey(source: MemPlusSource, relativePath: string): string {
+  return `mem-plus-chunking:${source}:${relativePath}`;
+}
+
+// Chain §2/§5: upstream manager-reindex-state includes the chunker version and
+// options in index identity. This host publishes per file, not via its staging
+// manager, so each successful replacement records its own identity atomically.
+export function chunkingIdentity(chunking: { readonly tokens: number; readonly overlap: number } = DEFAULT_MEMORY_CHUNKING): string {
+  return JSON.stringify([MEMORY_CHUNKING_VERSION, chunking.tokens, chunking.overlap, SNAPSHOT_PROJECTION_VERSION]);
+}
+
+/**
+ * Chain §2/§5/§8. Upstream session-files.buildSessionEntryFromSource uses only
+ * collectRawSessionText(user/assistant), then manager-index-preparation calls
+ * remapChunkLines. OpenCode persists Markdown rather than upstream JSONL, so we
+ * recognize only the snapshot renderer's fenced tool suffix inside assistant
+ * messages. Markdown nodes keep quoted/fenced lookalike headings out of control
+ * flow. Ambiguous or broken tool suffixes stay searchable; this is an index
+ * projection, never evidence of authorship or permission to promote a chunk.
+ * Raw snapshot bytes, source hashes and provenance are untouched. Snapshot header and
+ * attachment text remain: this adapter does not reproduce the whole JSONL export.
+ */
+function projectSnapshotTools(content: string): { content: string; lineMap?: number[] } {
+  const lines = content.replace(/\r\n/gu, "\n").split("\n");
+  if (!/^<!-- mem-plus-session:[A-Za-z0-9_-]{1,160} -->$/u.test(lines[0] ?? "")) {
+    return { content };
+  }
+  const nodes = fromMarkdown(content).children;
+  const rawLine = (index: number) => lines[(nodes[index]?.position?.start.line ?? 0) - 1] ?? "";
+  const messageRole = (index: number) => nodes[index]?.type === "heading"
+    ? /^## (?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z|unknown) · (user|assistant)$/u.exec(rawLine(index))?.[1]
+    : undefined;
+  const isTool = (index: number) => nodes[index]?.type === "heading" &&
+    /^### tool `[^`\r\n]+`$/u.test(rawLine(index));
+  const removed = new Set<number>();
+  for (let start = 0; start < nodes.length; start++) {
+    if (messageRole(start) !== "assistant") continue;
+    let end = start + 1;
+    while (end < nodes.length && !messageRole(end)) end++;
+    // The renderer's final separator is not part of a tool. Only the final node
+    // can be this separator; a thematic break in a malformed suffix is ambiguous.
+    // A validated final suffix also omits its orphaned closing separator.
+    let suffixEnd = end;
+    if (end === nodes.length && nodes[end - 1]?.type === "thematicBreak") suffixEnd--;
+    let toolStart = start + 1;
+    while (toolStart < suffixEnd && !isTool(toolStart)) toolStart++;
+    if (toolStart === suffixEnd) continue;
+    let cursor = toolStart;
+    while (cursor < suffixEnd) {
+      if (!isTool(cursor++)) break;
+      // renderToolPart emits optional JSON input and optional plain output.
+      for (const lang of ["json", null]) {
+        const node = nodes[cursor];
+        if (node?.type !== "code" || (node.lang ?? null) !== lang || node.meta) continue;
+        const first = node.position!.start.line - 1;
+        const last = node.position!.end.line - 1;
+        if (lines[first] !== (lang ? "```json" : "```") || lines[last] !== "```" || first === last) break;
+        cursor++;
+      }
+      if (cursor < suffixEnd && !isTool(cursor)) break;
+    }
+    if (cursor !== suffixEnd) continue;
+    let firstLine = nodes[toolStart]!.position!.start.line - 1;
+    const headerLine = nodes[start]!.position!.start.line - 1;
+    // collectRawSessionText returns null for tool-only messages upstream. Their
+    // renderer headers must not become empty vector candidates in this adapter.
+    const hasBody = lines.slice(headerLine + 1, firstLine).some((line, index) =>
+      line.trim().length > 0 && !(index === 0 && /^<!-- mem-plus-message:[A-Za-z0-9_-]{1,160} -->$/u.test(line)));
+    if (!hasBody) firstLine = headerLine;
+    const lastLine = end < nodes.length ? nodes[end]!.position!.start.line - 1 : lines.length;
+    for (let line = firstLine; line < lastLine; line++) removed.add(line);
+  }
+  if (removed.size === 0) return { content };
+  const lineMap: number[] = [];
+  const kept = lines.filter((_line, index) => {
+    if (removed.has(index)) return false;
+    lineMap.push(index + 1);
+    return true;
+  });
+  return { content: kept.join("\n"), lineMap };
+}
+
+/**
+ * Chain §2/§8: JSONL export has one source record per message; this Markdown
+ * adapter cites physical lines. Do not join prose across omitted tool ranges:
+ * their bounding citation would otherwise include material absent from the hit.
+ * Keep upstream's chunker and overlap inside each contiguous source range.
+ */
+function chunkProjectedMarkdown(
+  content: string,
+  chunking: { tokens: number; overlap: number; perEntry: boolean },
+  lineMap: number[] | undefined,
+): MemoryChunk[] {
+  if (!lineMap) return chunkMarkdown(content, chunking);
+  const lines = content.split("\n");
+  const chunks: MemoryChunk[] = [];
+  let start = 0;
+  for (let end = 1; end <= lines.length; end++) {
+    if (end < lines.length && lineMap[end] === lineMap[end - 1]! + 1) continue;
+    for (const chunk of chunkMarkdown(lines.slice(start, end).join("\n"), chunking)) {
+      chunk.startLine += start;
+      chunk.endLine += start;
+      if (chunk.entryStartLine !== undefined) chunk.entryStartLine += start;
+      if (chunk.entryEndLine !== undefined) chunk.entryEndLine += start;
+      chunks.push(chunk);
+    }
+    start = end;
+  }
+  return chunks;
+}
 
 /** Paths upstream treats as the curated tier, for per-entry chunking and for injection. */
 const CURATED_PATHS: ReadonlySet<string> = new Set(["MEMORY.md", "USER.md"]);
@@ -104,16 +224,17 @@ export function chunkMemorySource(params: {
   readonly chunking?: { readonly tokens: number; readonly overlap: number };
 }): ChunkWithRecall[] {
   const perEntry = isCuratedPath(params.source, params.relativePath);
+  const projected = params.source === CURATED_SOURCE ? projectSnapshotTools(params.content) : { content: params.content };
   const indexingContent =
-    params.source === CURATED_SOURCE ? stripMemoryAnnotationCarriers(params.content) : params.content;
-  const baseChunks = chunkMarkdown(indexingContent, {
+    params.source === CURATED_SOURCE ? stripMemoryAnnotationCarriers(projected.content) : projected.content;
+  const baseChunks = chunkProjectedMarkdown(indexingContent, {
     ...(params.chunking ?? DEFAULT_MEMORY_CHUNKING),
     perEntry,
-  }).filter((chunk) => chunk.text.trim().length > 0);
+  }, projected.lineMap).filter((chunk) => chunk.text.trim().length > 0);
   const sourceLines =
-    params.source === CURATED_SOURCE ? params.content.replace(/\r\n/gu, "\n").split("\n") : [];
+    params.source === CURATED_SOURCE ? projected.content.replace(/\r\n/gu, "\n").split("\n") : [];
   const bySpan = new Map<string, ReturnType<typeof extractCuratedEntryRecallMetadata>>();
-  return baseChunks.map((chunk) => {
+  const chunks = baseChunks.map((chunk) => {
     const start = chunk.entryStartLine ?? chunk.startLine;
     const end = chunk.entryEndLine ?? chunk.endLine;
     const span = `${start}:${end}`;
@@ -129,6 +250,8 @@ export function chunkMemorySource(params: {
     }
     return Object.assign(chunk, metadata);
   });
+  remapChunkLines(chunks, projected.lineMap);
+  return chunks;
 }
 
 export { MEMORY_CHUNKING_VERSION };

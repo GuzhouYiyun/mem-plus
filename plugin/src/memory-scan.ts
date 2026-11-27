@@ -26,6 +26,7 @@ import {
 } from "./memory-artifact-provenance.js";
 import { resolveMemoryPathClassification } from "./memory-path-provenance.js";
 import { sourceOf } from "./memory-corpus.js";
+import { chunkingIdentity, chunkingMetadataKey } from "./memory-chunking.js";
 import { sha256Hex } from "../../packages/normalization-core/src/node-crypto.js";
 
 /** Guard against a pathological tree; a memory directory is never this large. */
@@ -185,28 +186,30 @@ function unchangedSources(
   root: IndexRoot,
 ): Map<
   string,
-  { bytes: number; mtime: number; classified: boolean; model: string | null; mixed: boolean }
+  { bytes: number; mtime: number; classified: boolean; model: string | null; mixed: boolean; chunking: string | null }
 > {
   const rows = db
     .prepare(
       `SELECT s.path AS path, s.size AS size, s.mtime AS mtime,
               MAX(CASE WHEN p.chunk_id IS NOT NULL THEN 1 ELSE 0 END) AS classified,
               COUNT(DISTINCT c.model) AS models,
-              MIN(c.model) AS model
+              MIN(c.model) AS model, m.value AS chunking
          FROM memory_index_sources s
          LEFT JOIN memory_index_chunks c
                 ON c.path = s.path AND c.source = s.source
          LEFT JOIN memory_index_chunk_provenance p ON p.chunk_id = c.id
+         LEFT JOIN memory_index_meta m ON m.key = ? || s.path
         WHERE s.source = ?
         GROUP BY s.path, s.size, s.mtime`,
     )
-    .all(sourceOf(root)) as {
+    .all(chunkingMetadataKey(sourceOf(root), ""), sourceOf(root)) as {
     path: string;
     size: number;
     mtime: number;
     classified: number;
     models: number;
     model: string | null;
+    chunking: string | null;
   }[];
   return new Map(
     rows.map((row) => [
@@ -217,6 +220,7 @@ function unchangedSources(
         classified: row.classified === 1,
         model: row.model,
         mixed: row.models > 1,
+        chunking: row.chunking,
       },
     ]),
   );
@@ -326,6 +330,7 @@ export async function reindexFiles(params: {
       previous.bytes === entry.bytes &&
       previous.mtime === entry.mtime &&
       previous.classified &&
+      previous.chunking === chunkingIdentity() &&
       // A chunk's identity includes its model, and `embedMissing` only fills rows
       // already carrying the target model. Skipping an fts-only source because its
       // bytes did not change would make the first embed a no-op; see
