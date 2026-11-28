@@ -42,6 +42,8 @@ const key = await resolveProjectKey(workspace);
 const nowMs = Date.UTC(2026, 10, 20);
 const db = openIndexAt(path.join(root, "index.db"));
 assert.ok(db);
+const completionDb = openIndexAt(path.join(root, "vector-completion.db"));
+assert.ok(completionDb);
 let checks = 0;
 const check = (name: string, verify: () => void) => { verify(); checks++; console.log(`${name}: passed`); };
 async function executeTool(tool: MemoryTool, input: Parameters<MemoryTool["execute"]>[0]) {
@@ -99,9 +101,79 @@ try {
     assert.ok(active.score > other.score);
     assert.equal(active.provenance?.originClass, "agent");
   });
+  const calibrationText = { ...text[0]!, chunkId: "calibration-valid", path: "calibration-valid.md",
+    score: 0.4, textScore: 0.4, projectKey: key };
+  const calibrationVector = { ...vector[0]!, chunkId: "calibration-valid", path: "calibration-valid.md", score: 0.5 };
+  const calibratedWithoutInvalid = await fuseRankings({
+    text: [calibrationText], vector: [calibrationVector], limit: 8, activeProjectKeys: [key], nowMs,
+  });
+  const calibratedWithInvalid = await fuseRankings({
+    text: [calibrationText, { ...calibrationText, chunkId: "calibration-invalid", path: "calibration-invalid.md",
+      score: 0.99, textScore: 0.99, projectKey: "!invalid-project-annotation" }],
+    vector: [calibrationVector], limit: 8, activeProjectKeys: [key], nowMs,
+  });
+  check("invalid project annotations cannot change query-level keyword calibration", () => {
+    assert.equal(calibratedWithInvalid.find(hit => hit.path === "calibration-valid.md")?.score,
+      calibratedWithoutInvalid.find(hit => hit.path === "calibration-valid.md")?.score);
+    assert.ok(calibratedWithInvalid.every(hit => hit.path !== "calibration-invalid.md"));
+  });
+  const completionTarget = `memory/${slug}/2026-11-20-vector-completion-target.md`;
+  const completionText = "# Completion target\n\nneedlecompletion is the uniquely relevant source.\n";
+  for (let index = 0; index < 201; index++) {
+    const target = index === 200;
+    const relativePath = target
+      ? completionTarget
+      : `memory/${slug}/2026-11-20-vector-competitor-${String(index).padStart(3, "0")}.md`;
+    const text = target ? completionText : `# Competitor ${index}\n\nUnrelated passage ${index} for vector ranking.\n`;
+    const file = path.join(home, relativePath);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, text);
+    indexDocument({ db: completionDb, file, root: "home", text, bytes: Buffer.byteLength(text),
+      mtime: nowMs, model: "probe" });
+    const chunk = completionDb.prepare("SELECT id FROM memory_index_chunks WHERE path = ?").get(relativePath) as { id: string };
+    const similarity = target ? 0.49 : 0.6 + index * 0.0005;
+    storeVector({ db: completionDb, chunkId: chunk.id, model: "probe",
+      vector: [similarity, Math.sqrt(1 - similarity * similarity), 0] });
+  }
+  const completed = await search({ db: completionDb, filters, currentProject: slug, query: "needlecompletion",
+    mode: "hybrid", model: "probe", queryVector: [1, 0, 0], limit: 8, activeProjectKeys: [key], nowMs });
+  check("hybrid completes keyword candidates outside vector top-K without losing real source lines", () => {
+    const hit = completed.find(candidate => candidate.path === completionTarget);
+    assert.ok(hit);
+    assert.equal(hit.vectorScore, 0.49);
+    assert.ok(hit.textScore! > 0);
+    assert.ok(hit.startLine > 0 && hit.endLine >= hit.startLine);
+    const sourceLines = completionText.split("\n");
+    assert.ok(sourceLines.slice(hit.startLine - 1, hit.endLine).join("\n").includes("needlecompletion"));
+  });
   const snippet = await fuseRankings({ text: [{ ...text[0]!, snippet: "keyword excerpt" }],
     vector: [{ ...vector[0]!, snippet: "vector excerpt" }], limit: 1, activeProjectKeys: [key], nowMs });
   check("fusion returns the upstream-selected snippet", () => assert.equal(snippet[0]!.snippet, "keyword excerpt"));
+  const completedBackfill = await fuseRankings({
+    text: [{ ...text[0]!, chunkId: "completed-backfill", path: "completed-backfill.md", score: 0.3,
+      textScore: 0.3, snippet: "unrelated rare keyword" }],
+    vector: [
+      { ...vector[0]!, chunkId: "vector-window", path: "vector-window.md", score: 0.9 },
+      { ...text[0]!, chunkId: "completed-backfill", path: "completed-backfill.md", score: 0.01 },
+    ],
+    vectorCandidates: [{ ...vector[0]!, chunkId: "vector-window", path: "vector-window.md", score: 0.9 }],
+    limit: 2, activeProjectKeys: [key], nowMs,
+  });
+  check("completed vector scores retain lexical spare-capacity eligibility", () => {
+    assert.ok(completedBackfill.some(hit => hit.path === "completed-backfill.md"));
+  });
+  const zeroScoreBackfill = await fuseRankings({
+    text: [{ ...text[0]!, chunkId: "zero-score-backfill", path: "zero-score-backfill.md", score: 0.3,
+      textScore: 0.3, snippet: "unrelated rare keyword" }],
+    vector: [
+      { ...vector[0]!, chunkId: "strict-vector-window", path: "strict-vector-window.md", score: 0.9 },
+      { ...vector[0]!, chunkId: "zero-score-backfill", path: "zero-score-backfill.md", score: 0 },
+    ],
+    limit: 2, activeProjectKeys: [key], nowMs,
+  });
+  check("zero-similarity vector hits retain upstream lexical fallback eligibility", () => {
+    assert.ok(zeroScoreBackfill.some(hit => hit.path === "zero-score-backfill.md"));
+  });
   const dailyPath = `memory/${slug}/2026-11-20.md`;
   await put(dailyPath, "# Project note\n\nscopeprobe own directory\n");
   const ownDirectory = searchText({ ...shared, query: "scopeprobe" });
@@ -158,6 +230,7 @@ try {
     const control = dailyUntimed.find(item => item.path === oldDailyPath)!;
     assert.ok(hit && control);
     assert.ok(Math.abs(hit.score / control.score - 2 ** (-80 / 30)) < 1e-9);
+    assert.ok(hit.score < 0.35, "pre-decay eligibility must retain the aged lexical candidate");
   });
   const recentDateScope = await search({ ...timingOptions,
     filters: { ...timingOptions.filters, since: "2026-11-01" } });
@@ -494,6 +567,7 @@ try {
   });
   console.log(JSON.stringify({ checks, passed: true }));
 } finally {
+  completionDb.close();
   db.close();
   if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME;
   else process.env.XDG_CONFIG_HOME = previousXdg;

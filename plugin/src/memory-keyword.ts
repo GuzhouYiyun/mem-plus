@@ -101,7 +101,8 @@ function scoreFallbackKeywordResult(params: {
   const textLengthBoost = Math.min(params.text.length / 160, 0.18);
 
   const lexicalBoost = uniqueQueryOverlap * 0.45 + density * 0.2 + pathBoost + textLengthBoost;
-  return Math.min(1, params.ftsScore + lexicalBoost);
+  // OpenClaw #167004 keeps lexical differences available to hybrid weights and decay.
+  return (params.ftsScore + lexicalBoost) / (1 + lexicalBoost);
 }
 
 function registerSubstringSqlFunction(db: DatabaseSync, terms: readonly string[]): void {

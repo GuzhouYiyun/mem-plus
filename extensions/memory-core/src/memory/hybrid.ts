@@ -3,6 +3,7 @@ import { applyImportanceMultiplier } from "./importance.js";
 import { applyMMRToHybridResults, type MMRConfig, DEFAULT_MMR_CONFIG } from "./mmr.js";
 import {
   applyProjectRanking,
+  hasValidProjectAnnotation,
   prepareActiveProjectKeys,
   projectScoreMultiplier,
 } from "./project-ranking.js";
@@ -30,6 +31,11 @@ export type HybridSearchResult<TSource extends HybridSource = HybridSource> = {
   provenance?: MemoryEntryProvenance;
 };
 
+type RankedHybridResult<TSource extends HybridSource = HybridSource> =
+  HybridSearchResult<TSource> & {
+    eligibilityScore: number;
+  };
+
 type HybridCandidate<TSource extends HybridSource = HybridSource> = Omit<
   HybridSearchResult<TSource>,
   "score" | "vectorScore" | "textScore"
@@ -55,6 +61,23 @@ export function scoreExactPathTieForTemporalDecay(contentScore: number): number 
   return (1 + Math.max(0, Math.min(1, contentScore))) / 2;
 }
 
+// OpenClaw #177450 calibrates saturated BM25 scores against the strongest vector
+// candidate. Invalid project annotations must not set that query-wide scale.
+function createKeywordScoreScale(keywordScores: number[], bestVectorScore: number) {
+  if (bestVectorScore === 0) {
+    return (score: number) => score;
+  }
+  const relevance = (score: number) => score / (1 - score);
+  const strongest = Math.max(0, ...keywordScores.filter((score) => score < 1).map(relevance));
+  return (score: number) => {
+    if (score <= 0) {
+      return score;
+    }
+    const share = score >= 1 ? 1 : relevance(score) / strongest;
+    return Math.min(score, share * bestVectorScore);
+  };
+}
+
 export async function mergeHybridResults<TSource extends HybridSource>(params: {
   vector: HybridVectorResult<TSource>[];
   keyword: HybridKeywordResult<TSource>[];
@@ -71,7 +94,7 @@ export async function mergeHybridResults<TSource extends HybridSource>(params: {
   activeProjectKeys?: readonly string[];
   /** Test hook for deterministic time-dependent behavior */
   nowMs?: number;
-}): Promise<HybridSearchResult<TSource>[]> {
+}): Promise<RankedHybridResult<TSource>[]> {
   const byId = new Map<
     string,
     HybridCandidate<TSource> & {
@@ -156,15 +179,21 @@ export async function mergeHybridResults<TSource extends HybridSource>(params: {
   }
 
   const temporalDecayConfig = { ...DEFAULT_TEMPORAL_DECAY_CONFIG, ...params.temporalDecay };
-  const merged = Array.from(byId.values()).map((entry) => {
+  const candidates = Array.from(byId.values()).filter(hasValidProjectAnnotation);
+  const keywordScoreOf = (entry: (typeof candidates)[number]) =>
+    entry.textScore > 0
+      ? entry.rankingScore
+      : entry.exactPathSpecificity > 0
+        ? 0
+        : entry.pathScore;
+  const scaleKeywordScore = createKeywordScoreScale(
+    candidates.map(keywordScoreOf),
+    params.vectorWeight > 0 ? Math.max(0, ...candidates.map((entry) => entry.vectorScore)) : 0,
+  );
+  const merged = candidates.map((entry) => {
     // Exact specificity already carries path precedence. Keep body scores as
     // the within-tier signal, and use path BM25 only for partial path-only hits.
-    const keywordScore =
-      entry.textScore > 0
-        ? entry.rankingScore
-        : entry.exactPathSpecificity > 0
-          ? 0
-          : entry.pathScore;
+    const keywordScore = scaleKeywordScore(keywordScoreOf(entry));
     const dropMediaTextSignal =
       entry.hasVector &&
       !entry.hasKeyword &&
@@ -210,33 +239,42 @@ export async function mergeHybridResults<TSource extends HybridSource>(params: {
     );
   });
 
-  // Keep component scores as raw retrieval diagnostics. Temporal decay and MMR
-  // may adjust the combined score, but cannot cross the exact-identifier tier.
+  const activeProjects = prepareActiveProjectKeys(params.activeProjectKeys);
+  // OpenClaw #168692 gates on relevance after importance/project weighting,
+  // before recency decay and MMR can age or diversify a strong result away.
+  const weighted = applyProjectRanking(applyImportanceMultiplier(merged), activeProjects).map(
+    (entry) =>
+      Object.assign(entry, {
+        eligibilityScore:
+          entry.exactPathSpecificity > 0
+            ? projectScoreMultiplier(entry.projectKey, activeProjects)
+            : entry.contentScore === 0
+              ? 0
+              : entry.score,
+      }),
+  );
   const decayed = await applyTemporalDecayToHybridResults({
-    results: merged,
+    results: weighted,
     temporalDecay: temporalDecayConfig,
     workspaceDir: params.workspaceDir,
     sessionSourceMtimes: params.sessionSourceMtimes,
     memorySourceMtimes: params.memorySourceMtimes,
     nowMs: params.nowMs,
   });
-  const activeProjects = prepareActiveProjectKeys(params.activeProjectKeys);
-  const rankable = applyProjectRanking(applyImportanceMultiplier(decayed), activeProjects).map(
-    (entry) => {
-      // Exact tiers and recall-only LIKE hits keep their public confidence;
-      // their private ranking score still includes every weighting pass.
-      const rankingScore = entry.score;
-      return Object.assign(entry, {
-        rankingScore,
-        score:
-          entry.exactPathSpecificity > 0
-            ? projectScoreMultiplier(entry.projectKey, activeProjects)
-            : entry.contentScore === 0
-              ? 0
-              : entry.score,
-      });
-    },
-  );
+  const rankable = decayed.map((entry) => {
+    // Exact tiers and recall-only LIKE hits keep public confidence; private
+    // ranking still carries importance, project affinity, decay and MMR.
+    const rankingScore = entry.score;
+    return Object.assign(entry, {
+      rankingScore,
+      score:
+        entry.exactPathSpecificity > 0
+          ? projectScoreMultiplier(entry.projectKey, activeProjects)
+          : entry.contentScore === 0
+            ? 0
+            : entry.score,
+    });
+  });
   const compareRankingScores = (a: (typeof rankable)[number], b: (typeof rankable)[number]) =>
     b.rankingScore - a.rankingScore ||
     b.lexicalRank - a.lexicalRank ||
@@ -299,28 +337,35 @@ function hybridResultRangeKey(entry: HybridResultRange): string {
 }
 
 export function selectHybridSearchResults<TSource extends HybridSource>(params: {
-  merged: HybridSearchResult<TSource>[];
+  merged: RankedHybridResult<TSource>[];
   keyword: HybridResultRange<TSource>[];
+  vectorCandidates: HybridResultRange<TSource>[];
   maxResults: number;
   minScore: number;
 }): HybridSearchResult<TSource>[] {
-  const strict = params.merged.filter((entry) => entry.score >= params.minScore);
+  const strict = params.merged.filter((entry) => entry.eligibilityScore >= params.minScore);
   const selected = strict.slice(0, params.maxResults);
   if (params.keyword.length === 0 || selected.length === params.maxResults) {
-    return selected;
+    return selected.map(({ eligibilityScore: _eligibilityScore, ...entry }) => entry);
   }
 
   const keywordKeys = new Set(params.keyword.map((entry) => hybridResultRangeKey(entry)));
+  const isLexicalCandidate = (entry: RankedHybridResult<TSource>) =>
+    entry.eligibilityScore >= 0 && keywordKeys.has(hybridResultRangeKey(entry));
   if (strict.length === 0) {
     // Preserve the established all-lexical fallback when every weighted score
     // is below the configured threshold.
     return params.merged
-      .filter((entry) => entry.score >= 0 && keywordKeys.has(hybridResultRangeKey(entry)))
-      .slice(0, params.maxResults);
+      .filter(isLexicalCandidate)
+      .slice(0, params.maxResults)
+      .map(({ eligibilityScore: _eligibilityScore, ...entry }) => entry);
   }
 
-  // Strict recall owns the result window. MMR-ranked keyword-only hits may use
-  // spare capacity, but must never displace a qualifying result.
+  // Strict recall owns the result window. MMR-ranked keyword candidates may use
+  // spare capacity, but must never displace a qualifying result. A keyword hit
+  // with a completed vector score remains backfillable unless it was in the
+  // original vector candidate window.
+  const vectorKeys = new Set(params.vectorCandidates.map((entry) => hybridResultRangeKey(entry)));
   const seen = new Set(selected.map((entry) => hybridResultRangeKey(entry)));
   for (const entry of params.merged) {
     if (selected.length === params.maxResults) {
@@ -328,14 +373,14 @@ export function selectHybridSearchResults<TSource extends HybridSource>(params: 
     }
     const key = hybridResultRangeKey(entry);
     if (
-      entry.score < params.minScore &&
-      entry.vectorScore === 0 &&
-      keywordKeys.has(key) &&
+      entry.eligibilityScore < params.minScore &&
+      (entry.vectorScore === 0 || !vectorKeys.has(key)) &&
+      isLexicalCandidate(entry) &&
       !seen.has(key)
     ) {
       seen.add(key);
       selected.push(entry);
     }
   }
-  return selected;
+  return selected.map(({ eligibilityScore: _eligibilityScore, ...entry }) => entry);
 }

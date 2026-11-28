@@ -1147,13 +1147,7 @@ export function missingVectorCount(db: DatabaseSync, model: string): number {
   ).n;
 }
 
-/**
- * Cosine similarity over `memory_index_chunks.embedding`, honouring the same filters.
- *
- * Scored with upstream's `cosineSimilarity` (`embedding-vector.ts:42`) rather than the
- * hand-written dot-product loop this used to have, so the ranking is upstream's.
- */
-export function searchVector(params: {
+type SearchVectorParams = {
   db: DatabaseSync;
   query: readonly number[];
   filters: SearchFilters;
@@ -1162,8 +1156,13 @@ export function searchVector(params: {
   model: string;
   /** Candidates to consider before ranking; the whole corpus is scanned. */
   candidateLimit?: number;
-}): SearchHit[] {
-  if (params.query.length === 0) return [];
+};
+
+/** Score the vector top-K and complete any requested keyword candidate scores. */
+function searchVectorWithCandidates(
+  params: SearchVectorParams & { includeChunkIds?: readonly string[] },
+): { results: SearchHit[]; candidates: SearchHit[] } {
+  if (params.query.length === 0) return { results: [], candidates: [] };
   const filter = filtersSql(params.filters, CHUNKS, params.currentProject);
   // Upstream's `searchChunksByEmbedding` fallback scan, over the same column it reads.
   const sql = `
@@ -1182,25 +1181,57 @@ export function searchVector(params: {
       unknown
     >[];
 
-  // Scored row-by-row against the projection of the same row, so index alignment holds by
-  // construction: `rowsToHits` maps in order and does not drop or reorder anything.
-  // `decodeMemoryEmbedding` returns `[]` for a blob whose length is not a multiple of 8, and
-  // `cosineSimilarity` on an empty vector is 0 -- so a corrupt row drops out on the score
-  // filter below rather than reaching the model as a hit.
-  const scored = rowsToHits(params.db, rows).map((hit, index) => {
-    const score = cosineSimilarity(
-      params.query as number[],
-      decodeMemoryEmbedding(rows[index]!["embedding"] as Uint8Array),
-    );
-    return { ...hit, score, vectorScore: score };
-  });
-  return scored
-    .filter((hit) => Number.isFinite(hit.score))
+  const scoreRows = (sourceRows: Record<string, unknown>[]) =>
+    rowsToHits(params.db, sourceRows).map((hit, index) => {
+      const score = cosineSimilarity(
+        params.query as number[],
+        decodeMemoryEmbedding(sourceRows[index]!["embedding"] as Uint8Array),
+      );
+      return { ...hit, score, vectorScore: score };
+    });
+  // OpenClaw completes stored cosine scores for keyword-window chunks outside
+  // the vector window. Its worker queries IDs directly; the host scan first
+  // reuses rows already scored, then reads only missing IDs under the same filters.
+  const scored = scoreRows(rows);
+  const scoredIds = new Set(scored.map((hit) => hit.chunkId));
+  const missingIds = [...new Set(params.includeChunkIds ?? [])].filter((id) => !scoredIds.has(id));
+  const completedRows = missingIds.length === 0
+    ? []
+    : params.db.prepare(`
+        SELECT ${hitColumns(CHUNKS)}, ${CHUNKS}.embedding AS embedding, 0 AS rank
+        FROM ${CHUNKS}
+        WHERE length(${CHUNKS}.embedding) > 0
+          AND ${CHUNKS}.model = ?
+          AND ${CHUNKS}.id IN (${missingIds.map(() => "?").join(", ")})${filter.clause}
+      `).all(params.model, ...missingIds, ...filter.params) as Record<string, unknown>[];
+  const completed = scoreRows(completedRows);
+  const isRankable = (hit: SearchHit) => Number.isFinite(hit.score) && hit.score > 0;
+  const rankedCandidates = scored
+    .filter(isRankable)
+    .sort((a, b) => b.score - a.score);
+  const candidates = rankedCandidates.slice(0, params.limit);
+  const candidateIds = new Set(candidates.map((hit) => hit.chunkId));
+  const requestedIds = new Set(params.includeChunkIds ?? []);
+  const ranked = [...scored, ...completed]
     // Negative cosine is possible for unrelated text; there is nothing to rank
     // against it, so it is dropped rather than shown as a weak match.
-    .filter((hit) => hit.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, params.limit);
+    .filter(isRankable)
+    .sort((a, b) => b.score - a.score);
+  const results = [
+    ...candidates,
+    ...ranked.filter((hit) => requestedIds.has(hit.chunkId) && !candidateIds.has(hit.chunkId)),
+  ];
+  return { results, candidates };
+}
+
+/**
+ * Cosine similarity over `memory_index_chunks.embedding`, honouring the same filters.
+ *
+ * Scored with upstream's `cosineSimilarity` (`embedding-vector.ts:42`) rather than the
+ * hand-written dot-product loop this used to have, so the ranking is upstream's.
+ */
+export function searchVector(params: SearchVectorParams): SearchHit[] {
+  return searchVectorWithCandidates(params).results;
 }
 
 /**
@@ -1220,7 +1251,8 @@ export const RANKING = {
   topKPerLane: 200,
   /**
    * Strict-recall floor. A keyword-only hit scores 0.3 * textScore, so a decent
-   * one lands near 0.27 and falls under this. That is deliberate and is why
+   * one lands near 0.27 and falls under this. A keyword-window candidate can
+   * also have a completed vector score below the floor. That is deliberate and is why
    * `selectHybridSearchResults` has the fallback below -- without it, plain text
    * search would return nothing at all.
    */
@@ -1247,9 +1279,9 @@ type VectorLane = NonNullable<MergeParams["vector"]>[number];
  *
  * This delegates to openclaw's `mergeHybridResults` + `selectHybridSearchResults`
  * rather than reimplementing fusion, because that pair encodes the whole tuned
- * pipeline in order: weighted hybrid score (0.7 vector / 0.3 text), temporal
- * decay, importance, project ranking, MMR re-ranking, then the strict-recall
- * floor with a keyword-only fallback for spare capacity.
+ * pipeline in order: weighted hybrid score (0.7 vector / 0.3 text), importance
+ * and project weighting for pre-decay eligibility, temporal decay, MMR ranking,
+ * then the strict-recall floor with keyword-candidate fallback for spare capacity.
  *
  * Identity, read from the code rather than assumed:
  *
@@ -1275,6 +1307,8 @@ type VectorLane = NonNullable<MergeParams["vector"]>[number];
 export async function fuseRankings(params: {
   text: readonly SearchHit[];
   vector: readonly SearchHit[];
+  /** Actual top-K vector window, excluding keyword candidates scored afterward. */
+  vectorCandidates?: readonly SearchHit[];
   limit: number;
   /** Canonical repository keys, never the memory directory slug (§5 project scoping). */
   activeProjectKeys?: readonly string[];
@@ -1370,6 +1404,12 @@ export async function fuseRankings(params: {
   const selected = selectHybridSearchResults({
     merged,
     keyword,
+    vectorCandidates: (params.vectorCandidates ?? params.vector).map(({ source, path, startLine, endLine }) => ({
+      source,
+      path,
+      startLine,
+      endLine,
+    })),
     maxResults: params.limit,
     minScore: RANKING.minScore,
   });
@@ -1470,18 +1510,20 @@ export function search(params: {
   const text = hasCjkFallback(params.db, params.query)
     ? searchTextWithCjkFallback(textParams)
     : searchText(textParams);
-  const vector = searchVector({
+  const vectorSearch = searchVectorWithCandidates({
     ...params,
     db: params.db,
     query: params.queryVector,
     limit: RANKING.topKPerLane,
+    includeChunkIds: text.map((hit) => hit.chunkId),
   });
   return fuseRankings({
     text,
-    vector,
+    vector: vectorSearch.results,
+    vectorCandidates: vectorSearch.candidates,
     limit: params.limit,
     activeProjectKeys: params.activeProjectKeys,
-    ...readSearchSourceTimes(params.db, [...text, ...vector]),
+    ...readSearchSourceTimes(params.db, [...text, ...vectorSearch.results]),
     halfLifeDays: params.halfLifeDays,
     nowMs: params.nowMs,
   });

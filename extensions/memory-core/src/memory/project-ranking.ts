@@ -25,17 +25,19 @@ export function projectScoreMultiplier(
   return stored.every((key) => activeProjectKeys.has(key)) ? 1.15 : 0.9;
 }
 
+/** Chunks with malformed project annotations never contribute to retrieval ranking. */
+export function hasValidProjectAnnotation(entry: { projectKey?: string }): boolean {
+  return !entry.projectKey
+    ?.split(";")
+    .map((key) => key.trim())
+    .includes(INVALID_PROJECT_ANNOTATION_KEY);
+}
+
 export function applyProjectRanking<T extends ProjectRankable>(
   results: readonly T[],
   activeProjectKeys?: ReadonlySet<string>,
 ): T[] {
-  const eligible = results.filter(
-    (entry) =>
-      !entry.projectKey
-        ?.split(";")
-        .map((key) => key.trim())
-        .includes(INVALID_PROJECT_ANNOTATION_KEY),
-  );
+  const eligible = results.filter(hasValidProjectAnnotation);
   if (!activeProjectKeys || activeProjectKeys.size === 0) {
     return eligible;
   }

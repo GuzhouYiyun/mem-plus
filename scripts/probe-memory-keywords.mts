@@ -119,6 +119,7 @@ try {
     assert.equal(conversation.length, 1); assert.equal(conversation[0]!.path, cjkPath);
     assert.ok(conversation[0]!.textScore! > 0);
     assert.ok(conversation[0]!.score > conversation[0]!.textScore!);
+    assert.ok(conversation[0]!.score < 1, "fallback relevance must not saturate at 1");
     assert.equal(conversationHybrid[0]!.textScore, conversation[0]!.textScore);
     assert.equal(conversationHybrid[0]!.vectorScore, 1);
   });
