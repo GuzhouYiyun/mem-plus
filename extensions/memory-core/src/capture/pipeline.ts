@@ -104,7 +104,7 @@ async function capturePrompt(params: {
     while (attempt < params.maxRetries) {
       attempt += 1;
       let written: { relativePath: string } | null = null;
-      let persistenceStarted = false;
+      let extracting = false;
       try {
         const entryKey = captureEntryKey(active);
         const target = resolveCaptureWriteTarget({
@@ -140,6 +140,7 @@ async function capturePrompt(params: {
           });
 
           const systemPrompt = resolveCaptureSystemPrompt(active);
+          extracting = true;
           const summary = await extractCaptureSummary({
             context,
             record: active,
@@ -147,6 +148,7 @@ async function capturePrompt(params: {
             completeStructured: deps.completeStructured,
             complete: deps.complete,
           });
+          extracting = false;
 
           if (!summary || summary.type === "skip") {
             await deleteCapturePrompt(active);
@@ -154,7 +156,6 @@ async function capturePrompt(params: {
             return { kind: "skipped", promptId };
           }
 
-          persistenceStarted = true;
           active = await recordCaptureWriteStarted(active, params.nowMs);
           claim.current = active;
           const rendered = renderCaptureEntry({
@@ -179,11 +180,13 @@ async function capturePrompt(params: {
         return { kind: "captured", promptId, relativePath: written.relativePath };
       } catch (error) {
         const message = describeError(error);
-        if (written || persistenceStarted) {
+        if (!extracting) {
           // Storage failure is not a failed extraction. A writer may have appended
           // before throwing (for example while recording provenance). A later sweep
           // checks the original marker, even after compaction or midnight, and only
           // skips extraction when the entry really exists.
+          // Unlike the reference's broad retry catch, target reads, host access and
+          // skip deletion also retain retries: only failed extraction spends them.
           outcome = { kind: "failed", promptId, error: message };
           break;
         }

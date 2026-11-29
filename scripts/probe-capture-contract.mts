@@ -46,6 +46,7 @@ if (process.argv[2] !== "--child") {
   const state = new Map<string, unknown>();
   let failNextScan = false;
   let captureStateFault: ((record: CapturePromptRecord, phase: "before" | "after") => void) | undefined;
+  let captureDeleteFault: ((phase: "before" | "after") => void) | undefined;
   let provenanceStateFault: ((phase: "before" | "after") => void) | undefined;
   configureMemoryCoreDreamingState(createStorageOpenKeyedStore({ storage: {
     get: async (key: string) => state.get(key),
@@ -57,7 +58,12 @@ if (process.argv[2] !== "--child") {
       if (key.startsWith("mem-plus/workspace-files/")) provenanceStateFault?.("after");
       if (record?.sessionId) captureStateFault?.(record, "after");
     },
-    remove: async (key: string) => { state.delete(key); },
+    remove: async (key: string) => {
+      const capture = key.startsWith("mem-plus/") && key.includes("capture-prompts/");
+      if (capture) captureDeleteFault?.("before");
+      state.delete(key);
+      if (capture) captureDeleteFault?.("after");
+    },
     scan: async ({ prefix }: { prefix: string }) => {
       if (failNextScan) {
         failNextScan = false;
@@ -461,6 +467,86 @@ if (process.argv[2] !== "--child") {
       } finally {
         db.close();
       }
+    });
+  }
+  for (const useDefaultWriter of [false, true]) {
+    await check(`an unreadable ${useDefaultWriter ? "default" : "host"} capture target retains extraction retries`, async () => {
+      const directory = join(root, `unreadable-${useDefaultWriter ? "default" : "host"}`);
+      await mkdir(directory, { recursive: true });
+      const sessionId = `unreadable-${useDefaultWriter ? "default" : "host"}`;
+      transcripts.set(sessionId, messages);
+      let calls = 0;
+      const dependencies = createCaptureDependencies({ ...ctx, location: { directory } } as never, async () => {
+        calls++;
+        return JSON.stringify(summary);
+      });
+      if (useDefaultWriter) {
+        delete dependencies.writeEntry;
+        delete dependencies.hasEntry;
+      }
+      dependencies.delay = async () => {};
+      const localCapture = createMemoryCapture(dependencies);
+      const prompt = { sessionId, messageId: record.messageId, content: record.content, nowMs };
+      const landed = await localCapture.onUserPrompt(prompt);
+      const target = useDefaultWriter
+        ? join(directory, "memory", dailyMemoryFile(directory, nowMs).split(/[\\/]/).at(-1)!)
+        : dailyMemoryFile(directory, nowMs);
+      // A real filesystem failure before extraction, not a throwing replacement reader.
+      await mkdir(target, { recursive: true });
+      try {
+        for (let sweep = 0; sweep < CAPTURE_DEFAULT_MAX_RETRIES; sweep++) {
+          const failed = await performCapture({ deps: dependencies, sessionId, nowMs, maxRetries: 1 });
+          assert.deepEqual(failed.map(outcome => outcome.kind), ["failed"]);
+          const pending = await localCapture.onUserPrompt(prompt);
+          assert.equal(pending.captureAttempts, 0);
+          assert.equal(pending.captured, 0);
+          assert.equal(pending.writeStartedAt, undefined);
+        }
+        assert.equal(calls, 0, "failed target reads never invoke the model");
+      } finally {
+        await rm(target, { recursive: true, force: true });
+      }
+      const recovered = await localCapture.runSweep({ sessionId, nowMs });
+      assert.deepEqual(recovered.map(outcome => outcome.kind), ["captured"]);
+      assert.equal(calls, 1);
+      assert.equal((await localCapture.onUserPrompt(prompt)).linkedMemoryId, captureEntryKey(landed));
+      assert.equal((await readFile(target, "utf8")).split(captureEntryMarker(captureEntryKey(landed))).length - 1, 1);
+    });
+  }
+  for (const phase of ["before", "after"] as const) {
+    await check(`a skip deletion failure ${phase} commit retains extraction retries`, async () => {
+      const directory = join(root, `skip-delete-${phase}`);
+      await mkdir(directory, { recursive: true });
+      const sessionId = `skip-delete-${phase}`;
+      transcripts.set(sessionId, messages);
+      const dependencies = createCaptureDependencies({ ...ctx, location: { directory } } as never, async () =>
+        JSON.stringify({ summary: "", type: "skip", tags: [] }));
+      dependencies.delay = async () => {};
+      const localCapture = createMemoryCapture(dependencies);
+      const prompt = { sessionId, messageId: record.messageId, content: record.content, nowMs };
+      await localCapture.onUserPrompt(prompt);
+      let failures = 0;
+      captureDeleteFault = stage => {
+        if (stage === phase) {
+          failures++;
+          throw new Error(`Test skip deletion ${phase} commit`);
+        }
+      };
+      try {
+        const failed = await performCapture({ deps: dependencies, sessionId, nowMs, maxRetries: 1 });
+        assert.equal(failures, 1);
+        assert.deepEqual(failed.map(outcome => outcome.kind), ["failed"]);
+        assert.equal(failed[0]?.error, `Test skip deletion ${phase} commit`);
+      } finally {
+        captureDeleteFault = undefined;
+      }
+      const pending = await localCapture.onUserPrompt(prompt);
+      assert.equal(pending.captureAttempts, 0);
+      assert.equal(pending.captured, 0);
+      await assert.rejects(readFile(dailyMemoryFile(directory, nowMs)), { code: "ENOENT" });
+      const recovered = await localCapture.runSweep({ sessionId, nowMs });
+      assert.deepEqual(recovered.map(outcome => outcome.kind), ["skipped"]);
+      assert.deepEqual(await listPendingCapturePrompts({ workspaceDir: directory, maxRetries: 1 }), []);
     });
   }
   await check("real capture writer, provenance, source lines and project-scoped index", async () => {
