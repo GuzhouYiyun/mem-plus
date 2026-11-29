@@ -12,9 +12,11 @@ mem-plus 是 OpenCode 的持久记忆插件。记忆跨会话、跨项目保留�
 
 **出机的只有对话本身。** 条目抽取、整合与每日睡眠整理跑在你在 OpenCode 里已经配好的模型上，不额外要 API key、provider 或 endpoint，认证和计费都由 OpenCode 负责。语义检索需要本机放一个向量模型（约 635 MB，`bge-m3`），不装就退化成关键词检索，其余功能不受影响——它不会把记忆发给 OpenCode 之外的任何地方。
 
+设计上参考 OpenClaw 的记忆链、TencentDB-Agent-Memory 的长期整合思路，以及其他同类记忆产品；最终行为按 OpenCode 的运行约束和实际使用体验取舍，不追求完整复刻任何单一项目。
+
 记忆浏览器在 `http://127.0.0.1:4747`：读写注入文件、看梦境日记、改设置、重建向量索引、删除某次会话产生的长期记忆。与 agent 无关，纯供人工查看。
 
-[Releases](https://github.com/GuzhouYiyun/mem-plus/releases) · [许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md) · [移植说明](docs/port-plan.md)
+[Releases](https://github.com/GuzhouYiyun/mem-plus/releases) · [许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md) · [设计与参考说明](docs/port-plan.md)
 
 ## 运行要求
 

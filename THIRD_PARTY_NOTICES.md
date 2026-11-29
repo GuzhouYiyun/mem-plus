@@ -2,8 +2,10 @@
 
 This file records third-party notices for code or substantial implementation
 portions incorporated into mem-plus (including its vendored OpenClaw source),
-beyond normal package-manager dependency metadata. Design references that
-borrowed intent but no code are listed in the last section.
+beyond normal package-manager dependency metadata. Design references that borrowed
+intent but no code are listed in the last section. These references inform mem-plus
+design; they do not impose a requirement to reproduce any one project's complete
+implementation.
 
 ## OpenClaw
 
