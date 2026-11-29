@@ -19,19 +19,19 @@ import {
   claimCapturePrompt,
   listPendingCapturePrompts,
   markCapturePromptCaptured,
-  linkCapturePromptMemory,
+  recordCaptureWriteStarted,
   recordCaptureAttempt,
   reclaimOrphanedCapturePrompts,
   releaseCaptureClaim,
   deleteCapturePrompt,
 } from "./landing.js";
-import { captureEntryKey, renderCaptureEntry } from "./render.js";
+import { captureEntryKey, captureEntryMarker, renderCaptureEntry } from "./render.js";
 import type {
   CaptureDependencies,
   CaptureOutcome,
   CapturePromptRecord,
 } from "./types.js";
-import { appendCaptureEntry, resolveCaptureWriteTarget } from "./write.js";
+import { appendCaptureEntry, readCaptureTargetText, resolveCaptureWriteTarget } from "./write.js";
 
 /**
  * Guards against overlapping sweeps, exactly as opencode-mem's module flag does.
@@ -103,64 +103,90 @@ async function capturePrompt(params: {
 
     while (attempt < params.maxRetries) {
       attempt += 1;
+      let written: { relativePath: string } | null = null;
+      let persistenceStarted = false;
       try {
-        const turn = await deps.loadTurn(active);
-        if (!turn || (turn.textResponses.length === 0 && turn.toolCalls.length === 0)) {
-          // Nothing to summarise yet: leave the prompt pending for the next sweep.
-          return { kind: "pending", promptId };
+        const entryKey = captureEntryKey(active);
+        const target = resolveCaptureWriteTarget({
+          workspaceDir: deps.workspaceDir,
+          nowMs: active.writeStartedAt ?? params.nowMs,
+          timezone: deps.timezone,
+        });
+        const alreadyWritten = deps.hasEntry
+          ? await deps.hasEntry({ record: active, day: target.day, entryKey })
+          : !deps.writeEntry && (await readCaptureTargetText(target.absolutePath)).includes(captureEntryMarker(entryKey));
+        if (alreadyWritten) {
+          written = { relativePath: target.relativePath };
+        } else {
+          const turn = await deps.loadTurn(active);
+          if (!turn || (turn.textResponses.length === 0 && turn.toolCalls.length === 0)) {
+            // Nothing to summarise yet: leave the prompt pending for the next sweep.
+            return { kind: "pending", promptId };
+          }
+
+          const loadedLatest = deps.loadLatestMemory
+            ? await deps.loadLatestMemory(active).catch(() => null)
+            : null;
+          const latestMemory = loadedLatest
+            ? loadedLatest.slice(0, CAPTURE_LATEST_MEMORY_CHARS)
+            : null;
+
+          const context = buildCaptureMarkdownContext({
+            userPrompt: active.content,
+            textResponses: turn.textResponses,
+            toolCalls: turn.toolCalls,
+            latestMemory,
+            maxContextBytes: getCaptureMarkdownBudget(CAPTURE_DEFAULT_MAX_CONTEXT_BYTES),
+          });
+
+          const systemPrompt = resolveCaptureSystemPrompt(active);
+          const summary = await extractCaptureSummary({
+            context,
+            record: active,
+            systemPrompt,
+            completeStructured: deps.completeStructured,
+            complete: deps.complete,
+          });
+
+          if (!summary || summary.type === "skip") {
+            await deleteCapturePrompt(active);
+            claim.current = null;
+            return { kind: "skipped", promptId };
+          }
+
+          persistenceStarted = true;
+          active = await recordCaptureWriteStarted(active, params.nowMs);
+          claim.current = active;
+          const rendered = renderCaptureEntry({
+            summary,
+            entryKey,
+            nowMs: active.writeStartedAt!,
+            projectKey: record.projectKey,
+          });
+          written = await writeDefaultEntry({
+            deps,
+            record: active,
+            rendered,
+            entryKey,
+            nowMs: active.writeStartedAt!,
+          });
         }
 
-        const loadedLatest = deps.loadLatestMemory
-          ? await deps.loadLatestMemory(active).catch(() => null)
-          : null;
-        const latestMemory = loadedLatest
-          ? loadedLatest.slice(0, CAPTURE_LATEST_MEMORY_CHARS)
-          : null;
-
-        const context = buildCaptureMarkdownContext({
-          userPrompt: active.content,
-          textResponses: turn.textResponses,
-          toolCalls: turn.toolCalls,
-          latestMemory,
-          maxContextBytes: getCaptureMarkdownBudget(CAPTURE_DEFAULT_MAX_CONTEXT_BYTES),
-        });
-
-        const systemPrompt = resolveCaptureSystemPrompt(active);
-        const summary = await extractCaptureSummary({
-          context,
-          record: active,
-          systemPrompt,
-          completeStructured: deps.completeStructured,
-          complete: deps.complete,
-        });
-
-        if (!summary || summary.type === "skip") {
-          await deleteCapturePrompt(active);
-          claim.current = null;
-          return { kind: "skipped", promptId };
-        }
-
-        const entryKey = captureEntryKey(record);
-        const rendered = renderCaptureEntry({
-          summary,
-          entryKey,
-          nowMs: params.nowMs,
-          projectKey: record.projectKey,
-        });
-        const written = await writeDefaultEntry({
-          deps,
-          record: active,
-          rendered,
-          entryKey,
-          nowMs: params.nowMs,
-        });
-
-        await linkCapturePromptMemory(active, entryKey);
-        await markCapturePromptCaptured(active);
+        // The reference updates separate SQL columns; our KV replaces the whole
+        // record. Publish the link and completion together, without a stale copy.
+        await markCapturePromptCaptured({ ...active, linkedMemoryId: entryKey });
         claim.current = null;
         return { kind: "captured", promptId, relativePath: written.relativePath };
       } catch (error) {
         const message = describeError(error);
+        if (written || persistenceStarted) {
+          // Storage failure is not a failed extraction. A writer may have appended
+          // before throwing (for example while recording provenance). A later sweep
+          // checks the original marker, even after compaction or midnight, and only
+          // skips extraction when the entry really exists.
+          outcome = { kind: "failed", promptId, error: message };
+          break;
+        }
         active = await recordCaptureAttempt(active);
         claim.current = active;
 

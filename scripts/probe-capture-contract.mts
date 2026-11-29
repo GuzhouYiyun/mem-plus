@@ -3,7 +3,7 @@
 // Only host messages, model replies and the host KV API are controlled. All writes
 // stay in a disposable child-process home; optional host replay never calls OpenCode.
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { CaptureOutcome, CapturePromptRecord } from "../extensions/memory-core/src/capture/types.js";
@@ -45,9 +45,18 @@ if (process.argv[2] !== "--child") {
 
   const state = new Map<string, unknown>();
   let failNextScan = false;
+  let captureStateFault: ((record: CapturePromptRecord, phase: "before" | "after") => void) | undefined;
+  let provenanceStateFault: ((phase: "before" | "after") => void) | undefined;
   configureMemoryCoreDreamingState(createStorageOpenKeyedStore({ storage: {
     get: async (key: string) => state.get(key),
-    set: async (key: string, value: unknown) => { state.set(key, value); },
+    set: async (key: string, value: unknown) => {
+      const record = (value as { v?: { value?: CapturePromptRecord } })?.v?.value;
+      if (record?.sessionId) captureStateFault?.(record, "before");
+      if (key.startsWith("mem-plus/workspace-files/")) provenanceStateFault?.("before");
+      state.set(key, value);
+      if (key.startsWith("mem-plus/workspace-files/")) provenanceStateFault?.("after");
+      if (record?.sessionId) captureStateFault?.(record, "after");
+    },
     remove: async (key: string) => { state.delete(key); },
     scan: async ({ prefix }: { prefix: string }) => {
       if (failNextScan) {
@@ -242,6 +251,218 @@ if (process.argv[2] !== "--child") {
     assert.equal(await eventBelongsToWorkspace(lookup as never, {}, event), true);
     assert.equal(await eventBelongsToWorkspace(ctx as never, {}, event), false);
   });
+  async function checkCaptureConfirmationRecovery(
+    phase: "before" | "after",
+    options: { tainted?: boolean; failRelease?: boolean } = {},
+  ) {
+    const suffix = options.tainted ? "-tainted" : options.failRelease ? "-orphaned" : "";
+    const directory = join(root, `confirmation-${phase}${suffix}`);
+    await mkdir(directory, { recursive: true });
+    const sessionId = `confirmation-${phase}${suffix}`;
+    transcripts.set(sessionId, messages);
+    let calls = 0;
+    const dependencies = createCaptureDependencies({ ...ctx, location: { directory } } as never, async () => {
+      calls++;
+      return calls === 1 ? JSON.stringify(summary) : JSON.stringify({ summary: "", type: "skip", tags: [] });
+    });
+    dependencies.delay = async () => {};
+    const localCapture = createMemoryCapture(dependencies);
+    const prompt = { sessionId, messageId: record.messageId, content: record.content, nowMs };
+    const landed = await localCapture.onUserPrompt(prompt);
+    let failures = 0;
+    captureStateFault = (next, stage) => {
+      if (next.id === landed.id && next.captured === 1 && stage === phase && failures === 0) {
+        failures++;
+        throw new Error(`Test capture confirmation ${phase} commit`);
+      }
+      if (options.failRelease && next.id === landed.id && next.captured === 0 && stage === "before") {
+        throw new Error("Test capture claim release failure");
+      }
+    };
+    let first: CaptureOutcome[];
+    try {
+      first = await performCapture({ deps: dependencies, sessionId, nowMs, maxRetries: 1 });
+    } finally {
+      captureStateFault = undefined;
+    }
+    assert.equal(failures, 1);
+    assert.deepEqual(first!.map(outcome => outcome.kind), ["failed"]);
+    assert.equal(first![0]?.error, `Test capture confirmation ${phase} commit`);
+    const pending = await localCapture.onUserPrompt(prompt);
+    assert.equal(pending.captured, options.failRelease ? 2 : 0);
+    assert.equal(pending.captureAttempts, 0, "a failed acknowledgement is not a failed extraction");
+    assert.equal(pending.writeStartedAt, nowMs);
+    const file = dailyMemoryFile(directory, nowMs);
+    if (options.tainted) await appendFile(file, "\nHUMAN_EDIT: retain untrusted provenance.\n");
+    const text = await readFile(file, "utf8");
+    assert.equal(text.split(captureEntryMarker(captureEntryKey(landed))).length - 1, 1);
+    transcripts.delete(sessionId);
+    const recovered = await localCapture.runSweep({ sessionId, nowMs: nowMs + 86_400_000 });
+    assert.deepEqual(recovered.map(outcome => outcome.kind), ["captured"]);
+    assert.equal(recovered[0]?.relativePath, `memory/${file.split(/[\\/]/).at(-1)}`);
+    assert.equal(calls, 1, "recovery must use the written marker even without the original transcript");
+    const stored = await localCapture.onUserPrompt(prompt);
+    assert.equal(stored.captured, 1);
+    assert.equal(stored.captureAttempts, 0);
+    assert.equal(stored.linkedMemoryId, captureEntryKey(landed));
+    assert.equal(await readFile(file, "utf8"), text);
+    await assert.rejects(readFile(dailyMemoryFile(directory, nowMs + 86_400_000)), { code: "ENOENT" });
+    const db = openIndexAt(join(root, `confirmation-${phase}${suffix}.db`));
+    assert.ok(db);
+    try {
+      const writer = createIndexWrites({ db, embedderId: "fts-only", workspaceDir: directory,
+        log: () => {}, queueEmbed: () => {} });
+      await writer.indexCapturedOutcomes(recovered);
+      const hits = searchText({ db, query: "CAPTURE_FINAL", filters: { currentProjectOnly: true },
+        currentProject: projectSlug(directory), limit: 8 });
+      assert.ok(hits.length > 0);
+      for (const hit of hits) {
+        assert.equal(hit.projectKey, stored.projectKey);
+        assert.equal(hit.provenance?.originClass, options.tainted ? "untrusted" : "agent");
+        assert.ok(text.split("\n").slice(hit.startLine - 1, hit.endLine).join("\n").includes("CAPTURE_FINAL"));
+      }
+    } finally {
+      db.close();
+    }
+  }
+  await check("capture confirmation failure before commit recovers across days without extraction", () =>
+    checkCaptureConfirmationRecovery("before"));
+  await check("capture confirmation failure after commit recovers across days without extraction", () =>
+    checkCaptureConfirmationRecovery("after"));
+  await check("capture recovery retains the original file's untrusted provenance after a human edit", () =>
+    checkCaptureConfirmationRecovery("before", { tainted: true }));
+  await check("an orphaned confirmation claim recovers by TTL without repeating extraction", () =>
+    checkCaptureConfirmationRecovery("before", { failRelease: true }));
+  await check("the default capture writer also confirms its original file across days", async () => {
+    const directory = join(root, "default-confirmation");
+    await mkdir(directory, { recursive: true });
+    let calls = 0;
+    let reads = 0;
+    const localCapture = createMemoryCapture({ workspaceDir: directory,
+      loadTurn: async () => { reads++; return { textResponses: ["CAPTURE_FINAL"], toolCalls: [] }; },
+      complete: async () => { calls++; return JSON.stringify(summary); },
+      delay: async () => {},
+    });
+    const prompt = { sessionId: "default-confirmation", messageId: record.messageId, content: record.content, nowMs };
+    const landed = await localCapture.onUserPrompt(prompt);
+    captureStateFault = (next, phase) => {
+      if (next.id === landed.id && next.captured === 1 && phase === "before") {
+        throw new Error("Test default capture confirmation failure");
+      }
+    };
+    try {
+      assert.deepEqual((await localCapture.runSweep({ sessionId: prompt.sessionId, nowMs }))
+        .map(outcome => outcome.kind), ["failed"]);
+    } finally {
+      captureStateFault = undefined;
+    }
+    const file = join(directory, "memory", dailyMemoryFile(directory, nowMs).split(/[\\/]/).at(-1)!);
+    const before = await readFile(file, "utf8");
+    const recovered = await localCapture.runSweep({ sessionId: prompt.sessionId, nowMs: nowMs + 86_400_000 });
+    assert.deepEqual(recovered.map(outcome => outcome.kind), ["captured"]);
+    assert.equal(calls, 1);
+    assert.equal(reads, 1);
+    assert.equal(await readFile(file, "utf8"), before);
+    assert.equal((await localCapture.onUserPrompt(prompt)).linkedMemoryId, captureEntryKey(landed));
+  });
+  for (const phase of ["before", "after"] as const) {
+    await check(`a write checkpoint failure ${phase} commit cannot report a capture without a file`, async () => {
+      const directory = join(root, `checkpoint-${phase}`);
+      await mkdir(directory, { recursive: true });
+      const sessionId = `checkpoint-${phase}`;
+      transcripts.set(sessionId, messages);
+      let calls = 0;
+      const dependencies = createCaptureDependencies({ ...ctx, location: { directory } } as never, async () => {
+        calls++;
+        return JSON.stringify(summary);
+      });
+      dependencies.delay = async () => {};
+      const localCapture = createMemoryCapture(dependencies);
+      const prompt = { sessionId, messageId: record.messageId, content: record.content, nowMs };
+      const landed = await localCapture.onUserPrompt(prompt);
+      let failures = 0;
+      captureStateFault = (next, stage) => {
+        if (next.id === landed.id && next.writeStartedAt !== undefined && stage === phase && failures === 0) {
+          failures++;
+          throw new Error(`Test write checkpoint ${phase} commit`);
+        }
+      };
+      try {
+        const failed = await performCapture({ deps: dependencies, sessionId, nowMs, maxRetries: 1 });
+        assert.deepEqual(failed.map(outcome => outcome.kind), ["failed"]);
+        assert.equal(failed[0]?.error, `Test write checkpoint ${phase} commit`);
+      } finally {
+        captureStateFault = undefined;
+      }
+      assert.equal(failures, 1);
+      assert.equal((await localCapture.onUserPrompt(prompt)).captureAttempts, 0);
+      await assert.rejects(readFile(dailyMemoryFile(directory, nowMs)), { code: "ENOENT" });
+      const recovered = await localCapture.runSweep({ sessionId, nowMs: nowMs + 86_400_000 });
+      assert.deepEqual(recovered.map(outcome => outcome.kind), ["captured"]);
+      assert.equal(calls, 2, "a missing entry must still be extracted and written");
+      assert.ok((await readFile(dailyMemoryFile(directory, nowMs + 86_400_000), "utf8"))
+        .includes(captureEntryMarker(captureEntryKey(landed))));
+    });
+    await check(`a provenance failure ${phase} commit retains the written entry without spending extraction retries`, async () => {
+      const directory = join(root, `provenance-${phase}`);
+      await mkdir(directory, { recursive: true });
+      const sessionId = `provenance-${phase}`;
+      const seedSession = `${sessionId}-seed`;
+      transcripts.set(sessionId, messages);
+      transcripts.set(seedSession, messages);
+      let calls = 0;
+      const dependencies = createCaptureDependencies({ ...ctx, location: { directory } } as never, async () => {
+        calls++;
+        return JSON.stringify(summary);
+      });
+      dependencies.delay = async () => {};
+      const localCapture = createMemoryCapture(dependencies);
+      const prompt = { sessionId, messageId: record.messageId, content: record.content, nowMs };
+      await localCapture.onUserPrompt({ ...prompt, sessionId: seedSession });
+      assert.deepEqual((await localCapture.runSweep({ sessionId: seedSession, nowMs })).map(outcome => outcome.kind), ["captured"]);
+      const landed = await localCapture.onUserPrompt(prompt);
+      let failures = 0;
+      provenanceStateFault = stage => {
+        if (stage === phase && failures === 0) {
+          failures++;
+          throw new Error(`Test provenance ${phase} commit`);
+        }
+      };
+      try {
+        const failed = await performCapture({ deps: dependencies, sessionId, nowMs, maxRetries: 1 });
+        assert.deepEqual(failed.map(outcome => outcome.kind), ["failed"]);
+        assert.equal(failed[0]?.error, `Test provenance ${phase} commit`);
+      } finally {
+        provenanceStateFault = undefined;
+      }
+      assert.equal(failures, 1);
+      assert.equal((await localCapture.onUserPrompt(prompt)).captureAttempts, 0);
+      const file = dailyMemoryFile(directory, nowMs);
+      const text = await readFile(file, "utf8");
+      assert.equal(text.split(captureEntryMarker(captureEntryKey(landed))).length - 1, 1);
+      transcripts.delete(sessionId);
+      const recovered = await localCapture.runSweep({ sessionId, nowMs: nowMs + 86_400_000 });
+      assert.deepEqual(recovered.map(outcome => outcome.kind), ["captured"]);
+      assert.equal(calls, 2);
+      assert.equal(await readFile(file, "utf8"), text);
+      assert.equal((await localCapture.onUserPrompt(prompt)).linkedMemoryId, captureEntryKey(landed));
+      const db = openIndexAt(join(root, `provenance-${phase}.db`));
+      assert.ok(db);
+      try {
+        const writer = createIndexWrites({ db, embedderId: "fts-only", workspaceDir: directory,
+          log: () => {}, queueEmbed: () => {} });
+        await writer.indexCapturedOutcomes(recovered);
+        const hits = searchText({ db, query: "CAPTURE_FINAL", filters: { currentProjectOnly: true },
+          currentProject: projectSlug(directory), limit: 8 });
+        assert.ok(hits.length > 0);
+        for (const hit of hits) {
+          assert.equal(hit.provenance?.originClass, phase === "before" ? "untrusted" : "agent");
+        }
+      } finally {
+        db.close();
+      }
+    });
+  }
   await check("real capture writer, provenance, source lines and project-scoped index", async () => {
     const landed = await dispatchInbox({ directory: workspaceDir, type: "session.inbox.enqueued", data: {
       sessionID: record.sessionId, inboxID: record.messageId,
@@ -254,6 +475,8 @@ if (process.argv[2] !== "--child") {
     const stored = await land(record.sessionId, record.messageId);
     assert.equal(stored.captured, 1);
     assert.equal(stored.captureAttempts, 0);
+    assert.equal(stored.linkedMemoryId, captureEntryKey(landed));
+    assert.equal(stored.writeStartedAt, nowMs);
     assert.ok(stored.projectKey);
     const file = dailyMemoryFile(workspaceDir, nowMs);
     const content = await readFile(file, "utf8");
@@ -299,6 +522,7 @@ if (process.argv[2] !== "--child") {
     const [pending] = await listPendingCapturePrompts({ workspaceDir, sessionId: "unanswered", maxRetries: 3 });
     assert.equal(pending?.captureAttempts, 0);
     assert.equal(pending?.captured, 0);
+    assert.equal(pending?.writeStartedAt, undefined, "unanswered prompts must not fix a write date");
   });
   await check("legacy synthetic landing cannot use a nearby user's answer", async () => {
     const landed = await land(record.sessionId, "synthetic");

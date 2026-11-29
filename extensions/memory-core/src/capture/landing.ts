@@ -197,6 +197,19 @@ export async function markCapturePromptCaptured(record: CapturePromptRecord): Pr
   await writeRecord({ ...record, captured: 1, claimedAt: null });
 }
 
+/** Checkpoint before appending: a later sweep must inspect the same daily file. */
+export async function recordCaptureWriteStarted(
+  record: CapturePromptRecord,
+  nowMs: number,
+): Promise<CapturePromptRecord> {
+  if (record.writeStartedAt !== undefined) {
+    return record;
+  }
+  const next = { ...record, writeStartedAt: nowMs };
+  await writeRecord(next);
+  return next;
+}
+
 /**
  * Increments the attempt counter and returns the stored record.
  * The counter must accumulate across retries — opencode-mem does this with

@@ -18,6 +18,8 @@ export type CapturePromptRecord = {
   captureAttempts: number;
   claimedAt: number | null;
   linkedMemoryId: string | null;
+  /** First write attempt's clock; retries keep the same daily file across sweeps. */
+  writeStartedAt?: number;
   providerId: string | null;
   modelId: string | null;
   /**
