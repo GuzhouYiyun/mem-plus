@@ -5,6 +5,8 @@
 // else (claiming, retrying, rendering, appending) stays in the ported module.
 import fs from "node:fs/promises";
 import path from "node:path";
+import { OpenCode } from "@opencode/client";
+import { Service } from "@opencode/client/service";
 import { CAPTURE_LATEST_MEMORY_CHARS, CAPTURE_MAX_TOOL_INPUT_LENGTH } from "../../extensions/memory-core/src/capture/constants.js";
 import { appendCaptureEntry, readCaptureTargetText } from "../../extensions/memory-core/src/capture/write.js";
 import { captureEntryMarker } from "../../extensions/memory-core/src/capture/render.js";
@@ -26,6 +28,68 @@ import type {
 /** `ctx.session.context` result: the same messages, read structurally. */
 function readMessages(ctx: PluginContext, sessionID: string): Promise<readonly unknown[]> {
   return ctx.session.context({ sessionID } as Parameters<PluginContext["session"]["context"]>[0]);
+}
+
+type DurableMessagePage = {
+  readonly data: readonly unknown[];
+  readonly cursor?: { readonly next?: string | null };
+};
+
+export type DurableMessagePageReader = (
+  sessionID: string,
+  cursor?: string,
+) => Promise<DurableMessagePage>;
+
+let durableMessageClient: ReturnType<typeof OpenCode.make> | undefined;
+
+/**
+ * OpenCode V2's plugin context exposes `session.context`, but that endpoint is
+ * model context and drops older messages after compaction. Adapt opencode-mem's
+ * durable `session.messages` read through OpenCode's official HTTP client instead.
+ * Service.discover is read-only and never starts or restarts the user's service.
+ */
+export const readDurableMessagePage: DurableMessagePageReader = async (sessionID, cursor) => {
+  let client = durableMessageClient;
+  if (!client) {
+    const endpoint = await Service.discover();
+    if (!endpoint) throw new Error("OpenCode service is not discoverable");
+    client = OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) });
+    durableMessageClient = client;
+  }
+  try {
+    return await client.message.list(
+      cursor ? { sessionID, cursor } : { sessionID, limit: 100, order: "desc" },
+      { signal: AbortSignal.timeout(15_000) },
+    );
+  } catch (error) {
+    durableMessageClient = undefined;
+    throw error;
+  }
+};
+
+async function readDurableTurnMessages(
+  record: CapturePromptRecord,
+  readPage: DurableMessagePageReader,
+): Promise<readonly unknown[] | null> {
+  let cursor: string | undefined;
+  const seen = new Set<string>();
+  let window: unknown[] = [];
+  for (;;) {
+    const page = await readPage(record.sessionId, cursor);
+    for (const raw of page.data) {
+      const message = asSessionMessage(raw);
+      if (message.type === "user") {
+        if (message.id === record.messageId) return [raw, ...window.reverse()];
+        window = [];
+      } else {
+        window.push(raw);
+      }
+    }
+    const next = page.cursor?.next;
+    if (!next || seen.has(next)) return null;
+    seen.add(next);
+    cursor = next;
+  }
 }
 
 function sliceToolCall(part: SessionContentPart): CaptureToolCall | null {
@@ -63,19 +127,32 @@ function sliceToolCall(part: SessionContentPart): CaptureToolCall | null {
 export async function loadAssistantTurn(
   ctx: PluginContext,
   record: CapturePromptRecord,
+  readDurablePage?: DurableMessagePageReader,
 ): Promise<CaptureTurn | null> {
   let messages: readonly unknown[];
   try {
     messages = await readMessages(ctx, record.sessionId);
   } catch {
-    // Session gone or not readable: the prompt can never be completed.
-    return null;
+    // Model context can fail independently of the durable transcript API.
+    messages = [];
   }
 
-  const promptIndex = messages.findIndex((raw) => {
+  let promptIndex = messages.findIndex((raw) => {
     const message = asSessionMessage(raw);
     return message.type === "user" && message.id === record.messageId;
   });
+  if (promptIndex < 0 && readDurablePage) {
+    try {
+      const durableTurn = await readDurableTurnMessages(record, readDurablePage);
+      if (durableTurn) {
+        messages = durableTurn;
+        promptIndex = 0;
+      }
+    } catch {
+      // Keep this prompt pending; unavailable history is not an extraction failure.
+      return null;
+    }
+  }
   if (promptIndex < 0) return null;
 
   const textResponses: string[] = [];
@@ -189,6 +266,7 @@ export function logCaptureOutcomes(
 export function createCaptureDependencies(
   ctx: PluginContext,
   complete: CaptureCompleteOverride,
+  readDurablePage?: DurableMessagePageReader,
 ): CaptureDependencies {
   return {
     workspaceDir: ctx.location.directory,
@@ -200,7 +278,7 @@ export function createCaptureDependencies(
      */
     resolveProjectKey,
 
-    loadTurn: (record) => loadAssistantTurn(ctx, record),
+    loadTurn: (record) => loadAssistantTurn(ctx, record, readDurablePage),
 
     complete,
 

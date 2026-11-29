@@ -28,6 +28,7 @@ if (process.argv[2] !== "--child") {
   const root = process.argv[4]!;
   const mode = process.argv[5]!;
   process.env.XDG_CONFIG_HOME = join(root, "config");
+  process.env.XDG_STATE_HOME = join(root, "state");
   delete process.env.OPENCODE_CONFIG_DIR;
   process.env.OPENCLAW_STATE_DIR = join(root, "config", "opencode", "mem-plus");
   const options = { model: { embed: false }, service: { autostart: false, autoPrepareRuntime: false },

@@ -39,6 +39,7 @@ import {
   createCaptureDependencies,
   hostedComplete,
   logCaptureOutcomes,
+  readDurableMessagePage,
   type CaptureCompleteOverride,
 } from "./capture-deps.js";
 import { createStorageOpenKeyedStore } from "./kv.js";
@@ -206,7 +207,7 @@ export default Plugin.define({
     // and is retried, so a memory is written later rather than dropped.
     const complete: CaptureCompleteOverride = hostedComplete(ctx, modelConfig.hostedModel, log);
 
-    const captureDeps = createCaptureDependencies(ctx, complete);
+    const captureDeps = createCaptureDependencies(ctx, complete, readDurableMessagePage);
     const capture = createMemoryCapture(captureDeps);
 
     // Vector search degrades on its own: openclaw's `optional` embed requirement

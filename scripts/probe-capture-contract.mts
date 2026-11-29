@@ -167,6 +167,47 @@ if (process.argv[2] !== "--child") {
     assert.equal(await loadAssistantTurn(ctx as never, { ...record, sessionId: "unanswered" }), null);
     assert.equal(await loadAssistantTurn({ session: { context: async () => { throw new Error("gone"); } } } as never, record), null);
   });
+  await check("durable pages recover the exact turn omitted by compacted context", async () => {
+    const calls: (string | undefined)[] = [];
+    const compacted = { session: { context: async () => [{ type: "compaction", text: "summary" }] } };
+    const readPage = async (_sessionID: string, cursor?: string) => {
+      calls.push(cursor);
+      return cursor === undefined
+        ? { data: messages.slice(4).toReversed(), cursor: { next: "older" } }
+        : { data: messages.slice(0, 4).toReversed(), cursor: {} };
+    };
+    const turn = await loadAssistantTurn(compacted as never, record, readPage);
+    assert.deepEqual(turn?.textResponses, ["PROGRESS_ONLY", "CAPTURE_FINAL"]);
+    assert.deepEqual(turn?.toolCalls.map(call => call.name), ["read"]);
+    assert.deepEqual(calls, [undefined, "older"]);
+  });
+  await check("durable fallback never borrows a different user's answer", async () => {
+    let calls = 0;
+    const compacted = { session: { context: async () => [{ type: "compaction" }] } };
+    const readPage = async () => {
+      calls++;
+      return { data: [messages[7]!, messages[6]!, messages[5]!, messages[4]!, messages[0]!], cursor: {} };
+    };
+    assert.equal(await loadAssistantTurn(compacted as never, record, readPage), null);
+    assert.equal(calls, 1);
+  });
+  await check("durable read failure and repeated cursors stay pending", async () => {
+    const compacted = { session: { context: async () => [] } };
+    let failedPages = 0;
+    const failed = async () => {
+      if (++failedPages > 1) throw new Error("history unavailable");
+      return { data: messages.slice(2).toReversed(), cursor: { next: "older" } };
+    };
+    assert.equal(await loadAssistantTurn(compacted as never, record, failed), null);
+    assert.equal(failedPages, 2);
+    let repeatedPages = 0;
+    const repeated = async () => {
+      assert.ok(++repeatedPages <= 2, "repeated cursors must not loop");
+      return { data: [messages[5]!], cursor: { next: "older" } };
+    };
+    assert.equal(await loadAssistantTurn(compacted as never, record, repeated), null);
+    assert.equal(repeatedPages, 2);
+  });
   if (process.argv[4]) {
     await check("offline host replay keeps complete text and tool order", async () => {
       const replay = JSON.parse(await readFile(process.argv[4]!, "utf8")) as SessionMessageView[];
