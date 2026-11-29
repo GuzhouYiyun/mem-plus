@@ -33,8 +33,14 @@ import type {
 } from "./types.js";
 import { appendCaptureEntry, resolveCaptureWriteTarget } from "./write.js";
 
-/** Guards against overlapping sweeps, exactly as opencode-mem's module flag does. */
-let isCaptureRunning = false;
+/**
+ * Guards against overlapping sweeps, exactly as opencode-mem's module flag does.
+ * OpenCode V2 loads this module for multiple workspaces; dropping a concurrent
+ * request can leave another session's final turn pending with no later trigger.
+ * Queue requests instead, retaining each caller's dependencies and outcomes while
+ * keeping the reference's one-sweep concurrency limit.
+ */
+let captureSweepTail: Promise<void> = Promise.resolve();
 
 const defaultDelay = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -197,10 +203,12 @@ export async function performCapture(params: {
   maxRetries?: number;
   nowMs?: number;
 }): Promise<CaptureOutcome[]> {
-  if (isCaptureRunning) {
-    return [];
-  }
-  isCaptureRunning = true;
+  const previous = captureSweepTail;
+  let release!: () => void;
+  // The tail only resolves, even when the sweep throws, so a failed storage
+  // scan cannot poison every later request's admission promise.
+  captureSweepTail = new Promise<void>((resolve) => { release = resolve; });
+  await previous;
   try {
     const nowMs = params.nowMs ?? Date.now();
     const maxRetries = params.maxRetries ?? CAPTURE_DEFAULT_MAX_RETRIES;
@@ -224,6 +232,6 @@ export async function performCapture(params: {
     }
     return outcomes;
   } finally {
-    isCaptureRunning = false;
+    release();
   }
 }

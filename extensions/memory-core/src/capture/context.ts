@@ -30,24 +30,37 @@ export function buildBoundedSummaryPrompt(
   schema: unknown,
   totalRequestBytes: number = CAPTURE_DEFAULT_MAX_CONTEXT_BYTES,
 ): string {
-  const schemaBytes = captureUtf8ByteLength(JSON.stringify(schema));
+  // opencode-mem sends the schema out of band through generateStructuredOutput /
+  // executeToolCall. OpenCode's plain text transport has neither guarantee, so it
+  // must receive the same contract in the prompt. Reserve this suffix before
+  // truncating conversation data; a long turn must never truncate its instructions.
+  const outputContract = `\n\n${CAPTURE_SUMMARY_ANALYSIS_SUFFIX}
+
+OUTPUT CONTRACT:
+Return exactly one JSON object with "summary", "type", and "tags", without a code fence or surrounding prose.
+Put the Markdown Request/Outcome sections inside the "summary" string, not outside the JSON object.
+Use a technical memory type (feature, bug-fix, refactor, analysis, configuration, discussion, other), or "skip".
+For type="skip", return {"summary":"","type":"skip","tags":[]}.
+JSON Schema:
+${JSON.stringify(schema)}`;
   const outputReserve = Math.min(
     CAPTURE_SUMMARY_OUTPUT_RESERVE_BYTES,
     Math.floor(totalRequestBytes * 0.125),
   );
-  const userBudget = Math.max(
-    0,
+  const userBudget =
     totalRequestBytes -
-      captureUtf8ByteLength(systemPrompt) -
-      schemaBytes -
-      outputReserve -
-      CAPTURE_SUMMARY_REQUEST_OVERHEAD_BYTES,
-  );
+    captureUtf8ByteLength(systemPrompt) -
+    captureUtf8ByteLength(outputContract) -
+    outputReserve -
+    CAPTURE_SUMMARY_REQUEST_OVERHEAD_BYTES;
+  if (userBudget < 0) {
+    throw new Error("Auto-capture request budget is too small for the output contract");
+  }
   return truncateCaptureToMaxBytes(
-    `${context}\n\n${CAPTURE_SUMMARY_ANALYSIS_SUFFIX}`,
+    context,
     userBudget,
     CAPTURE_CONTEXT_TRUNCATION_MARKER,
-  );
+  ) + outputContract;
 }
 
 /** Keep the newest assistant turns; older ones are dropped or head/tail truncated first. */

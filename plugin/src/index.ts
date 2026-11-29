@@ -38,6 +38,7 @@ import { configureMemoryCoreDreamingState } from "../../extensions/memory-core/s
 import {
   createCaptureDependencies,
   hostedComplete,
+  logCaptureOutcomes,
   type CaptureCompleteOverride,
 } from "./capture-deps.js";
 import { createStorageOpenKeyedStore } from "./kv.js";
@@ -73,6 +74,7 @@ import {
   isExecutionEnded,
   normaliseEventType,
   unwrapEvent,
+  userPromptFromEvent,
 } from "./event-compat.js";
 import { writeSessionSnapshot } from "./snapshot.js";
 import { createFlushHooks } from "./flush-hooks.js";
@@ -640,19 +642,11 @@ export default Plugin.define({
 
       try {
         const outcomes = await capture.runSweep({ sessionId: sessionID });
+        // Report persistence outcomes before indexing can fail; an empty outcome
+        // list means no eligible prompts in this request's workspace/session,
+        // not that the entire landing zone is empty.
+        logCaptureOutcomes(outcomes, log, "settle");
         await indexCapturedOutcomes(outcomes);
-        for (const outcome of outcomes) {
-          if (outcome.kind === "captured") {
-            log(`captured ${outcome.promptId} -> ${outcome.relativePath ?? "?"}`);
-          } else if (outcome.kind === "failed" || outcome.kind === "exhausted") {
-            log(`${outcome.kind} ${outcome.promptId}`, outcome.error);
-          } else {
-            log(`${outcome.kind} ${outcome.promptId}`);
-          }
-        }
-        // Distinguish "nothing was pending" from "everything was pending but
-        // silently dropped" -- both look identical without this line.
-        if (outcomes.length === 0) log("sweep: nothing pending");
       } catch (error) {
         log("sweep failed", error);
       }
@@ -687,13 +681,12 @@ export default Plugin.define({
       if (!(await eventBelongsToWorkspace(ctx, raw, event))) return;
 
       if (canonicalType === "session.inbox.enqueued") {
-        const inboxID = event.data?.inboxID;
-        const text = event.data?.item?.payload?.text;
-        if (typeof inboxID !== "string" || typeof text !== "string" || text.length === 0) return;
+        const prompt = userPromptFromEvent(event);
+        if (!prompt) return;
         // `inboxID` is the durable message id, so a redelivered event is a no-op:
         // `recordCapturePrompt` returns the existing record unchanged.
         void capture
-          .onUserPrompt({ sessionId: sessionID, messageId: inboxID, content: text })
+          .onUserPrompt(prompt)
           .catch((error: unknown) => log("landing failed", error));
         // Phase 3 item 1: the preference pass. Detached like capture -- the gate
         // is regex-only, so an ordinary message costs nothing and a durable one
@@ -702,7 +695,7 @@ export default Plugin.define({
         void maybeCapturePreferences({
           ctx,
           workspaceDir,
-          text,
+          text: prompt.content,
           model: modelConfig.hostedModel,
           log,
         });
@@ -741,7 +734,7 @@ export default Plugin.define({
         const pruned = await pruneStalePrompts();
         if (pruned > 0) log(`pruned ${pruned} stale prompt(s)`);
         const outcomes = await capture.runSweep();
-        if (outcomes.length > 0) log(`startup sweep processed ${outcomes.length} prompt(s)`);
+        logCaptureOutcomes(outcomes, log, "startup");
         await indexCapturedOutcomes(outcomes);
       } catch (error) {
         log("startup sweep failed", error);

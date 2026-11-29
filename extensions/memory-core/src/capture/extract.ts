@@ -65,8 +65,9 @@ RULES:
 4. Include specific file names, functions, technical details
 5. Generate 2-4 technical tags (e.g., "react", "auth", "bug-fix")
 6. You MUST write the summary in ${languageName}.
+7. Return a JSON object with "summary", "type", and "tags". The Markdown below is the format of the "summary" string.
 
-FORMAT:
+SUMMARY FIELD FORMAT:
 ## Request
 [1-2 sentences: what was requested, in ${languageName}]
 

@@ -17,6 +17,7 @@ import { completeThroughHost } from "./llm.js";
 import { asSessionMessage, type PluginContext, type SessionContentPart, type SessionMessageView } from "./opencode.js";
 import type {
   CaptureDependencies,
+  CaptureOutcome,
   CapturePromptRecord,
   CaptureTurn,
   CaptureToolCall,
@@ -48,11 +49,16 @@ function sliceToolCall(part: SessionContentPart): CaptureToolCall | null {
 /**
  * Pull the assistant turn that answers `record`'s prompt.
  *
- * The prompt's landing time is the lower bound: OpenCode appends the user message
- * and the assistant reply in order, so the first assistant message created at or
- * after `record.createdAt` is the reply. Returning `null` (no assistant message yet)
- * is what keeps a prompt pending instead of burning a retry -- the sweep runs after
- * `session.execution.succeeded`, so in practice the reply is already durable.
+ * The prompt's landing time alone cannot identify the reply: queued prompts and
+ * tool continuations can span multiple assistant messages. Like opencode-mem's
+ * getAIMessages / extractAIContent, anchor on the user message ID, then collect all
+ * assistant parts before the next user message. For user prompts, OpenCode V2's
+ * durable inboxID is already the user message ID recorded on the landing-zone entry.
+ *
+ * Returning `null` (no anchored assistant turn yet) is what keeps a prompt pending
+ * instead of burning a retry -- the sweep runs after `session.execution.succeeded`,
+ * so in practice the reply is already durable. A missing anchor, including history
+ * hidden by compaction, must not borrow another prompt's later answer by timestamp.
  */
 export async function loadAssistantTurn(
   ctx: PluginContext,
@@ -66,13 +72,18 @@ export async function loadAssistantTurn(
     return null;
   }
 
-  for (const raw of messages) {
-    const message: SessionMessageView = asSessionMessage(raw);
-    if (message.type !== "assistant") continue;
-    if ((message.time?.created ?? 0) < record.createdAt) continue;
+  const promptIndex = messages.findIndex((raw) => {
+    const message = asSessionMessage(raw);
+    return message.type === "user" && message.id === record.messageId;
+  });
+  if (promptIndex < 0) return null;
 
-    const textResponses: string[] = [];
-    const toolCalls: CaptureToolCall[] = [];
+  const textResponses: string[] = [];
+  const toolCalls: CaptureToolCall[] = [];
+  for (const raw of messages.slice(promptIndex + 1)) {
+    const message: SessionMessageView = asSessionMessage(raw);
+    if (message.type === "user") break;
+    if (message.type !== "assistant") continue;
     for (const part of message.content ?? []) {
       if (part?.type === "text" && typeof part.text === "string" && part.text.trim().length > 0) {
         textResponses.push(part.text);
@@ -81,10 +92,10 @@ export async function loadAssistantTurn(
         if (call) toolCalls.push(call);
       }
     }
-    if (textResponses.length === 0 && toolCalls.length === 0) continue;
-    return { textResponses, toolCalls };
   }
-  return null;
+  return textResponses.length > 0 || toolCalls.length > 0
+    ? { textResponses, toolCalls }
+    : null;
 }
 
 async function readTail(filePath: string, maxChars: number): Promise<string | null> {
@@ -134,6 +145,36 @@ export function hostedComplete(
     if (result.text === null) throw new Error(result.reason);
     return result.text;
   };
+}
+
+/** Log persistence outcomes on both startup recovery and ordinary turn sweeps. */
+export function logCaptureOutcomes(
+  outcomes: readonly CaptureOutcome[],
+  log: (message: string, detail?: unknown) => void,
+  source: "startup" | "settle",
+): void {
+  const label = source === "startup" ? "startup sweep" : "sweep";
+  if (outcomes.length === 0) {
+    // performCapture waits for earlier sweeps, then reads eligible prompts.
+    // This does not claim the entire landing zone is empty: other sessions,
+    // workspaces or exhausted records can still have pending entries.
+    log(`${label}: no outcomes (no eligible prompts)`);
+    return;
+  }
+  const counts = new Map<CaptureOutcome["kind"], number>();
+  for (const outcome of outcomes) {
+    counts.set(outcome.kind, (counts.get(outcome.kind) ?? 0) + 1);
+    const message = `${label}: ${outcome.kind} ${outcome.promptId}`;
+    if (outcome.kind === "captured") {
+      log(`${message} -> ${outcome.relativePath ?? "?"}`);
+    } else if (outcome.kind === "failed" || outcome.kind === "exhausted") {
+      log(message, outcome.error);
+    } else {
+      log(message);
+    }
+  }
+  const summary = [...counts].map(([kind, count]) => `${kind}=${count}`).join(", ");
+  log(`${label}: processed ${outcomes.length} prompt(s) (${summary})`);
 }
 
 /**

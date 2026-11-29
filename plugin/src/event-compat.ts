@@ -110,6 +110,28 @@ export function unwrapEvent(raw: unknown): EventView | undefined {
   };
 }
 
+/** The canonical prompt shared by technical capture and preference extraction. */
+export function userPromptFromEvent(event: EventView): {
+  sessionId: string;
+  messageId: string;
+  content: string;
+} | null {
+  if (normaliseEventType(event.type) !== "session.inbox.enqueued") return null;
+  // OpenCode V2 SessionInbox.Item is a tagged union: user, synthetic, compaction,
+  // or move. Synthetic notifications also carry payload.text; text alone cannot
+  // admit a user prompt. Both memory and preference capture use this same gate.
+  if (event.data?.item?.type !== "user") return null;
+  const sessionId = event.data?.sessionID;
+  const messageId = event.data?.inboxID;
+  const content = event.data?.item?.payload?.text;
+  if (
+    typeof sessionId !== "string" || sessionId.length === 0 ||
+    typeof messageId !== "string" || messageId.length === 0 ||
+    typeof content !== "string" || content.length === 0
+  ) return null;
+  return { sessionId, messageId, content };
+}
+
 /**
  * Whether this event belongs to the workspace this plugin instance serves.
  *
