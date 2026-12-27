@@ -43,7 +43,7 @@ export const translations = {
     "cfg-unsaved": "未保存",
     "cfg-view-form": "调整设置",
     "cfg-view-preview": "JSON 预览",
-    "cfg-page-description": "选择生成模型，调整召回和保留规则。",
+    "cfg-page-description": "选择助手如何整理和查找记忆。初次使用可保留默认设置。",
     "cfg-preview-page-description": "核对本次将保存的设置。",
     "prompt-page-description": "管理当前项目的偏好和指令，核对全局长期记忆。",
     "dreams-page-description": "回顾各项目的对话如何汇成每天的日记。",

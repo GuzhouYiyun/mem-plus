@@ -41,8 +41,8 @@ export function ConfigView({ preview = false }: { preview?: boolean }) {
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               {preview ? <FileCode2 size={17} /> : <FileCog size={17} />}
-              <span className="text-sm font-semibold">{t("cfg-own-file")}</span>
-              {cfg.exists ? <span className="settings-file-meta">{t("cfg-file-meta", {
+              <span className="text-sm font-semibold">{preview ? t("cfg-own-file") : "记忆设置"}</span>
+              {preview && cfg.exists ? <span className="settings-file-meta">{t("cfg-file-meta", {
                 bytes: String(cfg.config?.bytes ?? 0),
                 when: cfg.config?.modifiedAt ? formatDate(cfg.config.modifiedAt) : "-",
               })}</span> : null}

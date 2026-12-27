@@ -131,7 +131,7 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
         // One picker, two consumers: extraction and the pre-compaction flush both
         // run through `captureDeps`, which is built from this key. The flush used
         // to have its own `flush.model`; see plugin/src/flush-config.ts.
-        help: "用于提炼对话、压缩前保存要点和整理日记。这里的选择只影响 mem-plus。",
+        help: "用于提炼对话和整理日记。默认跟随 OpenCode。使用云端模型时，相关内容会发给提供商，可能产生费用。",
       },
       { heading: "向量检索" },
       {
@@ -161,7 +161,7 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
         label: "按语义查找记忆",
         kind: "boolean",
         defaultValue: true,
-        help: "需要本地向量模型。关闭后仍能用关键词检索，已存的向量不会因此删除。",
+        help: "需要本地向量模型，可在「高级设置 → 向量检索」选择。关闭后仍能用关键词搜索，已有向量会保留。",
       },
       {
         // Not a setting: a control the page draws, placed right after the switch that
@@ -302,7 +302,7 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
       },
       {
         key: "service.pauseOnBattery",
-        label: "电池时暂停",
+        label: "使用电池时暂停后台计算",
         kind: "boolean",
         defaultValue: true,
         help: "Windows 使用电池时暂停后台向量任务，也不自动启动引擎。已加载的模型仍可响应查询。",
@@ -356,7 +356,7 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
       { heading: "深度召回" },
       {
         key: "recall.enabled",
-        label: "允许主动查找往事",
+        label: "回答前查找过往记忆",
         kind: "boolean",
         defaultValue: true,
         help: "允许助手在回答前额外查找相关记忆，例如你问“上次是怎么解决的？”时。",
@@ -454,7 +454,7 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
         label: "自动整理长期记忆",
         kind: "boolean",
         defaultValue: true,
-        help: "每日整理时，将符合条件的日常记录写进全局 MEMORY.md。",
+        help: "每日整理时，将符合条件的记录保存为长期记忆，供所有项目使用。",
       },
       {
         key: "promotion.minScore",

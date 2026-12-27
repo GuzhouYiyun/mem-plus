@@ -418,24 +418,15 @@ const settingsGroups = CONFIG_SECTIONS.flatMap(section =>
   groupFields(section.fields).map(group => ({ sectionId: section.id, group }))
 ).sort((a, b) => groupOrder.indexOf(a.group.heading ?? "") - groupOrder.indexOf(b.group.heading ?? ""));
 
-/**
- * The form: every field the schema knows, in the order the schema gives, in the
- * groups the schema's headings cut.
- *
- * Each labelled group renders as its own bounded block -- rounded, bordered, on
- * the muted tint -- because with forty fields in one card the heading alone no
- * longer carries the grouping: a label floating between two walls of rows is a
- * hint, while a bounded block is a fact. The blocks speak the same language as
- * the card they sit in, one nesting step quieter (`bg-card rounded-xl` outside,
- * `bg-muted/40 rounded-lg` inside), so the outline of the whole page comes from
- * the card and the outline of each group comes from its block.
- *
- * There is no section header and no collapse. Each namespace's fields sit in
- * one 抽取/文件/运行/服务/网页/文档语料 block, which is what actually carries
- * the grouping -- a header above the whole list bought a click and bought
- * nothing. A collapsible would also teach the reader that sections here are
- * optional, which is the opposite of true.
- */
+// Opt in to the short list. New schema fields stay available under Advanced.
+const commonKeys = ["model.hostedModel", "recall.enabled", "recallPush.enabled", "promotion.enabled", "model.embed", "service.pauseOnBattery"];
+const commonRows = settingsGroups.flatMap(({ group }) => group.rows)
+  .filter((row): row is ConfigField => !isAction(row) && commonKeys.includes(row.key))
+  .sort((a, b) => commonKeys.indexOf(a.key) - commonKeys.indexOf(b.key));
+const advancedGroups = settingsGroups.map(({ group, sectionId }) => ({
+  sectionId, heading: group.heading,
+  rows: group.rows.filter(row => isAction(row) || !commonKeys.includes(row.key)),
+})).filter(group => group.rows.length);
 export function ConfigFormFields({
   draft,
   secrets,
@@ -457,57 +448,45 @@ export function ConfigFormFields({
   disabled: boolean;
   onChange: (key: string, value: unknown) => void;
 }) {
-  const [active, setActive] = useState(() => Math.max(0, settingsGroups.findIndex(({ group }) =>
-    encodeURIComponent(group.heading ?? "") === window.location.hash.slice(1))));
+  const advanced = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    function reveal() {
+      const root = advanced.current;
+      if (!root) return;
+      const target = Array.from(root.querySelectorAll("details")).find(item =>
+        encodeURIComponent(item.id) === window.location.hash.slice(1));
+      if (!target) return;
+      root.open = target.open = true;
+      target.scrollIntoView({ block: "start" });
+    }
+    reveal();
+    window.addEventListener("hashchange", reveal);
+    return () => window.removeEventListener("hashchange", reveal);
+  }, []);
+  const fields = { draft, secrets, models, defaultModel, modelsAvailable, modelFiles, resolvedPaths, disabled, onChange };
   return (
-    <div className="settings-groups">
-      <label className="group-select">
-        设置分类
-        <select name="category" value={active} onChange={event => setActive(Number(event.target.value))}>
-          {settingsGroups.map(({ group }, index) => <option key={group.heading} value={index}>{group.heading}</option>)}
-        </select>
-      </label>
-      <div role="group" aria-label="设置分类" className="group-picker">
-        {settingsGroups.map(({ group }, index) => (
-          <button key={group.heading} type="button" aria-pressed={active === index}
-            onClick={() => setActive(index)}>{group.heading}</button>
-        ))}
-      </div>
-      {settingsGroups.map(({ sectionId, group }, index) => (
-        <div key={group.heading} hidden={active !== index} className="settings-panel">
-          <GroupBlock
-            group={group}
-            sectionId={sectionId}
-            draft={draft}
-            secrets={secrets}
-            models={models}
-            defaultModel={defaultModel}
-            modelsAvailable={modelsAvailable}
-            modelFiles={modelFiles}
-            resolvedPaths={resolvedPaths}
-            disabled={disabled}
-            onChange={onChange}
-          />
+    <div className="settings-panel">
+      <div className="settings-section">
+        <h2 className="font-semibold" id="记忆生成">常用设置</h2>
+        <div className="settings-common">
+          <GroupBlock {...fields} items={commonRows} />
         </div>
-      ))}
+        <details ref={advanced} className="settings-advanced">
+          <summary>高级设置<span>调整召回阈值、保留期限、向量模型和服务参数。一般保留默认值即可。</span></summary>
+          {advancedGroups.map(({ sectionId, heading, rows }) => (
+            <details key={heading} id={heading ?? sectionId}>
+              <summary>{heading ?? sectionId}</summary>
+              <GroupBlock {...fields} items={rows} />
+            </details>
+          ))}
+        </details>
+      </div>
     </div>
   );
 }
 
-/**
- * One group of the form, rendered as the block it is.
- *
- * A headed group gets the block treatment; the lead group (fields before a
- * section's first heading -- none today, the schema always opens with a
- * heading) stays bare, because without a title there is nothing to draw a box
- * around. `border-border/60` and `bg-muted/40` are the same tokens as the
- * surrounding card dialed down one step: present enough to bound the group at
- * a glance, quiet enough that nine of them in one card do not read as nine
- * cards.
- */
 function GroupBlock({
-  group,
-  sectionId,
+  items,
   draft,
   secrets,
   models,
@@ -518,8 +497,7 @@ function GroupBlock({
   disabled,
   onChange,
 }: {
-  group: ConfigGroup;
-  sectionId: string;
+  items: readonly ConfigRow[];
   draft: Record<string, unknown>;
   secrets: Record<string, boolean>;
   models: ModelOption[] | null;
@@ -530,10 +508,10 @@ function GroupBlock({
   disabled: boolean;
   onChange: (key: string, value: unknown) => void;
 }) {
-  const rows = group.rows.map((row) =>
+  const rows = items.map((row) =>
     isAction(row) ? <p key={row.action} className="text-muted-foreground">模型生效后，可在<a className="text-primary underline" href="/manage">数据管理</a>中为已有记忆生成向量。</p> : (
       <FieldRow
-        key={`${sectionId}:${row.key}`}
+        key={row.key}
         field={row}
         value={readPath(draft, row.key)}
         secretSet={secrets[row.key] === true}
@@ -552,18 +530,7 @@ function GroupBlock({
     ),
   );
 
-  if (!group.heading) {
-    return <div className="space-y-3">{rows}</div>;
-  }
-  return (
-    <section className="settings-section">
-      {/* The block's title, not a divider: it names the unit the border draws.
-          Foreground weight, not muted -- the heading now belongs to a block of
-          its own, and muted text inside a quiet box disappears into it. */}
-      <h2 className="text-base font-semibold">{group.heading}</h2>
-      <div className="settings-rows">{rows}</div>
-    </section>
-  );
+  return <div className="settings-rows">{rows}</div>;
 }
 
 /**
@@ -619,7 +586,7 @@ export function ConfigActions({
       ) : null}
       <span id={noteId} role="status" className="ms-auto text-sm text-muted-foreground">
         {(pending || applied) && !restarting ? <CircleCheck aria-hidden="true" className="me-1 inline size-4 align-[-0.15em] text-primary" /> : null}
-        {note}
+        {dirty && <span className="sm:hidden">{t("cfg-unsaved")} · </span>}{note}
       </span>
     </div>
   );
@@ -704,9 +671,10 @@ function FieldRow({
       ? dirDisplay(field, value, resolvedPaths) === ""
       : effective === field.defaultValue;
   const isModelDir = field.key === "model.dir";
+  const simpleSwitch = field.kind === "boolean" && commonKeys.includes(field.key);
 
   return (
-    <div className={cn("grid gap-2", field.kind === "modelRef" && "model-setting")}>
+    <div className={cn("grid gap-2", field.kind === "modelRef" && "model-setting", simpleSwitch && "simple-switch")}>
       {/* Label and badge on one line, key underneath. Run inline they collided:
           `model.embedPath` is longer than the label column, so the key
           wrapped mid-identifier and the row read as noise. */}
@@ -716,13 +684,14 @@ function FieldRow({
             <label id={`cfg-label-${field.key}`} className="text-sm font-medium" htmlFor={`cfg-${field.key}`} title={field.key}>
               {field.label}
             </label>
-            {isDefault ? (
+            {isDefault && !simpleSwitch ? (
               <Badge variant="outline" className="text-xs text-muted-foreground">
                 {t("cfg-default")}
               </Badge>
             ) : null}
           </div>
         </div>
+        {simpleSwitch && <p className="mt-1 text-muted-foreground" id={`help-${field.key}`}>{helpLine}</p>}
         {isModelDir ? <DirectoryPickerButton disabled={disabled} onChange={onChange} /> : null}
       </div>
 
@@ -754,7 +723,7 @@ function FieldRow({
             </Button>
           ) : null}
         </div>
-        {helpLine ? renderHelpLine(helpLine, helpLine === field.help) : null}
+        {!simpleSwitch && helpLine ? renderHelpLine(helpLine, helpLine === field.help) : null}
       </div>
     </div>
   );
@@ -878,8 +847,10 @@ function Control({
               group: model.providerID,
             }))}
           />
+          <details className="settings-effort">
+            <summary>{t("cfg-reasoning-effort")} · {efforts.find(option => option.value === variant)?.label || variant || t("cfg-reasoning-default-short")}</summary>
           <fieldset className="min-w-0 space-y-2" disabled={disabled}>
-            <legend className="text-sm font-medium">{t("cfg-reasoning-effort")}</legend>
+            <legend className="sr-only">{t("cfg-reasoning-effort")}</legend>
             {efforts.length > 0 || variant ? (
               <div className="effort-grid">
                 {[{value: "", label: t("cfg-reasoning-default-short"), hint: t("cfg-reasoning-default-hint")}, ...efforts].map((option, index) => (
@@ -893,9 +864,10 @@ function Control({
                 ))}
               </div>
             ) : <p className="text-sm text-muted-foreground">{t("cfg-reasoning-unavailable")}</p>}
-            {variant && !selectedModel?.variants?.includes(variant) ? <p role="status">{t("cfg-reasoning-stale", { variant })}</p> : null}
             {!modelValue && efforts.length > 0 ? <p className="text-sm text-muted-foreground">{t("cfg-reasoning-pins-model", { model: selectedModel?.value ?? "" })}</p> : null}
           </fieldset>
+          </details>
+          {variant && !selectedModel?.variants?.includes(variant) ? <p role="status">{t("cfg-reasoning-stale", { variant })}</p> : null}
         </div>
       );
     }
@@ -994,18 +966,19 @@ function Control({
         id={id}
         type="button"
         role="switch"
+        aria-describedby={commonKeys.includes(field.key) ? `help-${field.key}` : undefined}
         aria-checked={on}
         disabled={disabled}
         onClick={() => onChange(!on)}
         className={cn(
           "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50",
-          on ? "border-primary bg-primary" : "border-border bg-muted"
+          on ? "border-primary bg-primary" : "border-muted-foreground bg-muted"
         )}
       >
         <span
           className={cn(
-            "absolute size-3.5 rounded-full bg-background shadow transition-[left]",
-            on ? "left-[1.15rem]" : "left-0.5"
+            "absolute size-3.5 rounded-full shadow transition-[left]",
+            on ? "left-[1.15rem] bg-background" : "left-0.5 bg-muted-foreground"
           )}
         />
       </button>
