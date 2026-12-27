@@ -25,7 +25,7 @@
 //   - 电池上热服务的单条查询嵌入放行（与 recall-intent evaluate 同待遇，
 //     p50≈69 ms）；冷服务 + 电池 = 探不到 = 静默。
 //
-// 门槛（scripts/probe-recall-push.mjs 校准，数值见 PUSH_MIN_SCORE）：
+// 门槛（qa/probes/probe-recall-push.mjs 校准，数值见 PUSH_MIN_SCORE）：
 //   融合分 ≥ minScore，宁漏不错推 —— 误推的代价有文献背书（PRISM 主动基线
 //   误报 >50% 被用户惩罚；arXiv 2610.34507 误报随推量放大；MemUse 79%/8%：
 //   问才答的系统对话相关事实只用 8%）。绝对阈值换语料/换模型后必须重校
@@ -63,7 +63,8 @@ import {
   isPromotedTrustedMemoryEntry,
 } from "./trigger-recall.js";
 import { readSearchConfig } from "./search-config.js";
-import { stripMemoryAnnotationCarriers } from "../../packages/memory-host-sdk/src/host/curated-annotations.js";
+import { automaticExcerpt } from "./curated-context.js";
+import { projectSlug } from "./paths.js";
 import { truncateUtf16Safe } from "../../packages/normalization-core/src/utf16-slice.js";
 
 /** 冷态下两次探测之间的间隔：refused 连接 ~1 ms，但也没有理由每轮都扫。 */
@@ -78,7 +79,7 @@ const SERVED_SESSION_CAP = 64;
 const SERVED_KEY_CAP = 512;
 
 /**
- * 校准值（scripts/probe-recall-push.mjs 实测 2026-11-09，语料 6 条 zh 记忆 /
+ * 校准值（qa/probes/probe-recall-push.mjs 实测 2026-11-09，语料 6 条 zh 记忆 /
  * 6 正例（无回忆词的改述句）/ 10 反例（无关编码任务），bge-m3 + 同一条
  * hybrid 融合管线）：
  *   0.45 → 正例 5/6 推出，反例 0/10 推出。
@@ -135,6 +136,8 @@ export type RecallPushLane = {
    * undefined = 本轮静默（未启用 / 太短 / 服务冷 / 嵌入失败 / 无达标的条目）。
    */
   evaluate(params: {
+    preferences?: import("./semantic-preference-scope.js").PreferenceAdmission;
+    workspaceDir?: string;
     db: DatabaseSync;
     sessionID: string;
     message: string;
@@ -205,7 +208,7 @@ export function createRecallPushLane(params: {
     clear: () => {
       served.clear();
     },
-    evaluate: async ({ db, sessionID, message, activeProjectKeys }) => {
+    evaluate: async ({ db, sessionID, message, activeProjectKeys, workspaceDir, preferences }) => {
       try {
         const cfg = readRecallPushConfig(params.options);
         if (!cfg.enabled) return undefined;
@@ -237,7 +240,8 @@ export function createRecallPushLane(params: {
           db,
           query,
           mode: "hybrid",
-          filters: {},
+          currentProject: workspaceDir ? projectSlug(workspaceDir) : undefined,
+          filters: { currentProjectOnly: true, corpus: "memory", curatedScope: { keys: activeProjectKeys, workspaceDir, automatic: true, preferences } },
           limit: Math.max(cfg.maxItems * CANDIDATE_MULTIPLIER, 8),
           activeProjectKeys,
           queryVector: vector,
@@ -253,6 +257,7 @@ export function createRecallPushLane(params: {
           if (!(hit.score >= cfg.minScore)) continue;
           // lane 1 的信任门，逐字复用：provenance 合格 + 项目键全部在场。
           if (!isPromotedTrustedMemoryEntry(hit, activeProjectKeys)) continue;
+          if (!automaticExcerpt(hit)) continue;
           if (already.has(rangeKey(hit))) continue;
           picked.push(hit);
         }
@@ -263,7 +268,7 @@ export function createRecallPushLane(params: {
           PUSH_HEADER,
           ...picked.map(
             (hit) =>
-              `- ${stripMemoryAnnotationCarriers(hit.snippet).trim()} (Source: ${hit.citation ?? hit.path})`,
+              `- ${automaticExcerpt(hit)} (Source: ${hit.citation ?? hit.path})`,
           ),
         ].join("\n");
         params.log("recall push: injected", {

@@ -15,6 +15,7 @@
 /** Envelope every `/api/*` response uses. */
 export type ApiResult<T = unknown> = {
   success: boolean;
+  transportError?: boolean;
   data?: T;
   error?: string;
   message?: string;
@@ -25,6 +26,7 @@ export type PromptFile = {
   name: string;
   path: string;
   exists: boolean;
+  error?: string;
   bytes?: number;
   content?: string;
   truncated?: boolean;

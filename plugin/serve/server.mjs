@@ -4,7 +4,7 @@
 //   早期用 node-llama-cpp：它加载原生绑定时会 fork 子进程做兼容性自检，
 //   OpenCode 插件跑在 bun 里，`process.execPath` 是 opencode 而非 node，
 //   fork 必然失败。所以推理必须离开 bun 进程 —— 本服务就是那个进程。
-//   2026-11 起运行时换成官方 llama.cpp 的 `llama-server` 子进程
+//   2026-11 起底层改用官方 llama.cpp 的 `llama-server` 子进程
 //   （弃 node-llama-cpp 的原因见 docs/port-plan.md 当日节），
 //   "独立进程"这层壳没变，里面多了一层：本服务是 llama-server 的
 //   进程管理器 + 反向代理。
@@ -14,13 +14,13 @@
 //   - 用户可以手动起服务（多项目共用、常驻），也可以让插件按需拉起、用完退掉。
 //   - 排障时能直接 curl，不用理解插件内部。
 //
-// 对外接口与换运行时之前逐字节一致（client.ts 零改动的契约）：
+// 对外接口与更换底层引擎之前逐字节一致（client.ts 零改动的契约）：
 //   GET  /health  -> { ok, service:"mem-plus", port, backend, loaded, models,
 //                      present, idleTimeoutMinutes, uptimeSeconds }
 //   POST /embed   -> { input: string } -> { vector: number[] }
-//   ok:true 的含义也与从前相同 = 后端可用（GPU 运行时已就绪），
+//   ok:true 的含义也与从前相同 = 后端可用（推理引擎已就绪），
 //   不是模型已加载；`loaded.embed` 才是模型状态（llama-server 的 /health
-//   返回 200 即就绪）。首跑下载运行时发生在监听之前，与旧代码
+//   返回 200 即就绪）。首次下载推理引擎文件发生在监听之前，与旧代码
 //   "先开 GPU 再 listen" 同序；下载慢于 client 的 startTimeoutMs 时
 //   client 放弃一次，本进程继续下载，下一轮 ready() 扫到即自愈。
 //
@@ -42,19 +42,22 @@ import path from "node:path";
 import process from "node:process";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { RuntimeRetention } from "./runtime-retention.mjs";
+import { createEmbeddingQueue } from "./embedding-queue.mjs";
+import { postEmbeddingJson, serveEmbeddingRequest } from "./embedding-http.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(HERE, "..");
 
-// ---------------------------------------------------------------- 运行时版本
+// ---------------------------------------------------------------- 推理引擎版本
 
 /**
  * 钉死的官方 llama.cpp nightly 版本，单一来源是本文件旁的 `runtime.json`
  * —— tag 与 asset 名、sha256 一一对应（digest 取自 GitHub API 的 `digest`
  * 字段，b12098 实测 2026-11-04）。`plugin/src/model/config.ts` 读同一个
- * JSON 取 tag（运行时路径与页面状态用），两读者一文件，换版本只改一处。
+ * JSON 取 tag（推理引擎路径与页面状态用），两读者一文件，换版本只改一处。
  * nightly prerelease 才带二进制资产，`latest` release 只有 nightly-tag.txt。
  *
  * asset 文件名不在 JSON 里：`llama-<tag>-bin-win-<variant>-x64.zip` 由
@@ -143,7 +146,7 @@ function releaseVariantString(key) {
 }
 
 /**
- * `--gpu` 的三档偏好在此收敛为变体列表。换运行时前这里是
+ * `--gpu` 的三档偏好在此收敛为变体列表。更换底层引擎前这里是
  * cuda → metal → vulkan 的后端链，由 node-llama-cpp 报告的 supported
  * 集合过滤；现在官方 llama.cpp 的 GPU 变体由 **`--variant` 显式选择**
  * （Runtime 页下拉 → 配置 → client spawn），三档 gpu 偏好只在
@@ -206,6 +209,8 @@ function readArgs(argv) {
     forcePrepare: false,
     // 准备模式：ensure 完直接退出，不校验 GPU、不拉子进程、不监听。
     ensureOnly: false,
+    // 自动准备遇锁即退，并共用两分钟操作预算；显式 --ensure 保留耐心等待。
+    automaticEnsure: false,
     autoDelete: true,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -216,6 +221,7 @@ function readArgs(argv) {
       case "--idle-minutes": args.idleMinutes = Number(value); i++; break;
       case "--gpu": args.gpu = value; i++; break;
       case "--ensure": args.ensureOnly = true; args.forcePrepare = true; break; // 无值开关
+      case "--auto-ensure": args.ensureOnly = true; args.automaticEnsure = true; break;
       case "--force-prepare": args.forcePrepare = true; break;
       case "--no-auto-prepare": args.autoPrepare = false; break;
       case "--no-auto-delete": args.autoDelete = false; break;
@@ -256,6 +262,19 @@ if (config.gpu === "cpu") {
   config.gpu = "auto";
 }
 
+const preparationDeadline = config.automaticEnsure ? Date.now() + 120_000 : undefined;
+
+function preparationTimeRemaining(limit) {
+  if (!config.automaticEnsure) return limit;
+  const remaining = preparationDeadline - Date.now();
+  if (remaining <= 0) {
+    const error = new Error("Automatic runtime preparation timed out (120 seconds)");
+    error.code = "RUNTIME_PREPARATION_TIMEOUT";
+    throw error;
+  }
+  return limit === undefined ? remaining : Math.min(limit, remaining);
+}
+
 // ---------------------------------------------------------------- 路径
 
 /**
@@ -279,25 +298,18 @@ function runtimeDir() {
 // llama-server 有自己的 slot 调度，但对外仍是一次一个 /embed 语义，
 // 互斥链保序，也顺带保证子进程不会被并发拉起两次。
 
-function createMutex() {
-  let tail = Promise.resolve();
-  return (task) => {
-    const run = tail.then(task, task);
-    tail = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
-  };
-}
-
-const runEmbed = createMutex();
+// The old mutex preserved FIFO but could not cancel a disconnected queued job
+// or admit a query ahead of background work. Retain one slot with explicit
+// priority and cancellation instead.
+const embeddingQueue = createEmbeddingQueue();
 
 // ---------------------------------------------------------------- 模型状态
 
 const state = {
   backend: "not loaded",
   child: null,
+  /** Created before signals can be sent; resolves only after exit or failed spawn. */
+  childExit: null,
   childPort: null,
   /** Resolves once llama-server answers /health with 200 (model loaded). */
   childReady: null,
@@ -307,6 +319,11 @@ const state = {
   embedPath: config.embedPath,
   lastUsedAt: Date.now(),
 };
+
+const shutdownController = new AbortController();
+let shutdownTask = null;
+let childStartTask = null;
+let idleTimer;
 
 /** 建一个延迟对象，失败路径统一 reject（带空 catch 防 unhandled）。 */
 function makeDeferred() {
@@ -320,13 +337,65 @@ function makeDeferred() {
   return { promise, resolve, reject };
 }
 
+/** Run a cancellable OS helper and wait for its close event before releasing its caller. */
+function runProcess(command, args, { timeoutMs, signal } = {}) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({ status: null, error: signal.reason, stdout: "", stderr: "" });
+      return;
+    }
+    let child;
+    let error;
+    let timedOut = false;
+    let timer;
+    let stdout = "";
+    let stderr = "";
+    const append = (current, chunk) => (current + chunk.toString("utf8")).slice(-64 * 1024);
+    const abort = () => {
+      try { child.kill("SIGKILL"); }
+      catch (killError) { error ??= killError; }
+    };
+    try {
+      child = spawn(command, args, {
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (spawnError) {
+      resolve({ status: null, error: spawnError, stdout, stderr });
+      return;
+    }
+    child.stdout?.on("data", (chunk) => { stdout = append(stdout, chunk); });
+    child.stderr?.on("data", (chunk) => { stderr = append(stderr, chunk); });
+    child.once("error", (spawnError) => { error = spawnError; });
+    child.once("close", (code, exitSignal) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      resolve({
+        status: timedOut ? null : code,
+        error: timedOut ? Object.assign(new Error("process timed out"), { code: "ETIMEDOUT" }) : error,
+        signal: exitSignal,
+        stdout,
+        stderr,
+      });
+    });
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        abort();
+      }, timeoutMs);
+    }
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+  });
+}
+
 function describeGpu(preference) {
   // 后端只有一个（vulkan 变体），describe 报变体而非偏好 —— 日志里要的是
   // "实际赢的是谁"，与旧 describeGpu 同一原则。
   return "vulkan (official llama.cpp)";
 }
 
-// ---------------------------------------------------------------- 运行时下载与解压
+// ---------------------------------------------------------------- 推理引擎文件下载与解压
 
 function downloadUrl(file) {
   return `https://github.com/ggml-org/llama.cpp/releases/download/${RUNTIME.tag}/${file}`;
@@ -363,23 +432,47 @@ function assertNvidiaForCuda() {
  * 不随 tag 变（embedderIdFor：跨 nightly 实测 cos=1.0），对齐不触发重嵌。
  * 只在准备动作里调用（--ensure / 缺件补下），服务正常启动不联网。
  */
-async function applyLatestNightly() {
-  let releases;
-  try {
-    const res = await fetch("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30", {
-      headers: { accept: "application/vnd.github+json", "user-agent": "mem-plus" },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`);
-    releases = await res.json();
-  } catch (error) {
-    throw new Error(
-      `latest alignment needs the network to resolve the newest nightly: ${error instanceof Error ? error.message : String(error)}`,
-    );
+async function applyLatestNightly(signal) {
+  const budget = preparationTimeRemaining(10_000);
+  const deadline = Date.now() + budget;
+  const lookup = AbortSignal.any([signal, AbortSignal.timeout(budget)].filter(Boolean));
+  const transient = new Set(["ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH",
+    "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"]);
+  let retried = false;
+  let release;
+  // Each release includes all asset metadata. Expand only if the small page
+  // contains no nightly. Both sizes share one retry and the original deadline.
+  for (const count of [3, 30]) {
+    while (true) {
+      lookup.throwIfAborted();
+      if (Date.now() >= deadline) throw new Error("GitHub release lookup timed out");
+      try {
+        const res = await fetch(`https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=${count}`, {
+          headers: { accept: "application/vnd.github+json", "user-agent": "mem-plus" }, signal: lookup,
+        });
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          throw new Error(`GitHub API HTTP ${res.status}`);
+        }
+        const releases = await res.json();
+        lookup.throwIfAborted();
+        if (!Array.isArray(releases)) throw new Error("invalid GitHub release list");
+        release = releases.find((r) => typeof r?.tag_name === "string" && /^b\d+$/.test(r.tag_name));
+        break;
+      } catch (error) {
+        lookup.throwIfAborted();
+        const code = error?.cause?.code ?? error?.code;
+        const wait = 500 + Math.floor(Math.random() * 500);
+        if (retried || !transient.has(code) || Date.now() + wait >= deadline) {
+          throw new Error(`GitHub release lookup failed: ${error.message ?? error}${code ? ` (${code})` : ""}`);
+        }
+        retried = true;
+        log(`GitHub release lookup ${code}, retrying once in ${wait} ms`);
+        await delay(wait, undefined, { signal: lookup });
+      }
+    }
+    if (release) break;
   }
-  const release = Array.isArray(releases)
-    ? releases.find((r) => typeof r?.tag_name === "string" && /^b\d+$/.test(r.tag_name))
-    : null;
   if (!release) throw new Error("latest alignment: GitHub returned no b-tagged nightly release");
   const tag = release.tag_name;
   if (tag === RUNTIME.tag) return;
@@ -388,6 +481,7 @@ async function applyLatestNightly() {
     const a = assets.find((x) => x?.name === name);
     const raw = typeof a?.digest === "string" && a.digest.startsWith("sha256:") ? a.digest.slice(7) : null;
     if (!raw || !/^[0-9a-f]{64}$/.test(raw)) return null;
+    if (!Number.isSafeInteger(a.size) || a.size <= 0) return null;
     return { sha256: raw, sizeBytes: a.size };
   };
   const vulkan = digestOf(`llama-${tag}-bin-win-vulkan-x64.zip`);
@@ -419,13 +513,22 @@ async function applyLatestNightly() {
       };
     }
   }
-  // tmp+rename 写回：崩在半路也不能让单源文件变半截。
+  // Keep the candidate private until the requested runtime is on disk.
+  if (!manifest.assets[config.variant]) throw new Error(`latest alignment: missing ${config.variant} assets`);
+  RUNTIME = manifest;
+}
+
+function publishRuntimeManifest(manifest) {
   const file = path.join(HERE, "runtime.json");
-  const tmpFile = `${file}.tmp`;
-  writeFileSync(tmpFile, `${JSON.stringify(manifest, null, 2)}\n`);
-  renameSync(tmpFile, file);
-  RUNTIME = readRuntimeManifest();
-  log(`runtime.json now pins ${tag} (digests from GitHub API, alignment)`);
+  const tmpFile = `${file}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmpFile, `${JSON.stringify(manifest, null, 2)}\n`);
+    renameSync(tmpFile, file);
+    log(`runtime.json now pins ${manifest.tag} (digests from GitHub API, alignment)`);
+  } catch (error) {
+    rmSync(tmpFile, { force: true });
+    throw error;
+  }
 }
 
 /**
@@ -518,11 +621,14 @@ function findInstalledVariantDir(pinnedDir) {
 }
 
 let runtimeRetention;
+let runtimePreparationTask = null;
+let runtimeDirPath;
 
-async function ensureRuntime() {
+async function ensureRuntime(signal) {
   runtimeRetention = new RuntimeRetention(path.join(stateRoot(), "runtime"), releaseVariantString(config.variant), log);
   return runtimeRetention.locked(async () => {
-    const dir = await ensureRuntimeLocked();
+    const dir = await ensureRuntimeLocked(signal);
+    signal?.throwIfAborted();
     // LM records engine preferences. The adapter records the resolved runnable
     // selection, including offline fallback. Downloading alone is not usage.
     runtimeRetention = new RuntimeRetention(path.dirname(dir), releaseVariantString(config.variant), log);
@@ -541,10 +647,11 @@ async function ensureRuntime() {
       catch (error) { log(`runtime usage record skipped: ${error.message}`); }
     }
     return dir;
-  });
+  }, { wait: !config.automaticEnsure, signal });
 }
 
-async function ensureRuntimeLocked() {
+async function ensureRuntimeLocked(signal) {
+  signal?.throwIfAborted();
   let dir = runtimeDir();
   const exe = path.join(dir, "llama-server.exe");
   // 服务正常启动的离线快路径：exe 在位 = 直接用，零网络动作。
@@ -557,18 +664,38 @@ async function ensureRuntimeLocked() {
   // cuda 先过 NVIDIA 门，再谈任何网络/写盘动作（见 assertNvidiaForCuda）。
   if (config.variant === "cuda") assertNvidiaForCuda();
 
+  // Alignment changes both the expected digest and the ZIP filename. Stage
+  // the installer's verified offline copy while its manifest still applies.
+  if (config.variant === "vulkan" && !existsSync(exe) &&
+      existsSync(path.join(path.dirname(dir), runtimeAssetFile("vulkan")))) {
+    try {
+      await preparePinnedRuntime(dir, signal, true);
+      await cleanupPreparedRuntime(dir, signal);
+      if (!config.ensureOnly && !config.forcePrepare) return dir;
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (config.automaticEnsure) preparationTimeRemaining();
+      log("bundled runtime unavailable, continuing normal runtime selection", error);
+    }
+  }
+
   // 一直保持最新（机主 2026-11-05 拍板：通道选择删除，全自动对齐）：一切
   // 准备动作——行内按钮、插件启动的自动对齐、缺失补下——先对齐上游最新
-  // nightly 并写回 runtime.json（sha256 取 API digest）。失败只告警并降级
+  // nightly，准备就绪才写回 runtime.json（sha256 取 API digest）。探测失败只告警并降级
   // 用当前 tag：离线时本地 zip 的校验解压自愈仍然成立；真需要下载时由
   // 下面的下载/门如实报网络错，不让一次探测失败堵死准备。
+  const manifestBeforeAlignment = RUNTIME;
   try {
-    await applyLatestNightly();
+    await applyLatestNightly(signal);
   } catch (error) {
+    signal?.throwIfAborted();
     log(`latest alignment failed, continuing with ${RUNTIME.tag}`, error);
   }
+  signal?.throwIfAborted();
+  if (config.automaticEnsure) preparationTimeRemaining();
   dir = runtimeDir(); // tag 可能已翻，路径必须重算
   if (existsSync(path.join(dir, "llama-server.exe"))) {
+    if (RUNTIME !== manifestBeforeAlignment) publishRuntimeManifest(RUNTIME);
     sweepRuntimeOrphans(dir); // 新 tag 目录早就在盘上（比如上次下过），孤儿照样清
     return dir;
   }
@@ -581,12 +708,26 @@ async function ensureRuntimeLocked() {
   if (!config.ensureOnly && !config.forcePrepare) {
     const fallback = findInstalledVariantDir(dir);
     if (fallback) {
+      RUNTIME = manifestBeforeAlignment;
       log(`runtime: ${path.basename(dir)} not installed, running installed ${path.basename(fallback)}`);
       sweepRuntimeOrphans(fallback);
       return fallback;
     }
   }
 
+  try {
+    await preparePinnedRuntime(dir, signal);
+    signal?.throwIfAborted();
+    if (RUNTIME !== manifestBeforeAlignment) publishRuntimeManifest(RUNTIME);
+  } catch (error) {
+    RUNTIME = manifestBeforeAlignment;
+    throw error;
+  }
+  await cleanupPreparedRuntime(dir, signal);
+  return dir;
+}
+
+async function preparePinnedRuntime(dir, signal, localOnly = false) {
   // 下载包清单：vulkan/cpu 各一个 zip；cuda 两个（官方把 cudart 拆成独立包，
   // 169 MB 构建 + 423 MB cudart，两个都要解到同一目录 llama-server 才能跑）。
   const packs =
@@ -632,22 +773,31 @@ async function ensureRuntimeLocked() {
   for (const pack of packs) {
     const zipPath = path.join(runtimeRoot, pack.file);
     if (!existsSync(zipPath) || statSync(zipPath).size === 0) {
-      // 每进程独立 .part：一次启动按工作区装载 N 次、并发 N 个 --ensure，
-      // 共用 .part 会互踩（实测 rename ENOENT）。
-      const partPath = `${zipPath}.${process.pid}.part`;
+      if (localOnly) throw new Error(`bundled runtime missing or empty: ${pack.file}`);
+      // The family lock spans download and verification. Keep one digest per
+      // asset kind across processes, separate from disposable PID staging.
+      const prefix = `${pack.file.startsWith("cudart-") ? "cudart" : "llama"}-${config.variant}-`;
+      const partial = `${prefix}${pack.sha256}.part`;
+      for (const entry of readdirSync(runtimeRoot)) {
+        if (entry !== partial && entry.startsWith(prefix) && /^[a-f0-9]{64}\.part$/u.test(entry.slice(prefix.length))) {
+          rmSync(path.join(runtimeRoot, entry), { force: true });
+        }
+      }
+      const partPath = path.join(runtimeRoot, partial);
       log(`downloading runtime ${pack.file} (${Math.round(pack.sizeBytes / 1e6)} MB) from GitHub releases`);
       try {
-        await downloadTo(downloadUrl(pack.file), partPath);
+        await downloadTo(downloadUrl(pack.file), partPath, signal, pack.sizeBytes);
       } catch (error) {
-        // 失败当场清半截包：不留 39 MB 的 .part 等两周后的清扫（2026-11-22
-        // 实测 43 个残包 477 MB）。锁内清自己刚写的文件，无并发问题。
-        rmSync(partPath, { force: true });
+        const bytes = existsSync(partPath) ? statSync(partPath).size : 0;
+        if (bytes > 0 && bytes <= pack.sizeBytes) log(`runtime download saved: ${bytes}/${pack.sizeBytes} bytes`);
+        else rmSync(partPath, { force: true });
         throw error;
       }
       renameSync(partPath, zipPath);
       log(`runtime downloaded: ${zipPath}`);
     }
-    const actual = await sha256File(zipPath);
+    signal?.throwIfAborted();
+    const actual = await sha256File(zipPath, signal);
     if (actual !== pack.sha256) {
       rmSync(zipPath, { force: true });
       throw new Error(
@@ -656,18 +806,19 @@ async function ensureRuntimeLocked() {
     }
   }
 
-  // 解压到 .tmp 再改名：中途失败不会留下半截目录冒充可用运行时。
+  // 解压到 .tmp 再改名：中途失败不会留下半截目录冒充可用推理引擎。
   // cuda 两个包顺序解（cudart 先、构建包后）：内容互不覆盖，顺序只求确定性。
   const tmp = `${dir}.tmp`;
   rmSync(tmp, { recursive: true, force: true });
   mkdirSync(tmp, { recursive: true });
   try {
     for (const pack of packs) {
-      await extractZip(path.join(runtimeRoot, pack.file), tmp);
+      await extractZip(path.join(runtimeRoot, pack.file), tmp, signal);
     }
     if (!existsSync(path.join(tmp, "llama-server.exe"))) {
       throw new Error(`runtime zip extracted but llama-server.exe missing in ${tmp}`);
     }
+    if (config.automaticEnsure) preparationTimeRemaining();
   } catch (error) {
     // 失败当场清半截目录：同上，不留 100 MB 的 .tmp 等下次 tag 漂移才被扫。
     rmSync(tmp, { recursive: true, force: true });
@@ -676,6 +827,12 @@ async function ensureRuntimeLocked() {
   rmSync(dir, { recursive: true, force: true });
   renameSync(tmp, dir);
   log(`runtime ready: ${dir}`);
+}
+
+// Retention may delete the previously pinned executable. Only run it once
+// the on-disk manifest already points to the prepared directory.
+async function cleanupPreparedRuntime(dir, signal) {
+  const runtimeRoot = path.dirname(dir);
   sweepRuntimeOrphans(dir);
   if (config.autoDelete) {
     try {
@@ -686,9 +843,10 @@ async function ensureRuntimeLocked() {
       let legacyService = false;
       await Promise.all(Array.from({ length: MAX_PORT_TRIES }, async (_, i) => {
         const response = await Promise.race([
-          httpGet(`http://127.0.0.1:${config.port + i}/health`, 500),
+          httpGet(`http://127.0.0.1:${config.port + i}/health`, 500, signal),
           new Promise((resolve) => setTimeout(() => resolve(null), 700)),
         ]);
+        signal?.throwIfAborted();
         if (!response || response.status !== 200) return;
         let health;
         try { health = JSON.parse(response.body); } catch { return; }
@@ -700,7 +858,6 @@ async function ensureRuntimeLocked() {
       else retention.sweep(dir, protectedNames);
     } catch (error) { log(`runtime retention skipped: ${error.message}`); }
   }
-  return dir;
 }
 
 /**
@@ -712,24 +869,59 @@ async function ensureRuntimeLocked() {
  * UNABLE_TO_VERIFY_LEAF_SIGNATURE；curl.exe（schannel，走系统证书库）
  * 能下。两路都过 sha256 校验，中间人也改不了钉死的 digest。
  */
-async function downloadTo(url, dest) {
+async function downloadTo(url, dest, signal, expected) {
+  signal?.throwIfAborted();
+  const offset = () => {
+    if (!Number.isSafeInteger(expected) || expected <= 0 || !existsSync(dest)) return 0;
+    const size = statSync(dest).size;
+    if (size <= expected) return size;
+    rmSync(dest, { force: true });
+    return 0;
+  };
+  const start = offset();
+  if (start && start === expected) return; // caller still verifies the entire SHA-256
+  if (start) log(`resuming runtime download at ${start}/${expected} bytes`);
   let fetchFailure = "not attempted";
+  // Bound idle time separately from the overall deadline. A stalled first
+  // connection should leave time for curl; keep active transfers running.
+  const idle = config.automaticEnsure ? new AbortController() : undefined;
+  const watchdog = idle ? setTimeout(() => idle.abort(new Error("download stalled for 30 seconds")), 30_000) : undefined;
   try {
-    // 快路径有界：undici 默认 300 s 才断，卡住的连接会让"准备运行时"哑等
+    // 快路径有界：undici 默认 300 s 才断，卡住的连接会让"准备推理引擎"哑等
     // 五分钟（2026-11-04 实测 A 段 300 s 无一字节）。180 s 内完不成就退给
     // curl——大文件（cuda 双包 592 MB）本来就该走下面那条耐心路。
-    const response = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(180_000) });
-    if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
-    await pipeline(Readable.fromWeb(response.body), createWriteStream(dest));
+    const transfer = AbortSignal.any([signal, idle?.signal,
+      AbortSignal.timeout(preparationTimeRemaining(180_000))].filter(Boolean));
+    const headers = { "Accept-Encoding": "identity" };
+    if (start) headers.Range = `bytes=${start}-`;
+    const response = await fetch(url, { redirect: "follow", signal: transfer, headers });
+    const append = response.status === 206 && start > 0 &&
+      response.headers.get("content-range") === `bytes ${start}-${expected - 1}/${expected}`;
+    if ((!append && response.status !== 200) || !response.body ||
+        (response.headers.get("content-encoding") ?? "identity") !== "identity") {
+      await response.body?.cancel();
+      throw new Error(`unexpected runtime download response HTTP ${response.status}`);
+    }
+    const body = Readable.fromWeb(response.body);
+    if (watchdog) body.on("data", () => watchdog.refresh());
+    await pipeline(body, createWriteStream(dest, { flags: append ? "a" : "w" }), { signal: transfer });
+    if (expected && offset() !== expected) throw new Error("incomplete runtime download");
     return;
   } catch (error) {
-    fetchFailure = error instanceof Error ? error.message : String(error);
-    log(`fetch download failed, falling back to curl.exe`, error);
+    signal?.throwIfAborted();
+    if (config.automaticEnsure) preparationTimeRemaining();
+    const failure = idle?.signal.aborted ? idle.signal.reason : error;
+    fetchFailure = failure instanceof Error ? failure.message : String(failure);
+    log(`fetch download failed, falling back to curl.exe`, failure);
+  } finally {
+    clearTimeout(watchdog);
   }
   // --ssl-no-revoke：本机 SteamTools 假根证书没有 CRL/OCSP，schannel 的
   // 吊销检查必然 CRYPT_E_NO_REVOCATION_CHECK 失败。完整性不靠证书链，
   // 靠上面钉死的 sha256 —— 中间人改一个字节就过不了校验。
-  const curl = spawnSync(
+  const resume = offset();
+  if (resume && resume === expected) return;
+  const runCurl = (continued) => runProcess(
     "curl.exe",
     [
       "-fsSL",
@@ -741,22 +933,31 @@ async function downloadTo(url, dest) {
       "--connect-timeout", "20",
       "--speed-time", "30",
       "--speed-limit", "1024",
+      ...(continued ? ["--continue-at", "-"] : []),
       "-o", dest,
       url,
     ],
-    { stdio: "pipe", windowsHide: true, encoding: "utf8" },
+    { timeoutMs: config.automaticEnsure ? preparationTimeRemaining() : undefined, signal },
   );
-  if (curl.status === 0 && existsSync(dest) && statSync(dest).size > 0) return;
+  let curl = await runCurl(resume);
+  signal?.throwIfAborted();
+  if (resume && curl.status === 33) { // server declined byte ranges
+    curl = await runCurl(false);
+    signal?.throwIfAborted();
+  }
+  if (curl.status === 0 && existsSync(dest) && statSync(dest).size > 0 && (!expected || offset() === expected)) return;
   throw new Error(
     `runtime download failed: fetch (${fetchFailure}); curl exit ${curl.error ? curl.error.code : curl.status} ` +
       `${(curl.stderr ?? "").trim().slice(0, 200)}`,
   );
 }
 
-async function sha256File(file) {
+async function sha256File(file, signal) {
   const { createReadStream } = await import("node:fs");
   const hash = createHash("sha256");
-  await pipeline(createReadStream(file), hash);
+  const timeLimit = config.automaticEnsure ? AbortSignal.timeout(preparationTimeRemaining()) : undefined;
+  const options = signal || timeLimit ? { signal: AbortSignal.any([signal, timeLimit].filter(Boolean)) } : {};
+  await pipeline(createReadStream(file), hash, options);
   return hash.digest("hex");
 }
 
@@ -765,14 +966,21 @@ async function sha256File(file) {
  * 没有 tar 或失败退回 PowerShell Expand-Archive。不引解压库 ——
  * 安装器同款取舍（helper 缺失时必须还能装），见 AGENTS.md。
  */
-async function extractZip(zipPath, targetDir) {
-  const tar = spawnSync("tar", ["-xf", zipPath, "-C", targetDir], { stdio: "pipe", windowsHide: true });
+function psQuote(value) {
+  return `'${String(value).replaceAll("'", "''")}'`;
+}
+
+async function extractZip(zipPath, targetDir, signal) {
+  const timeoutMs = config.automaticEnsure ? preparationTimeRemaining() : undefined;
+  const tar = await runProcess("tar", ["-xf", zipPath, "-C", targetDir], { timeoutMs, signal });
+  signal?.throwIfAborted();
   if (tar.status === 0) return;
-  const ps = spawnSync(
+  const ps = await runProcess(
     "powershell.exe",
-    ["-NoProfile", "-Command", `Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${targetDir}' -Force`],
-    { stdio: "pipe", windowsHide: true },
+    ["-NoProfile", "-Command", `Expand-Archive -LiteralPath ${psQuote(zipPath)} -DestinationPath ${psQuote(targetDir)} -Force`],
+    { timeoutMs: config.automaticEnsure ? preparationTimeRemaining() : undefined, signal },
   );
+  signal?.throwIfAborted();
   if (ps.status === 0) return;
   throw new Error(
     `runtime extract failed: tar exit ${tar.error ? tar.error.code : tar.status}, ` +
@@ -875,18 +1083,27 @@ function portFree(port) {
   });
 }
 
-function httpGet(url, timeoutMs) {
+function httpGet(url, timeoutMs, signal) {
   return new Promise((resolve) => {
+    if (signal?.aborted) { resolve(null); return; }
     const target = new URL(url);
     const req = httpRequest(
       { hostname: target.hostname, port: target.port, path: target.pathname, method: "GET" },
       (res) => {
         const chunks = [];
         res.on("data", (chunk) => chunks.push(chunk));
+        res.on("error", () => resolve(null));
         res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
       },
     );
-    req.setTimeout(timeoutMs, () => req.destroy());
+    // A streaming partial response must not outlive readiness or shutdown.
+    const deadline = setTimeout(() => { resolve(null); req.destroy(); }, timeoutMs);
+    const abort = () => { resolve(null); req.destroy(); };
+    signal?.addEventListener("abort", abort, { once: true });
+    req.once("close", () => {
+      clearTimeout(deadline);
+      signal?.removeEventListener("abort", abort);
+    });
     req.on("error", () => resolve(null));
     req.end();
   });
@@ -898,16 +1115,18 @@ function httpGet(url, timeoutMs) {
  * 连接被拒与超时都算「这里没有」——httpGet 对两者都 resolve null。
  * 只认 service 字段：4748 被别的程序占着时不误退（那不是本服务，该顺延）。
  */
-async function findMemPlusService(from, to, excludePort) {
+async function findMemPlusService(from, to, excludePort, signal) {
   for (let port = from; port <= to; port++) {
+    signal?.throwIfAborted();
     if (port === excludePort) continue;
     // 外层 700ms 硬超时兜底：httpGet 只在 'error' 时 resolve，而
     // req.destroy() 不带 error 未必触发它——区间里若有 accept 后不答的
     // 监听者，裸等会把启动挂死。
     const res = await Promise.race([
-      httpGet(`http://127.0.0.1:${port}/health`, 500),
+      httpGet(`http://127.0.0.1:${port}/health`, 500, signal),
       new Promise((resolve) => setTimeout(() => resolve(null), 700)),
     ]);
+    signal?.throwIfAborted();
     if (res === null || res.status !== 200) continue;
     try {
       const body = JSON.parse(res.body);
@@ -919,36 +1138,8 @@ async function findMemPlusService(from, to, excludePort) {
   return null;
 }
 
-function httpPost(url, body, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const target = new URL(url);
-    const payload = Buffer.from(JSON.stringify(body), "utf8");
-    const req = httpRequest(
-      {
-        hostname: target.hostname,
-        port: target.port,
-        path: target.pathname,
-        method: "POST",
-        headers: { "content-type": "application/json", "content-length": String(payload.byteLength) },
-      },
-      (res) => {
-        const chunks = [];
-        res.on("data", (chunk) => chunks.push(chunk));
-        res.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8");
-          try {
-            resolve({ status: res.statusCode ?? 0, json: text.length > 0 ? JSON.parse(text) : {} });
-          } catch {
-            resolve({ status: res.statusCode ?? 0, json: { error: text.slice(0, 300) } });
-          }
-        });
-      },
-    );
-    req.setTimeout(timeoutMs, () => req.destroy(new Error(`request timed out after ${timeoutMs} ms`)));
-    req.on("error", reject);
-    req.end(payload);
-  });
-}
+// Embedding POST transport now lives in embedding-http.mjs; it destroys the
+// upstream request when its client disconnects instead of leaving GPU work queued.
 
 /**
  * 拉起 llama-server 并等到它 /health 200（模型装完）。后台跑，
@@ -956,10 +1147,12 @@ function httpPost(url, body, timeoutMs) {
  * /health 的 loaded.embed 读它，失败原因从后者取。
  */
 async function startChild(dir) {
+  if (shutdownController.signal.aborted) return;
   const deferred = makeDeferred();
   state.childReady = deferred.promise;
 
   const port = await findChildPort();
+  if (shutdownController.signal.aborted) return;
   state.childPort = port;
   const args = childArgs(port);
   log(`starting llama-server on127.0.0.1:${port} :: ${args.join(" ")}`);
@@ -970,6 +1163,10 @@ async function startChild(dir) {
     windowsHide: true,
   });
   state.child = child;
+  const exit = makeDeferred();
+  state.childExit = exit.promise;
+  const readiness = new AbortController();
+  const signal = AbortSignal.any([shutdownController.signal, readiness.signal]);
   child.once("spawn", () => {
     try {
       const release = runtimeRetention.protect(dir, child.pid);
@@ -994,23 +1191,37 @@ async function startChild(dir) {
   const fail = (reason) => {
     if (state.childFailure !== null) return;
     state.childFailure = reason instanceof Error ? reason : new Error(String(reason));
+    state.modelReady = false;
     deferred.reject(state.childFailure);
+    readiness.abort(state.childFailure);
     log(state.childFailure.message);
   };
 
   let exited = false;
-  child.on("exit", (code, signal) => {
+  const release = () => {
+    if (exited) return;
     exited = true;
     state.modelReady = false;
     if (state.child === child) state.child = null;
+    exit.resolve();
+  };
+  child.on("error", (error) => {
+    fail(error);
+    // Failed spawn has no PID and may never emit exit. Send/kill failures on
+    // an already-running process must retain ownership until its observed exit.
+    if (child.pid === undefined) release();
+  });
+  child.on("exit", (code, signal) => {
+    release();
     fail(`llama-server exited (code ${code}, signal ${signal ?? "none"})`);
   });
 
   // 等 /health 200：llama-server 加载模型期间返回 503，装完 200。
   const deadline = Date.now() + 60_000;
   for (;;) {
-    if (exited) return;
-    const health = await httpGet(`http://127.0.0.1:${port}/health`, 1_500);
+    if (exited || signal.aborted) return;
+    const health = await httpGet(`http://127.0.0.1:${port}/health`, 1_500, signal);
+    if (exited || signal.aborted || state.child !== child) return;
     if (health && health.status === 200) {
       state.modelReady = true;
       state.backend =
@@ -1022,7 +1233,7 @@ async function startChild(dir) {
       return;
     }
     if (Date.now() >= deadline) break;
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await delay(150, undefined, { signal }).catch(() => {});
   }
   if (!exited) {
     fail(`llama-server not healthy on ${port} within 60s`);
@@ -1033,28 +1244,37 @@ async function startChild(dir) {
 }
 
 /** /embed 入口：先等子进程就绪（首跑含模型加载），失败按 500 报原因。 */
-async function awaitChildReady(timeoutMs) {
+async function awaitChildReady(timeoutMs, signal) {
+  signal?.throwIfAborted();
   if (state.childFailure) throw state.childFailure;
   if (!state.childReady) throw new Error("llama-server was never started");
   let timer;
+  let abort;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error(`llama-server not ready within ${timeoutMs} ms`)), timeoutMs);
   });
   try {
-    await Promise.race([state.childReady, timeout]);
+    const canceled = new Promise((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal?.addEventListener("abort", abort, { once: true });
+    });
+    await Promise.race([state.childReady, timeout, canceled]);
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
   }
 }
 
 // ---------------------------------------------------------------- 推理
 
-async function embed(input) {
-  await awaitChildReady(55_000);
-  const response = await httpPost(
+async function embed(input, signal) {
+  await awaitChildReady(55_000, signal);
+  signal?.throwIfAborted();
+  const response = await postEmbeddingJson(
     `http://127.0.0.1:${state.childPort}/v1/embeddings`,
     { input },
     60_000,
+    signal,
   );
   if (response.status < 200 || response.status >= 300) {
     const detail = typeof response.json?.error === "string" ? response.json.error : JSON.stringify(response.json);
@@ -1076,27 +1296,15 @@ function sendJson(res, status, body) {
   res.end(payload);
 }
 
-async function readBody(req, limitBytes) {
-  const chunks = [];
-  let total = 0;
-  for await (const chunk of req) {
-    total += chunk.length;
-    // 抽取的输入就是一段有界的对话上下文，给个宽松但有限的上限，
-    // 免得一个畸形请求把内存吃光。
-    if (total > limitBytes) throw new Error(`request body over ${limitBytes} bytes`);
-    chunks.push(chunk);
-  }
-  if (total === 0) return {};
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-}
-
 const server = createServer((req, res) => {
-  state.lastUsedAt = Date.now();
-
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
 
+  if (shutdownController.signal.aborted) {
+    return sendJson(res, 503, { error: "inference service is stopping" });
+  }
+
   if (req.method === "GET" && url.pathname === "/health") {
-    // ok:true = 运行时已就绪（走到这里必已通过 --list-devices 检查），
+    // ok:true = 推理引擎已就绪（走到这里必已通过 --list-devices 检查），
     // 与旧代码 "GPU 后端已开" 同义；模型状态看 loaded.embed。
     return sendJson(res, 200, {
       ok: true,
@@ -1115,29 +1323,8 @@ const server = createServer((req, res) => {
 
 
   if (req.method === "POST" && url.pathname === "/embed") {
-    return runEmbed(async () => {
-      const body = await readBody(req, 1024 * 1024);
-      if (typeof body.input !== "string" || body.input.length === 0) {
-        return sendJson(res, 400, { error: "input is required" });
-      }
-      // Reject an input the context cannot hold, as a 400 naming the limit.
-      //
-      // Left to the model this surfaces as a 500, which reads as "the service is
-      // broken" and makes a caller stop embedding anything at all. A 400 is a
-      // statement about this one request, so the caller can skip that unit and
-      // continue. Checked against a conservative bound -- bge-m3 costs about a token
-      // per CJK character and per four latin ones, so the CJK count is the limit that
-      // cannot be exceeded. 2048 = the -c/-b/-ub we spawn llama-server with.
-      const maxChars = 2048;
-      const cjk = (body.input.match(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/g) ?? []).length;
-      if (cjk > maxChars) {
-        return sendJson(res, 400, {
-          error: `input is longer than the usable context size (${cjk} CJK characters > ${maxChars} tokens)`,
-        });
-      }
-      const vector = await embed(body.input);
-      return sendJson(res, 200, { vector });
-    }).catch((error) => sendJson(res, 500, { error: message(error) }));
+    return serveEmbeddingRequest(req, res, { queue: embeddingQueue, embed,
+      onUsed: () => { state.lastUsedAt = Date.now(); } });
   }
 
   return sendJson(res, 404, { error: `no route for ${req.method} ${url.pathname}` });
@@ -1152,8 +1339,21 @@ function message(error) {
 // 顺延的上限：探测 + 监听 + 失败换下一个，各 11 次。
 const MAX_PORT_TRIES = 11;
 
+// Register before the first startup await: IPC may arrive during preparation
+// or port discovery, and a parent disconnect must also run native-child cleanup.
+process.on("SIGTERM", () => void shutdown(0));
+process.on("SIGINT", () => void shutdown(0));
+
+// Windows 上没有 SIGTERM，父进程消失时靠这个兜底。
+process.on("message", (msg) => {
+  if (msg === "shutdown") void shutdown(0);
+});
+process.on("disconnect", () => void shutdown(0));
+
+let attemptPort = null;
+async function startService() {
 // join 守卫第一层（listen 之前）：区间里已经有活着的 mem-plus 服务，
-// 直接退 0，不再下载运行时、不再起 llama-server。
+// 直接退 0，不再下载推理引擎、不再起 llama-server。
 // 为什么需要：插件按 workspace 装载，一次 opencode 启动会装载 N 次、两个
 // opencode 进程就是 2N 个 client；每个 client spawn 前的扫描只有 250ms，
 // 服务还没监听时全都扫不到，于是各自 spawn 一个 server.mjs——端口顺延让
@@ -1163,41 +1363,52 @@ const MAX_PORT_TRIES = 11;
 // `--ensure` 与 `--force-prepare` 跳过：显式动作（Runtime 页「确保已安装」
 // 与网页下载按钮）不能被「已有服务」吞掉。
 if (!config.ensureOnly && !config.forcePrepare) {
-  const existing = await findMemPlusService(config.port, config.port + MAX_PORT_TRIES - 1, null);
+  const existing = await findMemPlusService(config.port, config.port + MAX_PORT_TRIES - 1, null, shutdownController.signal);
+  if (shutdownController.signal.aborted) return;
   if (existing !== null) {
     log(`join: mem-plus service already listening on ${existing}, exiting 0`);
     process.exit(0);
+    return;
   }
 }
 
-// 顺序与旧代码一致：运行时下载 + GPU 检查全部在 listen 之前完成，
+// 顺序与旧代码一致：推理引擎下载 + GPU 检查全部在 listen 之前完成，
 // 起不来就退出 1 —— 插件端看到启动失败会把抽取延后，快照照常写入。
 // 首跑下载 37 MB 慢于 client 的 startTimeoutMs(30s) 时：client 放弃本轮，
 // 本进程不退，下载完照常监听，下一轮 ready() 扫到即自愈（见文件头）。
-let runtimeDirPath;
+runtimePreparationTask = ensureRuntime(shutdownController.signal);
 try {
-  runtimeDirPath = await ensureRuntime();
+  runtimeDirPath = await runtimePreparationTask;
 } catch (error) {
+  if (shutdownController.signal.aborted) return;
+  if (config.automaticEnsure && error.code === "RUNTIME_PREPARATION_BUSY") {
+    log("automatic runtime preparation skipped: another process is preparing this family");
+    process.exit(0);
+    return;
+  }
   // 三类失败三种说法：网络下不动、校验不过、解不开。报错的作用是指出
   // 下一步 —— 说错方向比不说更糟（同旧 node-llama-cpp 缺包那条的教训）。
   const reason = error instanceof Error ? `${error.code ?? ""} ${error.message}` : String(error);
   if (/auto-prepare is off/i.test(reason)) {
-    log("运行时自动准备已关闭，且 zip 不在磁盘上：到 Runtime 页点「安装/下载」，或把自动补下开关打开。未就绪时全文检索不受影响。", error);
+    log("推理引擎自动准备已关闭，且压缩包不在磁盘上：到推理引擎页点「安装/下载」，或把自动补下开关打开。未就绪时全文检索不受影响。", error);
   } else if (/download failed|fetch failed|ENOTFOUND|ETIMEDOUT|ECONN/i.test(reason)) {
-    log("运行时下载失败：连不上 GitHub releases。修复：联网后重试；未就绪时全文检索不受影响，向量检索不可用。", error);
+    log("推理引擎下载失败：连不上 GitHub releases。修复：联网后重试；未就绪时全文检索不受影响，向量检索不可用。", error);
   } else if (/sha256 mismatch/i.test(reason)) {
-    log("运行时校验失败：下载内容与钉死的 sha256 不符，已删除。修复：重试；若反复失败，检查网络劫持或磁盘。", error);
+    log("推理引擎校验失败：下载内容与固定 sha256 不符，已删除。修复：重试；若反复失败，检查网络劫持或磁盘。", error);
   } else {
-    log("运行时准备失败", error);
+    log("推理引擎准备失败", error);
   }
   process.exit(1);
+  return;
 }
+if (shutdownController.signal.aborted) return;
 
 // --ensure（网页的安装/重新下载动作，或行内按钮）：准备完就退，不校验
 // GPU、不拉子进程、不监听——它是"取件"，不是"起服务"。
 if (config.ensureOnly) {
   log(`runtime ready (ensure mode): ${runtimeDirPath}`);
   process.exit(0);
+  return;
 }
 
 try {
@@ -1208,10 +1419,11 @@ try {
   // 直接报错退出（要 CPU 就在 Runtime 页选 cpu 变体，那是正门不是回落）。
   log("gpu backend unavailable; service will not start (discrete > integrated; switch engines on the Runtime page)", error);
   process.exit(1);
+  return;
 }
 
 // 后台拉起子进程：不阻塞 listen，模型加载期间 /embed 等 state.childReady。
-void startChild(runtimeDirPath).catch((error) => {
+childStartTask = startChild(runtimeDirPath).catch((error) => {
   log("failed to start llama-server", error);
   if (state.childFailure === null) {
     state.childFailure = error instanceof Error ? error : new Error(String(error));
@@ -1219,6 +1431,7 @@ void startChild(runtimeDirPath).catch((error) => {
     state.childReady.catch(() => {});
   }
 });
+if (shutdownController.signal.aborted) return;
 
 // 端口被占用就顺延，和 opencode-mem 的做法一致（它用 4747-4757）。
 // MAX_PORT_TRIES 声明在启动段（join 守卫要用），此处只留注释。
@@ -1232,8 +1445,14 @@ void startChild(runtimeDirPath).catch((error) => {
  * process.exit——退出前把 llama-server 子进程收掉，否则监听失败的瞬间退出
  * 会把它留成孤儿（4 GB 常驻）。
  */
-let attemptPort = null;
 tryListen(config.port);
+}
+
+void startService().catch((error) => {
+  if (shutdownController.signal.aborted) return;
+  log("failed to start inference service", error);
+  void shutdown(1);
+});
 
 function tryListen(port) {
   attemptPort = port;
@@ -1251,12 +1470,16 @@ function tryListen(port) {
     // join 守卫第二层（listen 之后复检）：两个 server.mjs 同时起、各绑一个
     // 端口时，第一层来不及拦住彼此——这时两边各查一次区间，只有持有更
     // 低端口的留下，另一个退 0，保证最终恰剩一个。
-    void findMemPlusService(config.port, config.port + MAX_PORT_TRIES - 1, port).then((other) => {
-      if (other !== null && other < port) {
-        log(`join: mem-plus service already on ${other} (lower port), exiting 0`);
-        void shutdown(0);
-      }
-    });
+    void findMemPlusService(config.port, config.port + MAX_PORT_TRIES - 1, port, shutdownController.signal)
+      .then((other) => {
+        if (other !== null && other < port) {
+          log(`join: mem-plus service already on ${other} (lower port), exiting 0`);
+          void shutdown(0);
+        }
+      })
+      .catch((error) => {
+        if (!shutdownController.signal.aborted) log("service join probe failed", error);
+      });
     log(`listening on http://127.0.0.1:${port}`);
     log(`model: embed=${config.embedPath}`);
     log(`engine: ${config.variant} (${releaseVariantString(config.variant)})`);
@@ -1284,8 +1507,9 @@ function onListenError(error) {
 
 // ---------------------------------------------------------------- 空闲回收
 
-const idleTimer = setInterval(() => {
+idleTimer = setInterval(() => {
   if (config.idleMinutes <= 0) return;
+  if (embeddingQueue.busy) return;
   const idleMs = Date.now() - state.lastUsedAt;
   if (idleMs < config.idleMinutes * 60_000) return;
   log(`idle ${Math.round(idleMs / 60000)} min, shutting down`);
@@ -1293,34 +1517,50 @@ const idleTimer = setInterval(() => {
 }, 30_000);
 idleTimer.unref();
 
-async function shutdown(code) {
-  clearInterval(idleTimer);
-  // 子进程先走：给 3 秒自行退出，超时强杀。模型在子进程里，
-  // 我们退了它不退就成孤儿（旧代码 dispose 的对应物）。
-  const child = state.child;
-  state.child = null;
-  if (child && child.exitCode === null) {
-    try {
-      child.kill();
-    } catch {}
-    await Promise.race([
-      new Promise((resolve) => child.once("exit", resolve)),
-      new Promise((resolve) => setTimeout(resolve, 3_000)),
+async function waitForNativeExit(child, exit, timeoutMs) {
+  if (state.child !== child) return true;
+  let timer;
+  try {
+    return await Promise.race([
+      exit.then(() => true),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
     ]);
-    if (child.exitCode === null) {
-      try {
-        child.kill();
-      } catch {}
-    }
-  }
-  server.close();
-  process.exit(code);
+  } finally { clearTimeout(timer); }
 }
 
-process.on("SIGTERM", () => void shutdown(0));
-process.on("SIGINT", () => void shutdown(0));
-
-// Windows 上没有 SIGTERM，父进程消失时靠这个兜底。
-process.on("message", (msg) => {
-  if (msg === "shutdown") void shutdown(0);
-});
+function shutdown(code) {
+  if (shutdownTask) return shutdownTask;
+  shutdownController.abort(new Error("inference service is stopping"));
+  clearInterval(idleTimer);
+  const task = (async () => {
+    await runtimePreparationTask?.catch(() => {});
+    await embeddingQueue.dispose();
+    await childStartTask?.catch(() => {});
+    // 子进程先走：给 3 秒自行退出，超时强杀。模型在子进程里，
+    // 我们退了它不退就成孤儿（旧代码 dispose 的对应物）。
+    const child = state.child;
+    if (child) {
+      try {
+        child.kill();
+      } catch {
+        if (state.child === child) child.kill("SIGKILL");
+      }
+      if (!await waitForNativeExit(child, state.childExit, 3_000)) {
+        child.kill("SIGKILL");
+        if (!await waitForNativeExit(child, state.childExit, 3_000)) {
+          throw new Error("llama-server did not exit after SIGKILL; retry shutdown");
+        }
+      }
+    }
+    if (server.listening) server.close();
+    process.exit(code);
+  })();
+  shutdownTask = task;
+  // Signal/IPC listeners do not await us. Keep failures visible and retryable,
+  // without an unhandled rejection terminating the relay before its child.
+  void task.catch((error) => {
+    if (shutdownTask === task) shutdownTask = null;
+    log("shutdown incomplete; child ownership retained", error);
+  });
+  return task;
+}

@@ -36,9 +36,6 @@ export function buildBoundedSummaryPrompt(
   // truncating conversation data; a long turn must never truncate its instructions.
   const outputContract = `\n\n${CAPTURE_SUMMARY_ANALYSIS_SUFFIX}
 
-OUTPUT CONTRACT:
-Return exactly one JSON object with "summary", "type", and "tags", without a code fence or surrounding prose.
-Put the Markdown Request/Outcome sections inside the "summary" string, not outside the JSON object.
 Use a technical memory type (feature, bug-fix, refactor, analysis, configuration, discussion, other), or "skip".
 For type="skip", return {"summary":"","type":"skip","tags":[]}.
 JSON Schema:

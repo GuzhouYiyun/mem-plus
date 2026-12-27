@@ -16,14 +16,21 @@
 //     started on demand and reaped on idle if you do not;
 //   - when something goes wrong you can curl it instead of reading plugin internals.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { request as httpRequest } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ModelConfig, RuntimeVariant, ServiceConfig } from "./config.js";
 import { readRuntimeSpawnFlags, serverEntryPath } from "./config.js";
 import { isBatteryPaused } from "./power.js";
 
 export type ClientLog = (message: string, detail?: unknown) => void;
+
+export type EmbedRequestOptions = {
+  /** Automatic writes must not start inference if a warm-service probe races exit. */
+  autostart?: boolean;
+  /** Query work takes precedence over derived index maintenance at the relay. */
+  priority?: "query" | "index" | "background";
+};
 
 export type ServiceHealth = {
   ok: boolean;
@@ -71,8 +78,10 @@ export type MemPlusService = {
    * the embed request it started. On this hardware an embed takes seconds, so
    * that is the difference between an interrupt and a visible stall.
    */
-  embed(input: string, signal?: AbortSignal): Promise<readonly number[]>;
+  embed(input: string, signal?: AbortSignal, options?: EmbedRequestOptions): Promise<readonly number[]>;
   /** Stops the service, but only if this plugin was the one that started it. */
+  stop(): Promise<void>;
+  /** Permanently disposes this client and stops any child it owns. */
   dispose(): Promise<void>;
 };
 
@@ -108,6 +117,7 @@ export function postJson(
       (res) => {
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("error", reject);
         res.on("end", () => {
           const text = Buffer.concat(chunks).toString("utf8");
           try {
@@ -118,9 +128,12 @@ export function postJson(
         });
       },
     );
-    req.setTimeout(timeoutMs, () => {
+    // Socket inactivity is not a request deadline: a partial response can keep
+    // resetting it forever. Bound the full exchange, including response bytes.
+    const deadline = setTimeout(() => {
       req.destroy(new Error(`request timed out after ${timeoutMs} ms`));
-    });
+    }, timeoutMs);
+    req.once("close", () => clearTimeout(deadline));
     req.on("error", reject);
     // Aborting must also unhook, or a later abort on an already-settled request
     // would try to touch a destroyed socket and surface as an unhandled error.
@@ -140,8 +153,9 @@ export function postJson(
   });
 }
 
-function getJson(url: string, timeoutMs: number): Promise<ServiceHealth | null> {
-  return new Promise((resolve) => {
+function getJson(url: string, timeoutMs: number, signal?: AbortSignal): Promise<ServiceHealth | null> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return; }
     const target = new URL(url);
     const req = httpRequest(
       {
@@ -153,6 +167,7 @@ function getJson(url: string, timeoutMs: number): Promise<ServiceHealth | null> 
       (res) => {
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("error", () => resolve(null));
         res.on("end", () => {
           try {
             resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")) as ServiceHealth);
@@ -162,7 +177,13 @@ function getJson(url: string, timeoutMs: number): Promise<ServiceHealth | null> 
         });
       },
     );
-    req.setTimeout(timeoutMs, () => req.destroy());
+    const deadline = setTimeout(() => req.destroy(), timeoutMs);
+    const onAbort = (): void => { reject(signal?.reason); req.destroy(); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    req.once("close", () => {
+      clearTimeout(deadline);
+      signal?.removeEventListener("abort", onAbort);
+    });
     req.on("error", () => resolve(null));
     req.end();
   });
@@ -190,16 +211,22 @@ async function findRunningService(
   config: ServiceConfig,
   rangeSize: number,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<{ url: string; health: ServiceHealth } | null> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     for (let offset = 0; offset < rangeSize; offset++) {
+      signal?.throwIfAborted();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return null;
       const url = `http://${config.host}:${config.port + offset}`;
-      const health = await getJson(`${url}/health`, 1_500);
+      const health = await getJson(`${url}/health`, Math.min(1_500, remaining), signal);
+      signal?.throwIfAborted();
       if (health?.ok && health.service === "mem-plus") return { url, health };
     }
-    if (Date.now() >= deadline) return null;
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return null;
+    await delay(Math.min(100, remaining), undefined, { signal });
   }
 }
 
@@ -215,13 +242,34 @@ async function findRunningService(
  */
 export function probeService(
   config: ServiceConfig,
+  signal?: AbortSignal,
 ): Promise<{ url: string; health: ServiceHealth } | null> {
   if (config.url) {
-    return getJson(`${config.url}/health`, 1_500).then((health) =>
+    return getJson(`${config.url}/health`, 1_500, signal).then((health) =>
       health?.ok && health.service === "mem-plus" ? { url: config.url as string, health } : null,
     );
   }
-  return findRunningService(config, PORT_SCAN_RANGE, 400);
+  return findRunningService(config, PORT_SCAN_RANGE, 400, signal);
+}
+
+/** Cancel one caller's wait without cancelling another caller's connection. */
+function waitForConnection<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return pending;
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      signal.removeEventListener("abort", onAbort);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    void pending.then((value) => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    }, (error) => {
+      signal.removeEventListener("abort", onAbort);
+      reject(error);
+    });
+  });
 }
 
 /**
@@ -241,6 +289,9 @@ function relayServiceLine(log: ClientLog, line: string): void {
 
 /** Ports the server may occupy: the base plus its forward-walk allowance. */
 const PORT_SCAN_RANGE = 11;
+// server.mjs may spend up to 3 s before it force-kills llama-server and
+// another 3 s observing exit. Parent grace must cover that child cleanup.
+const OWNED_CHILD_GRACE_MS = 7_000;
 
 /** node 二进制：opencode 下 process.execPath 是本体，不是 node。 */
 function nodeBin(): string {
@@ -277,15 +328,53 @@ export function createServiceClient(
 ): MemPlusService {
   let resolvedUrl: string | null = service.url ?? null;
   let lastHealth: ServiceHealth | null = null;
-  let child: ChildProcess | null = null;
+  type OwnedChild = {
+    process: ChildProcess;
+    exited: boolean;
+    settled: Promise<void>;
+    failure: AbortController;
+  };
+  let child: OwnedChild | null = null;
   /** 最近一次 spawn 请求的变体；只在 child 还活着时由 `spawnedVariant` 报出。 */
   let spawned: RuntimeVariant | undefined;
   /** Serialises discovery so concurrent sweeps don't both spawn a server. */
-  let connecting: Promise<{ url: string; health: ServiceHealth }> | null = null;
+  let connecting: {
+    promise: Promise<{ url: string; health: ServiceHealth }>;
+    controller: AbortController;
+    waiters: number;
+  } | null = null;
+  let disposed = false;
+  let stopping = false;
+  let lifecycleController = new AbortController();
+  let stopTask: Promise<void> | null = null;
+  const activeLifecycleWork = new Set<Promise<unknown>>();
 
-  async function connect(opts?: { forcePrepare?: boolean }): Promise<{ url: string; health: ServiceHealth }> {
+  function trackLifecycleWork<T>(
+    run: (signal: AbortSignal) => Promise<T>,
+    callerSignal?: AbortSignal,
+  ): Promise<T> {
+    if (disposed) return Promise.reject(new Error("service client is disposed"));
+    if (stopping) return Promise.reject(new Error("service client is stopping"));
+    const lifetime = lifecycleController.signal;
+    const signals = callerSignal ? [lifetime, callerSignal] : [lifetime];
+    const signal = AbortSignal.any(signals);
+    const work = Promise.resolve().then(() => {
+      if (disposed) throw new Error("service client is disposed");
+      if (stopping) throw new Error("service client is stopping");
+      signal.throwIfAborted();
+      return run(signal);
+    });
+    let tracked: Promise<T>;
+    tracked = work.finally(() => activeLifecycleWork.delete(tracked));
+    activeLifecycleWork.add(tracked);
+    return tracked;
+  }
+
+  async function connect(opts: { forcePrepare?: boolean } | undefined, signal: AbortSignal): Promise<{ url: string; health: ServiceHealth }> {
+    signal.throwIfAborted();
     if (resolvedUrl) {
-      const health = await getJson(`${resolvedUrl}/health`, 2_000);
+      const health = await getJson(`${resolvedUrl}/health`, 2_000, signal);
+      signal.throwIfAborted();
       if (health?.ok) {
         lastHealth = health;
         return { url: resolvedUrl, health };
@@ -306,7 +395,8 @@ export function createServiceClient(
 
     // Short deadline: this runs before the autostart decision, so a generous
     // wait here would delay every capture on a machine with no service running.
-    const running = await findRunningService(service, PORT_SCAN_RANGE, 250);
+    const running = await findRunningService(service, PORT_SCAN_RANGE, 250, signal);
+    signal.throwIfAborted();
     if (running) {
       resolvedUrl = running.url;
       lastHealth = running.health;
@@ -330,6 +420,7 @@ export function createServiceClient(
         "autostart paused on battery (service.pauseOnBattery): plug in, or turn the setting off",
       );
     }
+    signal.throwIfAborted();
 
     const entry = serverEntryPath();
     if (!existsSync(entry)) {
@@ -345,60 +436,90 @@ export function createServiceClient(
       ...(spawnFlags.autoDeleteRuntime ? [] : ["--no-auto-delete"]),
       ...(opts?.forcePrepare ? ["--force-prepare"] : []),
     ];
-    log(
-      `starting service: node ${entry} --port ${service.port} --variant ${spawnFlags.runtimeVariant}` +
-        (extraArgs.length > 0 ? ` ${extraArgs.join(" ")}` : ""),
-    );
-    child = spawn(
-      nodeBin(),
-      [
-        ...nodeSystemCaArgs(),
-        entry,
-        "--port", String(service.port),
-        "--idle-minutes", String(service.idleMinutes),
-        "--gpu", models.gpu,
-        // 引擎变体随 spawn 传（活读值，见上；真身记进 spawnedVariant，
-        // Runtime 页的生效判定按它）。
-        "--variant", spawnFlags.runtimeVariant,
-        ...extraArgs,
-        // Embedding only: the content model was removed with local generation, so the
-        // service is started for the vector slot and nothing else.
-        "--embed", models.embedModelPath,
-        ...(models.threads > 0 ? ["--threads", String(models.threads)] : []),
-        ...(models.gpuLayers !== "auto" ? ["--gpu-layers", String(models.gpuLayers)] : []),
-        ...(models.vramPadding !== null ? ["--vram-padding", String(models.vramPadding)] : []),
-        "--log-level", models.logLevel,
-      ],
-      {
-        // Own process group: when OpenCode exits we can take the server with it
-        // rather than orphaning a 4 GB process on the user's machine.
-        detached: false,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    );
-    // spawn 返回后才记真身：同步抛错时 child 与 spawned 都不会换人，
-    // 「生效引擎」不会指向一次没起来的 spawn。
-    spawned = spawnFlags.runtimeVariant;
+    // A readiness timeout does not end runtime preparation. Keep its exact
+    // process owner and wait again rather than spawning an untracked sibling.
+    if (!child) {
+      log(
+        `starting service: node ${entry} --port ${service.port} --variant ${spawnFlags.runtimeVariant}` +
+          (extraArgs.length > 0 ? ` ${extraArgs.join(" ")}` : ""),
+      );
+      const proc = spawn(
+        nodeBin(),
+        [
+          ...nodeSystemCaArgs(),
+          entry,
+          "--port", String(service.port),
+          "--idle-minutes", String(service.idleMinutes),
+          "--gpu", models.gpu,
+          // 引擎变体随 spawn 传（活读值，见上；真身记进 spawnedVariant，
+          // Runtime 页的生效判定按它）。
+          "--variant", spawnFlags.runtimeVariant,
+          ...extraArgs,
+          // Embedding only: the content model was removed with local generation, so the
+          // service is started for the vector slot and nothing else.
+          "--embed", models.embedModelPath,
+          ...(models.threads > 0 ? ["--threads", String(models.threads)] : []),
+          ...(models.gpuLayers !== "auto" ? ["--gpu-layers", String(models.gpuLayers)] : []),
+          ...(models.vramPadding !== null ? ["--vram-padding", String(models.vramPadding)] : []),
+          "--log-level", models.logLevel,
+        ],
+        {
+          // Own process group: when OpenCode exits we can take the server with it
+          // rather than orphaning a 4 GB process on the user's machine.
+          detached: false,
+          // Windows kill() terminates the relay before its signal handlers run.
+          // IPC lets the relay release llama-server through its shutdown handler.
+          stdio: ["ignore", "pipe", "pipe", "ipc"],
+          windowsHide: true,
+        },
+      );
+      // spawn 返回后才记真身：同步抛错时 child 与 spawned 都不会换人，
+      // 「生效引擎」不会指向一次没起来的 spawn。
+      let resolveExit!: () => void;
+      const owner: OwnedChild = {
+        process: proc, exited: false, failure: new AbortController(),
+        settled: new Promise<void>(resolve => { resolveExit = resolve; }),
+      };
+      child = owner;
+      spawned = spawnFlags.runtimeVariant;
+      const releaseOwner = (): void => {
+        if (owner.exited) return;
+        owner.exited = true;
+        if (child === owner) { child = null; spawned = undefined; }
+        resolveExit();
+      };
 
-    child.stdout?.on("data", (chunk: Buffer) => {
-      for (const line of chunk.toString("utf8").split(/\r?\n/)) {
-        relayServiceLine(log, line);
-      }
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      for (const line of chunk.toString("utf8").split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (trimmed.length === 0 || NOISE.test(trimmed)) continue;
-        log("service stderr", trimmed.slice(0, 300));
-      }
-    });
-    child.on("exit", (code) => {
-      child = null;
-      log(`service exited (code ${code})`);
-    });
+      proc.stdout?.on("data", (chunk: Buffer) => {
+        for (const line of chunk.toString("utf8").split(/\r?\n/)) {
+          relayServiceLine(log, line);
+        }
+      });
+      proc.stderr?.on("data", (chunk: Buffer) => {
+        for (const line of chunk.toString("utf8").split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed.length === 0 || NOISE.test(trimmed)) continue;
+          log("service stderr", trimmed.slice(0, 300));
+        }
+      });
+      proc.on("error", (error) => {
+        log("service process error", error);
+        owner.failure.abort(error);
+        // A failed spawn has no PID and may never emit exit. Errors from send or
+        // kill on a live child must not release its still-valid process ownership.
+        if (proc.pid === undefined) releaseOwner();
+      });
+      proc.once("exit", (code, signal) => {
+        releaseOwner();
+        // Exit 0 can mean the relay joined another instance; discovery may continue.
+        if (code !== 0) owner.failure.abort(new Error(`service exited (code ${code}, signal ${signal})`));
+        log(`service exited (code ${code})`);
+      });
+    }
 
-    const started = await findRunningService(service, PORT_SCAN_RANGE, service.startTimeoutMs);
+    const owner = child;
+    const readySignal = owner ? AbortSignal.any([signal, owner.failure.signal]) : signal;
+    const started = await findRunningService(service, PORT_SCAN_RANGE, service.startTimeoutMs, readySignal);
+    signal.throwIfAborted();
     if (!started) {
       throw new Error(
         `service did not become healthy on ${service.host}:${service.port}-${service.port + PORT_SCAN_RANGE - 1} within ${Math.round(service.startTimeoutMs / 1000)}s`,
@@ -409,24 +530,61 @@ export function createServiceClient(
     return started;
   }
 
-  function ensureConnected(opts?: { forcePrepare?: boolean }): Promise<{ url: string; health: ServiceHealth }> {
-    connecting ??= connect(opts);
+  async function waitForChildExit(owner: OwnedChild, timeoutMs: number): Promise<boolean> {
+    if (owner.exited) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        owner.settled.then(() => true),
+        new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+      ]);
+    } finally { clearTimeout(timer); }
+  }
+
+  async function stopChild(owner: OwnedChild): Promise<void> {
+    if (owner.exited) return;
+    const proc = owner.process;
+    try {
+      if (proc.connected) proc.send("shutdown");
+      else proc.kill();
+    } catch {
+      // A failed graceful send still needs an observed termination of this child.
+      if (!owner.exited) proc.kill("SIGKILL");
+    }
+    // The exit listener belongs to the owner before any signal can be sent,
+    // including a synchronous exit. A sent signal never counts as settlement.
+    if (await waitForChildExit(owner, OWNED_CHILD_GRACE_MS)) return;
+    proc.kill("SIGKILL");
+    if (!await waitForChildExit(owner, 3_000)) {
+      throw new Error("service process did not exit after SIGKILL; retry stop before restarting");
+    }
+  }
+
+  function ensureConnected(opts?: { forcePrepare?: boolean }, signal?: AbortSignal): Promise<{ url: string; health: ServiceHealth }> {
+    signal?.throwIfAborted();
+    if (disposed) return Promise.reject(new Error("service client is disposed"));
+    if (stopping) return Promise.reject(new Error("service client is stopping"));
+    if (!connecting) {
+      const controller = new AbortController();
+      const attempt = { promise: connect(opts, controller.signal), controller, waiters: 0 };
+      connecting = attempt;
+      const clear = (): void => { if (connecting === attempt) connecting = null; };
+      void attempt.promise.then(clear, clear);
+    }
     // Cleared on settle rather than in a finally, so a rejected attempt does not
     // leave an unhandled rejection behind and the next sweep may retry.
     const current = connecting;
-    const clear = () => {
-      if (connecting === current) connecting = null;
-    };
-    return current.then(
-      (value) => {
-        clear();
-        return value;
-      },
-      (error) => {
-        clear();
-        throw error;
-      },
-    );
+    current.waiters++;
+    return waitForConnection(current.promise, signal).finally(() => {
+      current.waiters--;
+      // Discovery has shared ownership. Only the final departing caller may
+      // stop it; the signal check before spawn prevents a cancelled sole query
+      // from starting inference later. A ready() caller also owns its wait.
+      if (current.waiters === 0 && connecting === current) {
+        connecting = null;
+        current.controller.abort();
+      }
+    });
   }
 
   async function call(
@@ -434,13 +592,60 @@ export function createServiceClient(
     body: unknown,
     timeoutMs: number,
     signal?: AbortSignal,
+    options?: EmbedRequestOptions,
   ): Promise<unknown> {
-    const { url } = await ensureConnected();
-    const response = await postJson(`${url}${path}`, body, timeoutMs, signal);
-    if (response.status < 200 || response.status >= 300) {
-      throw new Error(`${path} failed (${response.status}): ${describeError(response.json)}`);
-    }
-    return response.json;
+    return trackLifecycleWork(async requestSignal => {
+      requestSignal.throwIfAborted();
+      if (disposed) throw new Error("service client is disposed");
+      if (stopping) throw new Error("service client is stopping");
+      const connected = options?.autostart === false
+        ? await probeService(service, requestSignal)
+        : await ensureConnected(undefined, requestSignal);
+      requestSignal.throwIfAborted();
+      if (!connected || (options?.autostart === false && connected.health.loaded?.embed !== true)) {
+        throw new Error("automatic embedding postponed: inference model is not loaded");
+      }
+      const { url } = connected;
+      const response = await postJson(`${url}${path}`, body, timeoutMs, requestSignal);
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error(`${path} failed (${response.status}): ${describeError(response.json)}`);
+      }
+      return response.json;
+    }, signal);
+  }
+
+  function stopService(): Promise<void> {
+    if (stopTask) return stopTask;
+    if (disposed && activeLifecycleWork.size === 0 && !connecting && !child) return Promise.resolve();
+    stopping = true;
+    const task = (async () => {
+      lifecycleController.abort(new Error("service client stopped"));
+      const pending = connecting;
+      connecting = null;
+      pending?.controller.abort(new Error("service client stopped"));
+      await pending?.promise.catch(() => {});
+      await Promise.allSettled([...activeLifecycleWork]);
+      // A service the user started themselves is theirs to stop; only reclaim
+      // what this plugin spawned.
+      if (child) {
+        await stopChild(child);
+      }
+      // A discovered child may have occupied a forward port. Do not reuse its
+      // dead URL during a later Runtime-page restart.
+      if (!service.url) resolvedUrl = null;
+      lastHealth = null;
+      spawned = undefined;
+    })().finally(() => {
+      if (stopTask === task) stopTask = null;
+      // Failed termination keeps admission closed and retains the owned child.
+      // Only a successful stop or a later explicit retry can reopen the client.
+      if (!child) {
+        stopping = false;
+        if (!disposed) lifecycleController = new AbortController();
+      }
+    });
+    stopTask = task;
+    return task;
   }
 
   return {
@@ -458,7 +663,7 @@ export function createServiceClient(
 
     ready: async (opts) => {
       try {
-        await ensureConnected(opts);
+        await trackLifecycleWork(signal => ensureConnected(opts, signal));
         return true;
       } catch (error) {
         log(`service not ready: ${describeError(error)}`);
@@ -470,27 +675,18 @@ export function createServiceClient(
     // content model: generation runs on the user's own OpenCode model through
     // `plugin/src/llm.ts`, so the only thing left to reach over HTTP for is a vector.
 
-    embed: (input, signal) =>
-      call("/embed", { input }, 60_000, signal).then((json) => {
+    embed: (input, signal, options) =>
+      call("/embed", { input, priority: options?.priority ?? "query" }, 60_000, signal, options).then((json) => {
         const vector = (json as { vector?: unknown }).vector;
         if (!Array.isArray(vector)) throw new Error("/embed returned no vector");
         return vector as number[];
       }),
 
+    stop: stopService,
+
     dispose: async () => {
-      // A service the user started themselves is theirs to stop; only reclaim
-      // what this plugin spawned.
-      if (!child) return;
-      const proc = child;
-      child = null;
-      try {
-        if (proc.connected) proc.send("shutdown");
-        else proc.kill();
-        await Promise.race([once(proc, "exit"), new Promise((r) => setTimeout(r, 3_000))]);
-        if (proc.exitCode === null) proc.kill();
-      } catch {
-        proc.kill();
-      }
+      disposed = true;
+      await stopService();
     },
   };
 }

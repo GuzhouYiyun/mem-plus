@@ -6,12 +6,22 @@ export type Theme = "dark" | "light";
 // key is not migrated -- dark is the default and `index.html` ships `class="dark"`,
 // so the worst a returning visitor gets is one visit in the wrong theme.
 const STORAGE_KEY = "mem-plus-theme";
+const system = typeof window !== "undefined" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+
+function readOverride(): Theme | null {
+  try {
+    const stored = localStorage.getItem(STORAGE_KEY);
+    return stored === "light" || stored === "dark" ? stored : null;
+  } catch {
+    return null;
+  }
+}
+
+// Existing explicit choices survive upgrades. New visitors follow the system.
+let override = readOverride();
 
 function readTheme(): Theme {
-  if (typeof window === "undefined") return "dark";
-  const stored = localStorage.getItem(STORAGE_KEY);
-  if (stored === "light" || stored === "dark") return stored;
-  return "dark";
+  return override ?? (system?.matches ? "dark" : "light");
 }
 
 let currentTheme: Theme = readTheme();
@@ -25,7 +35,8 @@ function applyTheme(theme: Theme) {
   currentTheme = theme;
   if (typeof document !== "undefined") {
     document.documentElement.classList.toggle("dark", theme === "dark");
-    localStorage.setItem(STORAGE_KEY, theme);
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+    if (meta) meta.content = override ?? "light dark";
   }
   emit();
 }
@@ -50,6 +61,13 @@ export function getTheme(): Theme {
 }
 
 export function setTheme(theme: Theme) {
+  override = theme === (system?.matches ? "dark" : "light") ? null : theme;
+  try {
+    if (override) localStorage.setItem(STORAGE_KEY, override);
+    else localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Storage can be disabled. Keep the choice for this tab.
+  }
   applyTheme(theme);
 }
 
@@ -61,6 +79,13 @@ export function toggleTheme(): Theme {
 
 export function initTheme(): void {
   applyTheme(readTheme());
+  system?.addEventListener("change", () => { if (!override) applyTheme(readTheme()); });
+  window.addEventListener("storage", event => {
+    if (event.key === STORAGE_KEY || event.key === null) {
+      override = readOverride();
+      applyTheme(readTheme());
+    }
+  });
 }
 
 export function useTheme(): Theme {

@@ -69,7 +69,7 @@ import {
   ACTIVE_MEMORY_CONTEXT_HEADER,
   ACTIVE_MEMORY_OPEN_TAG,
 } from "../../extensions/active-memory/types.js";
-import { stripMemoryAnnotationCarriers } from "../../packages/memory-host-sdk/src/host/curated-annotations.js";
+import { automaticExcerpt } from "./curated-context.js";
 import { truncateUtf16Safe } from "../../packages/normalization-core/src/utf16-slice.js";
 
 const TRIGGER_CANDIDATE_LIMIT = 24;
@@ -202,7 +202,7 @@ export function selectStrongTriggerMatches(
 ): TriggerRecallMatch[] {
   const scoreTriggerMatch = prepareTriggerScorer(message);
   return entries
-    .filter((entry) => isPromotedTrustedMemoryEntry(entry, activeProjectKeys))
+    .filter((entry) => isPromotedTrustedMemoryEntry(entry, activeProjectKeys) && automaticExcerpt(entry))
     .map((entry) => Object.assign({}, entry, { matchScore: scoreTriggerMatch(entry) }))
     .filter((entry) => entry.matchScore >= STRONG_TRIGGER_MATCH_SCORE)
     .toSorted(
@@ -244,7 +244,7 @@ export function buildTriggerRecallContext(matches: TriggerRecallMatch[]): string
   const summary = matches
     .map(
       (entry) =>
-        `- ${stripMemoryAnnotationCarriers(entry.snippet).trim()} (Source: ${entry.citation ?? entry.path})`,
+        `- ${automaticExcerpt(entry)} (Source: ${entry.citation ?? entry.path})`,
     )
     .join("\n");
   return buildPromptPrefix(truncateUtf16Safe(summary, MAX_TRIGGER_CONTEXT_CHARS));
@@ -291,6 +291,8 @@ export type TriggerRecallResult = {
  * trigger candidates.
  */
 export async function resolveTriggerRecall(params: {
+  preferences?: import("./semantic-preference-scope.js").PreferenceAdmission;
+  workspaceDir?: string;
   db: import("node:sqlite").DatabaseSync;
   message: string;
   filters?: SearchFilters;
@@ -301,6 +303,7 @@ export async function resolveTriggerRecall(params: {
 }): Promise<TriggerRecallResult> {
   params.signal?.throwIfAborted();
   const activeProjectKeys = params.activeProjectKeys ?? [];
+  const curatedScope = { keys: activeProjectKeys, workspaceDir: params.workspaceDir, automatic: true, preferences: params.preferences };
   // Lane one stays local and deterministic; do not embed the query. This is
   // upstream's `lexicalOnly: true`, which is what `searchText` already is.
   const candidates = await waitForTriggerLookup(
@@ -308,7 +311,7 @@ export async function resolveTriggerRecall(params: {
       const retrieved = searchText({
         db: params.db,
         query: params.message,
-        filters: params.filters ?? {},
+        filters: { ...params.filters, currentProjectOnly: true, curatedScope },
         limit: TRIGGER_CANDIDATE_LIMIT,
         currentProject: params.currentProject,
         onError: params.onError,
@@ -317,6 +320,7 @@ export async function resolveTriggerRecall(params: {
       // own default of 512 is what upstream runs.
       const triggerCandidates = listTriggerCandidates({
         db: params.db,
+        curatedScope,
         onError: params.onError,
       });
       // Upstream's dedupe, verbatim from `active-memory/trigger-recall.ts:323-330`:

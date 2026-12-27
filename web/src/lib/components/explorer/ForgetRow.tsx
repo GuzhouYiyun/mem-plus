@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { AlertTriangle, Eraser } from "lucide-react";
+import { useId, useState } from "react";
+import { Eraser } from "lucide-react";
 import { toast } from "sonner";
 import { fetchAPI } from "$lib/api";
 import { Button } from "$lib/components/ui/button";
@@ -31,6 +31,10 @@ type ForgetReport = {
     memoryFiles?: number;
     memoryEntries?: number;
     memoryLines?: number;
+    shortTermEntries?: number;
+    backups?: number;
+    capturePrompts?: number;
+    indexChunks?: number;
     originRows?: number;
     tombstones?: number;
   };
@@ -48,6 +52,12 @@ function describe(t: (key: string, vars?: Record<string, string>) => string, r: 
       keys: n(r.entryKeys?.length),
     })
   );
+  lines.push(t(r.dryRun ? "forget-preview-copies" : "forget-applied-copies", {
+    shortTerm: n(a.shortTermEntries),
+    backups: n(a.backups),
+    captures: n(a.capturePrompts),
+    chunks: n(a.indexChunks),
+  }));
   const untargetable = r.untargetableEntryKeys?.length ?? 0;
   if (untargetable > 0) lines.push(t("forget-untargetable", { count: n(untargetable) }));
   const mixed = r.mixedLineageEntryKeys?.length ?? 0;
@@ -56,22 +66,26 @@ function describe(t: (key: string, vars?: Record<string, string>) => string, r: 
   return lines.join("\n");
 }
 
-export function ForgetRow() {
+export function ForgetRow({ onComplete }: { onComplete: () => void }) {
   const { t } = useI18n();
+  const sessionId = useId();
   const [session, setSession] = useState("");
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [previewed, setPreviewed] = useState(false);
 
   const sessions = session
-    .split(/[\s,]+/u)
+    .split(/[\s,，]+/u)
     .map((value) => value.trim())
     .filter(Boolean);
 
   async function call(dryRun: boolean) {
+    if (busy || sessions.length === 0 || (!dryRun && !previewed)) return;
     setBusy(true);
     setError(null);
-    if (!dryRun) setPreview(null);
+    setPreview(null);
+    setPreviewed(false);
     try {
       const result = await fetchAPI<ForgetReport>("/api/forget", {
         method: "POST",
@@ -80,8 +94,16 @@ export function ForgetRow() {
       });
       if (result.success && result.data) {
         setPreview(describe(t, result.data));
-        if (!dryRun) {
+        const refusals = result.data.refusals?.length ?? 0;
+        if (refusals > 0) {
+          const message = t("forget-incomplete", { count: String(refusals) });
+          setError(message);
+          toast.error(t("forget-incomplete-title"), { description: message });
+        } else if (dryRun) {
+          setPreviewed(true);
+        } else {
           setSession("");
+          onComplete();
           toast.success(t("forget-done-title"));
         }
       } else {
@@ -97,46 +119,50 @@ export function ForgetRow() {
   const canRun = sessions.length > 0 && !busy;
 
   return (
-    <div className="grid gap-1.5 sm:grid-cols-[minmax(0,15rem)_minmax(0,1fr)] sm:items-start sm:gap-4">
+    <div className="grid gap-2">
       <div className="min-w-0 space-y-0.5">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-sm font-medium">{t("forget-label")}</span>
+          <label htmlFor={sessionId} className="text-sm font-medium">{t("forget-label")}</label>
         </div>
-        <p className="truncate font-mono text-xs text-muted-foreground/70">POST /api/forget</p>
       </div>
 
       <div className="min-w-0 space-y-1.5">
-        <p className="text-sm text-muted-foreground">{t("forget-help")}</p>
+        <p id={`${sessionId}-help`} className="text-sm text-muted-foreground">{t("forget-help")}</p>
         <Input
+          id={sessionId}
+          name="sessionIds"
+          aria-describedby={`${sessionId}-help`}
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
           value={session}
-          onChange={(event) => setSession(event.target.value)}
+          onChange={(event) => {
+            setSession(event.target.value);
+            setPreviewed(false);
+            setPreview(null);
+            setError(null);
+          }}
           placeholder={t("forget-session-placeholder")}
           disabled={busy}
         />
 
         <div className="flex flex-wrap gap-2">
-          <Button size="sm" disabled={!canRun} onClick={() => void call(true)}>
+          <Button type="button" size="sm" disabled={!canRun} onClick={() => void call(true)}>
             {t("forget-preview")}
           </Button>
           {/* Kept enabled after a preview so the numbers can be read before the
               irreversible step, which is the whole reason the preview exists. */}
           <Button
+            type="button"
             size="sm"
             variant="destructive"
-            disabled={!canRun}
+            disabled={!canRun || !previewed}
             onClick={() => void call(false)}
           >
-            <Eraser className="me-1.5 inline size-3" />
+            <Eraser aria-hidden="true" className="me-1.5 inline size-3" />
             {t("forget-execute")}
           </Button>
         </div>
-
-        {sessions.length === 0 && !busy ? (
-          <p className="flex items-start gap-1.5 text-sm text-muted-foreground">
-            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-            {t("forget-needs-session")}
-          </p>
-        ) : null}
 
         {error ? (
           <p className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-sm">
@@ -145,7 +171,7 @@ export function ForgetRow() {
         ) : null}
 
         {preview ? (
-          <pre className="overflow-x-auto rounded-lg border border-border bg-muted/40 p-2.5 text-sm whitespace-pre-wrap">
+          <pre role="status" className="overflow-x-auto rounded-lg border border-border bg-muted/40 p-2.5 text-sm whitespace-pre-wrap">
             {preview}
           </pre>
         ) : null}

@@ -1,59 +1,35 @@
-// The `context` hook: inject bootstrap files into the session system prompt --
-// the same mechanism openclaw uses for its embedded agents.
-//
-// Extracted from `index.ts` (structure pass, 2026-11-17); body moved verbatim.
-// No binding renames: everything the hook reads arrives as a constructor param,
-// and the two pieces of setup-local state (`instructionFileNames`,
-// `warnedMissingSessionID`) move into the factory closure -- one factory per
-// workspace, so "once per process" keeps its meaning.
-//
-// Why one file: the file list, the home MEMORY.md provenance gate and the
-// missing-session-id warning are one injection path; splitting them would
-// restate `workspaceDir` and `log` per piece.
+// OpenCode owns AGENTS.md. The plugin appends workspace context and scoped home memory.
 
 import path from "node:path";
 import {
-  activeProjectKeys,
   filterProjectScopedCuratedContext,
-  prepareActiveProjectKey,
+  resolveProjectKey,
 } from "./project-key.js";
 import {
-  BOOTSTRAP_FILENAMES,
   buildProjectContextSection,
   fitCuratedToBudget,
   isHomeMemoryInjectionAllowed,
   loadBootstrapContextFiles,
   readContextFile,
+  remainingContextBudget,
 } from "./bootstrap-context.js";
 import { memoryHomeDir } from "./paths.js";
+import { renderCuratedContext } from "./curated-context.js";
+import { classifyLegacyPreferences, filterLegacyPreferences } from "./semantic-preference-scope.js";
+import type { HostedModelRef } from "./model/config.js";
+import { scrubForgottenMemoryContent } from "../../extensions/memory-core/src/memory-forget-guards.js";
 import type { PluginContext } from "./opencode.js";
 
 export type ContextHooksParams = {
   readonly ctx: PluginContext;
   readonly workspaceDir: string;
   readonly log: (message: string, detail?: unknown) => void;
+  readonly model?: HostedModelRef;
 };
 
 export async function createContextHooks(params: ContextHooksParams): Promise<void> {
   const { ctx, workspaceDir, log } = params;
-  // Inject bootstrap files into the session system prompt -- the same mechanism
-  // openclaw uses for its embedded agents. Reads go through upstream's identity
-  // cache (`readContextFile`): an edit between turns is picked up on the next
-  // model request, while an unchanged file costs a stat instead of a re-read.
-  //
-  // The five instruction files are the user's own and stay in the project;
-  // MEMORY.md is openclaw's home file, so it is read from the memory home and
-  // appended last (canonical order). It only exists once dreaming has
-  // promoted something into it, so absence is the normal state and is not a
-  // `[MISSING]` worth showing the model.
-  //
-  // Its entries are filtered by this session's active repository keys before they
-  // reach the prompt. Without a session id there is no way to know what is in scope,
-  // so nothing is injected -- see `filterProjectScopedCuratedContext`.
   const DEFAULT_MEMORY_FILENAME = "MEMORY.md";
-  const instructionFileNames = BOOTSTRAP_FILENAMES.filter(
-    (name) => name !== DEFAULT_MEMORY_FILENAME,
-  );
   // One-shot, not per request: see the branch in the hook below. The `context` hook
   // fires on every model request, and a missing session id is a property of how the
   // host wired the hook rather than of any one turn.
@@ -62,7 +38,7 @@ export async function createContextHooks(params: ContextHooksParams): Promise<vo
   await ctx.session.hook("context", async (event) => {
     const sessionID = (event as { sessionID?: string }).sessionID;
     try {
-      const files = await loadBootstrapContextFiles(workspaceDir, instructionFileNames, log);
+      const files = await loadBootstrapContextFiles(workspaceDir, log);
       const homeMemoryPath = path.join(memoryHomeDir(), DEFAULT_MEMORY_FILENAME);
       if (typeof sessionID === "string" && sessionID.length > 0) {
         // Upstream's `filterProjectScopedCuratedContextFiles`, applied to the file
@@ -73,7 +49,7 @@ export async function createContextHooks(params: ContextHooksParams): Promise<vo
         // This is the seam the cross-session leak actually crossed. Dropping this
         // filter is what let a curated entry written while working in one repository
         // sit verbatim in the system prompt of a session working in another.
-        await prepareActiveProjectKey(sessionID, workspaceDir);
+        const projectKey = await resolveProjectKey(workspaceDir);
         try {
           // Through upstream's identity cache (`readContextFile`): a stat per model
           // request, a read only when the file actually changed.
@@ -93,25 +69,46 @@ export async function createContextHooks(params: ContextHooksParams): Promise<vo
           // silently cut mid-entry. The whole file used to ride into the prompt
           // unfiltered here; now it is fitted the same block-safe way the
           // workspace files are (see `fitCuratedToBudget`).
-          const memoryContent =
-            !allowed || rawMemory === undefined
-              ? ""
-              : fitCuratedToBudget(
-                  DEFAULT_MEMORY_FILENAME,
-                  filterProjectScopedCuratedContext(rawMemory, activeProjectKeys(sessionID)),
-                  log,
-                );
-          if (memoryContent.trim().length > 0) {
+          // Cache file bytes, never admission. Check the durable fence after the
+          // awaited classification, before project/budget filters can erase a reference.
+          const scrubbed = !allowed || rawMemory === undefined ? undefined : scrubForgottenMemoryContent(rawMemory, {
+            home: memoryHomeDir(), relativePath: DEFAULT_MEMORY_FILENAME,
+          });
+          const preferences = scrubbed !== rawMemory || rawMemory === undefined ? undefined
+            : await classifyLegacyPreferences({
+              ctx, sessionID, workspaceDir, memory: rawMemory, messages: event.messages ?? [], model: params.model, log,
+            });
+          // Classification yields to other turns. Recheck source identity and the
+          // durable forget fence immediately before publishing any file context.
+          const unchanged = rawMemory === await readContextFile(homeMemoryPath);
+          const visibleMemory =
+            !allowed || !unchanged || rawMemory === undefined
+              ? undefined
+              : scrubForgottenMemoryContent(rawMemory, {
+                  home: memoryHomeDir(),
+                  relativePath: DEFAULT_MEMORY_FILENAME,
+                });
+          const filtered = rawMemory === undefined ? "" : filterLegacyPreferences(rawMemory, preferences);
+          const memoryContent = visibleMemory === undefined ? "" : fitCuratedToBudget(
+              DEFAULT_MEMORY_FILENAME,
+              filterProjectScopedCuratedContext(
+                // Filter on the original line spans before project filtering.
+                scrubForgottenMemoryContent(filtered, {
+                  home: memoryHomeDir(), relativePath: DEFAULT_MEMORY_FILENAME,
+                }), [projectKey], workspaceDir),
+              log,
+              remainingContextBudget(files),
+            );
+          const rendered = renderCuratedContext(memoryContent, event.system);
+          if (rendered.length > 0) {
             files.push({
               name: DEFAULT_MEMORY_FILENAME,
               path: homeMemoryPath,
-              content: memoryContent,
+              content: rendered,
             });
           }
-        } catch {
-          // No global long-term memory yet; nothing to inject. The normal state for
-          // a fresh install, and expected until dreaming promotes something -- so it
-          // stays silent, unlike the case below.
+        } catch (error) {
+          log("home memory injection failed", error);
         }
       } else if (!warnedMissingSessionID) {
         // This branch is mem-plus-specific and was previously silent. Upstream cannot

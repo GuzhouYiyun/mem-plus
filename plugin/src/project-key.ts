@@ -23,11 +23,8 @@
 //   local root otherwise. Host is lower-cased, remote path case is preserved — see the
 //   upstream comments for why folding either way is the wrong trade.
 //
-// ACTIVE KEYS
-//   Upstream keeps at most four, most-recent-first, per session, and never persists
-//   them. A session's directory can change under it (OpenCode emits `location-switched`),
-//   so a session legitimately holds more than one key over its life; that is why this
-//   is a set with an eviction policy rather than a single value.
+// Bind each request to its workspace. OpenCode can move a session to another
+// directory, so previously visited keys must not grant access on the next turn.
 import path from "node:path";
 import { PluginLruCache } from "../../src/plugins/plugin-lru-cache.js";
 import { runCommandWithTimeout } from "../../src/process/exec.js";
@@ -45,8 +42,6 @@ import { splitCuratedMarkdownEntries } from "../../packages/memory-host-sdk/src/
 const MAX_PROJECT_KEY_CACHE_ENTRIES = 128;
 /** Upstream's `GIT_CONFIG_TIMEOUT_MS`; matches its note about cheap git reads. */
 const GIT_CONFIG_TIMEOUT_MS = 4_000;
-/** Upstream's per-session cap on recently active repository keys. */
-const MAX_ACTIVE_PROJECT_KEYS = 4;
 
 const projectKeyByRepoRoot = new PluginLruCache<Promise<string>>(
   MAX_PROJECT_KEY_CACHE_ENTRIES,
@@ -101,45 +96,51 @@ export function resolveProjectKey(repoRoot: string): Promise<string> {
   return pending;
 }
 
-/**
- * The active-key sets, one per session.
- *
- * Upstream holds this in session runtime state that is never persisted: a new session
- * or a new process begins with an empty set, which is precisely what makes a fresh
- * conversation inherit nothing scoped to another repository. Keyed by session so a
- * session that moves between directories accumulates keys without any other session
- * seeing them.
- */
-const activeKeysBySession = new Map<string, string[]>();
-
-/** Remember a repository as one this session is working in, most recent first. */
-export async function prepareActiveProjectKey(
-  sessionID: string,
-  repoRoot: string,
-): Promise<string> {
-  const resolved = await resolveProjectKey(repoRoot);
-  const existing = activeKeysBySession.get(sessionID) ?? [];
-  const next = [resolved, ...existing.filter((entry) => entry !== resolved)];
-  activeKeysBySession.set(sessionID, next.slice(0, MAX_ACTIVE_PROJECT_KEYS));
-  return resolved;
-}
-
-/** The session's active keys, most recent first. Empty for a session never prepared. */
-export function activeProjectKeys(sessionID: string): readonly string[] {
-  return activeKeysBySession.get(sessionID) ?? [];
-}
-
-/** Drop a session's set. Called on plugin dispose so a reload does not leak them. */
-export function clearActiveProjectKeys(sessionID?: string): void {
-  if (sessionID === undefined) activeKeysBySession.clear();
-  else activeKeysBySession.delete(sessionID);
+// Older hand-written workspace sections have a title and a quoted absolute
+// directory in the body. A basename alone cannot distinguish two checkouts.
+export function visibleCuratedEntries<T extends { text: string; projectKey?: string | null }>(
+  entries: readonly T[], keys: readonly string[], workspaceDir?: string,
+): T[] {
+  const active = new Set(keys.map(normalizeProjectAnnotationKey).filter(Boolean));
+  if (!active.size) return [];
+  const visible: T[] = [];
+  const normalize = (p: string) => process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p);
+  const sections: { level: number; allowed: boolean }[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const first = entries[i]!;
+    const title = first.text.split("\n", 1)[0]!.trim();
+    const level = /^(#{1,6})(?:\s|$)/u.exec(title)?.[1]?.length;
+    const annotations = extractProjectKeysFromCuratedEntry(first.text);
+    let allowed = (!first.projectKey || first.projectKey.split(";").every(key => active.has(key.trim()))) &&
+      (!annotations.annotated || (annotations.valid && annotations.keys.every(key => active.has(key))));
+    if (level) {
+      while (sections.length && sections[sections.length - 1]!.level >= level) sections.pop();
+    }
+    const heading = /^#{1,6}\s+(.+?)\s+工作区(?:\s*[·|｜]\s*[^\n]*)?\s*$/u.exec(title);
+    if (heading && level && !annotations.annotated && !first.projectKey) {
+      const boundary = new RegExp(`^#{1,${level}}(?:\\s|$)`, "u");
+      const dirs = new Set<string>();
+      for (let j = i; j < entries.length; j++) {
+        if (j > i && boundary.test(entries[j]!.text)) break;
+        for (const match of entries[j]!.text.matchAll(/`([^`\r\n]+)`/gu)) {
+          const dir = match[1]!;
+          if (path.isAbsolute(dir) && path.basename(dir) === heading[1]) dirs.add(normalize(dir));
+        }
+      }
+      allowed = !!workspaceDir && dirs.size === 1 && dirs.has(normalize(workspaceDir));
+    }
+    if (level) sections.push({ level, allowed });
+    if (allowed && sections.every(section => section.allowed)) visible.push(first);
+  }
+  return visible;
 }
 
 /**
  * Upstream's `filterProjectScopedCuratedContextFiles`, narrowed to one file's text.
  *
  * Upstream applies it to the curated context files the host is about to inject; the
- * rule is unchanged here. An entry survives when it carries no `project` annotation
+ * section boundaries also constrain child entries here. Outside scoped sections,
+ * an entry survives when it carries no `project` annotation
  * (upstream's "unannotated means global") or when it is annotated, valid, and every
  * one of its keys is active. An entry that is annotated but malformed is dropped --
  * `extractProjectKeysFromCuratedEntry` reports `valid: false` for a key count that
@@ -153,25 +154,9 @@ export function clearActiveProjectKeys(sessionID?: string): void {
 export function filterProjectScopedCuratedContext(
   content: string,
   keys: readonly string[],
+  workspaceDir?: string,
 ): string {
-  const active = new Set(
-    keys.map((key) => normalizeProjectAnnotationKey(key)).filter((key): key is string => Boolean(key)),
-  );
-  if (active.size === 0) {
-    // No repository is active for this session. Upstream's filter would keep every
-    // unannotated entry, but it is only ever reached with a prepared repository, and
-    // injecting a curated file wholesale into a session that has not prepared one is
-    // exactly the leak this function exists to close.
-    return "";
-  }
-  return splitCuratedMarkdownEntries(content)
-    .filter((entry) => {
-      const annotations = extractProjectKeysFromCuratedEntry(entry.text);
-      return (
-        !annotations.annotated ||
-        (annotations.valid && annotations.keys.every((key) => active.has(key)))
-      );
-    })
+  return visibleCuratedEntries(splitCuratedMarkdownEntries(content), keys, workspaceDir)
     .map((entry) => entry.text)
     .join("\n");
 }

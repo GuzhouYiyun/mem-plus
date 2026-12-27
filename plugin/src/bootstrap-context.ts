@@ -5,6 +5,8 @@ import { compactMemoryForBudget } from "../../extensions/memory-core/src/memory-
 import { isMemoryOriginEligibleForAutomaticInjection } from "../../packages/memory-host-sdk/src/host/types.js";
 import { resolveMemoryPathClassification } from "./memory-path-provenance.js";
 import { readWorkspaceFileCache, writeWorkspaceFileCache } from "./workspace-file-cache.js";
+import { memoryHomeDir } from "./paths.js";
+import { filterProjectScopedCuratedContext, resolveProjectKey } from "./project-key.js";
 
 /**
  * Bootstrap context injection, local implementation.
@@ -37,40 +39,27 @@ import { readWorkspaceFileCache, writeWorkspaceFileCache } from "./workspace-fil
  *   personal overlay precedence over the shared file. With no overlay there is
  *   nothing to break the tie between, so the sort falls through to path order.
  *
- * Everything the memory plugin actually depends on -- the filename list and
- * order, the per-file and total character budgets, the heartbeat-block scrub, and
- * the section text -- is preserved byte for byte. One deliberate addition sits on
- * top: curated files (`MEMORY.md`, `USER.md`) are fitted to the per-file budget by
+ * OpenCode owns AGENTS.md. The plugin reads workspace files in prompt order,
+ * followed by the scoped home memory. Curated files are fitted to the budget by
  * whole generated blocks instead of a raw character slice, which is the fix for
  * openclaw's #45415 (a MEMORY.md past 20k was cut mid-entry, silently). The
  * budgets themselves -- 20_000 per file, 60_000 total -- are unchanged.
  */
 
-/** Canonical bootstrap filenames in prompt order. */
-export const BOOTSTRAP_FILENAMES = [
-  "AGENTS.md",
+const WORKSPACE_FILES = [
   "SOUL.md",
   "IDENTITY.md",
   "USER.md",
   "BOOTSTRAP.md",
-  "MEMORY.md",
 ] as const;
-
-export type BootstrapFilename = (typeof BOOTSTRAP_FILENAMES)[number];
 
 /** Per-file and total character budgets; openclaw's resolved defaults. */
 const MAX_CHARS_PER_FILE = 20_000;
 const MAX_CHARS_TOTAL = 60_000;
 
-const CONTEXT_FILE_ORDER = new Map<string, number>([
-  ["agents.md", 10],
-  ["soul.md", 20],
-  ["identity.md", 30],
-  ["user.md", 40],
-  ["tools.md", 50],
-  ["bootstrap.md", 60],
-  ["memory.md", 70],
-]);
+export function remainingContextBudget(files: readonly ContextFile[]): number {
+  return Math.max(0, MAX_CHARS_TOTAL - files.reduce((sum, file) => sum + file.content.length, 0));
+}
 
 /**
  * Old workspace templates route Claude subscriptions to paid extra usage, and the
@@ -81,14 +70,6 @@ const HEARTBEAT_PROMPT_CONTEXT_BLOCK =
 
 function sanitizeContent(content: string): string {
   return content.replaceAll(HEARTBEAT_PROMPT_CONTEXT_BLOCK, "").replace(/\n{3,}/g, "\n\n");
-}
-
-function normalizePath(value: string): string {
-  return value.trim().replace(/\\/g, "/");
-}
-
-function basenameOf(normalized: string): string {
-  return normalized.slice(normalized.lastIndexOf("/") + 1).toLowerCase();
 }
 
 export type ContextFile = {
@@ -165,31 +146,34 @@ export function fitCuratedToBudget(
   name: string,
   content: string,
   log: (message: string, detail?: unknown) => void,
+  remaining = MAX_CHARS_PER_FILE,
 ): string {
-  if (content.length <= MAX_CHARS_PER_FILE) return content;
+  const limit = Math.min(remaining, MAX_CHARS_PER_FILE);
+  if (content.length <= limit) return content;
+  if (limit <= 0) return "";
   const compacted = compactMemoryForBudget({
     existingMemory: content,
     newSection: "",
-    budgetChars: MAX_CHARS_PER_FILE,
+    budgetChars: limit,
   });
-  if (compacted.compacted.length <= MAX_CHARS_PER_FILE) {
+  if (compacted.compacted.length <= limit) {
     const key = `${name}:blocks:${compacted.compacted.length}`;
     if (!budgetFitWarned.has(key)) {
       budgetFitWarned.add(key);
       log(
-        `injection budget: ${name} over ${MAX_CHARS_PER_FILE} chars, ${compacted.droppedDates.length} generated block(s) withheld from injection`,
+        `injection budget: ${name} over ${limit} chars, ${compacted.droppedDates.length} generated block(s) withheld from injection`,
       );
     }
     return compacted.compacted;
   }
-  const cut = compacted.compacted.slice(0, MAX_CHARS_PER_FILE);
+  const cut = compacted.compacted.slice(0, limit);
   const lineBreak = cut.lastIndexOf("\n");
-  const clipped = lineBreak > 0 ? cut.slice(0, lineBreak) : cut;
+  const clipped = lineBreak > 0 ? cut.slice(0, lineBreak) : "";
   const key = `${name}:clip:${clipped.length}`;
   if (!budgetFitWarned.has(key)) {
     budgetFitWarned.add(key);
     log(
-      `injection budget: ${name} exceeds ${MAX_CHARS_PER_FILE} chars of non-generated content; injected up to a line boundary`,
+      `injection budget: ${name} exceeds ${limit} chars of non-generated content; injected up to a line boundary`,
     );
   }
   return clipped;
@@ -202,37 +186,52 @@ export function fitCuratedToBudget(
  */
 export async function loadBootstrapContextFiles(
   dir: string,
-  names: readonly string[] = BOOTSTRAP_FILENAMES,
   log?: (message: string, detail?: unknown) => void,
 ): Promise<ContextFile[]> {
-  const wanted = BOOTSTRAP_FILENAMES.filter((name) => names.includes(name));
   const result: ContextFile[] = [];
-  let remainingTotal = MAX_CHARS_TOTAL;
 
-  for (const name of wanted) {
-    if (remainingTotal <= 0) break;
-    const fullPath = path.join(dir, name);
-    const content = await readContextFile(fullPath);
-    if (content === undefined) continue; // absent, unreadable, or a directory: nothing to inject
+  const append = async (name: string, fullPath: string): Promise<void> => {
+    const limit = Math.min(MAX_CHARS_PER_FILE, remainingContextBudget(result));
+    if (limit <= 0) return;
+    let content = await readContextFile(fullPath);
+    if (content === undefined) return;
+    if (name === "USER.md") {
+      content = filterProjectScopedCuratedContext(content, [await resolveProjectKey(dir)], dir);
+    }
     // Superseded preferences remain on disk as provenance history, but must not
     // continue steering the model. Keep history searchable and auditable while
     // excluding stale policy lines from automatic USER.md injection.
-    const injectable =
+    const injectable = sanitizeContent(
       name === "USER.md"
         ? content
             .split(/\r?\n/)
             .filter((line) => !/\[superseded\]/i.test(line))
+            .filter((line) => !/^<!-- mem-plus:user-preferences (?:begin|end) -->$/u.test(line))
             .join("\n")
-        : content;
-    const truncated =
-      injectable.length > MAX_CHARS_PER_FILE
-        ? name === "MEMORY.md" || name === "USER.md"
-          ? fitCuratedToBudget(name, injectable, log ?? (() => {}))
-          : injectable.slice(0, MAX_CHARS_PER_FILE)
-        : injectable;
-    if (truncated.length === 0) continue;
-    remainingTotal -= truncated.length;
+        : content,
+    ).trimEnd();
+    if (!injectable || (name === "USER.md" && injectable.trim() === "# User preferences")) return;
+    const truncated = name === "USER.md"
+      ? fitCuratedToBudget(name, injectable, log ?? (() => {}), limit)
+      : injectable.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "");
+    if (truncated.length === 0) return;
     result.push({ name, path: fullPath, content: truncated });
+  };
+
+  for (const name of WORKSPACE_FILES) {
+    if (remainingContextBudget(result) <= 0) break;
+    const fullPath = path.join(dir, name);
+    if (name === "USER.md") {
+      const globalUserPath = path.join(memoryHomeDir(), "USER.md");
+      const normalize = (value: string) => {
+        const resolved = path.resolve(value);
+        return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+      };
+      // Global profile first; project-local preferences follow and may narrow or
+      // override them without being visible in unrelated workspaces.
+      if (normalize(globalUserPath) !== normalize(fullPath)) await append("USER.md", globalUserPath);
+    }
+    await append(name, fullPath);
   }
   return result;
 }
@@ -313,36 +312,16 @@ export async function isHomeMemoryInjectionAllowed(params: {
 export function buildProjectContextSection(files: readonly ContextFile[]): string[] {
   if (files.length === 0) return [];
 
-  const ordered = files
-    .map((file) => {
-      const normalized = normalizePath(file.path);
-      const basename = basenameOf(normalized);
-      return { file, normalized, basename, order: CONTEXT_FILE_ORDER.get(basename) ?? Number.MAX_SAFE_INTEGER };
-    })
-    .toSorted((a, b) => {
-      if (a.order !== b.order) return a.order - b.order;
-      if (a.basename !== b.basename) return a.basename.localeCompare(b.basename);
-      return a.normalized.localeCompare(b.normalized);
-    });
-
-  const lines = ["# Project Context", "", "Loaded project context:"];
-  const has = (name: string) => ordered.some((entry) => entry.basename === name);
-  if (has("soul.md")) {
-    lines.push("SOUL.md: persona/tone. Follow it unless higher-priority instructions override.");
-  }
-  if (has("memory.md")) {
-    lines.push(
-      "MEMORY.md: durable non-profile facts and decisions; use when relevant unless higher-priority instructions override.",
-    );
-  }
-  if (has("user.md")) {
-    lines.push(
-      "USER.md: durable user preferences and profile directives; follow unless higher-priority instructions override.",
-    );
-  }
-  lines.push("");
-  for (const { file, normalized } of ordered) {
-    lines.push(`## ${normalized}`, "", sanitizeContent(file.content), "");
+  const lines: string[] = [];
+  for (const file of files) {
+    const body = file.name === "MEMORY.md" ? sanitizeContent(file.content) : file.content;
+    if (!body.trim()) continue;
+    if (!lines.length) lines.push("# Project Context");
+    lines.push("", `## ${file.path.replaceAll("\\", "/")}`);
+    if (file.name === "MEMORY.md") lines.push("Historical context. Verify mutable facts when relevant.");
+    if (file.name === "SOUL.md") lines.push("Persona and tone.");
+    if (file.name === "USER.md" && !body.startsWith("# User preferences\n")) lines.push("User preferences.");
+    lines.push("", body);
   }
   return lines;
 }

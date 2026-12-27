@@ -33,13 +33,18 @@ import {
   createMemoryCapture,
   deleteCapturePrompt,
   listAllPendingCapturePrompts,
+  withdrawCapturePrompt,
+  pauseDeletedCaptureSession,
 } from "../../extensions/memory-core/src/capture/index.js";
 import { configureMemoryCoreDreamingState } from "../../extensions/memory-core/src/dreaming-state.js";
 import {
   createCaptureDependencies,
   hostedComplete,
+  landCapturePrompt,
+  waitForLockRetry,
   logCaptureOutcomes,
   readDurableMessagePage,
+  retryStartupCaptureLocks,
   type CaptureCompleteOverride,
 } from "./capture-deps.js";
 import { createStorageOpenKeyedStore } from "./kv.js";
@@ -47,19 +52,23 @@ import { readModelConfig, readRuntimeSpawnFlags, readServiceConfig, resolveEmbed
 import { isBatteryPaused } from "./model/power.js";
 import { readWikiConfig } from "./wiki/config.js";
 import { readWebConfig } from "./web/config.js";
-import { startWebServer } from "./web/server.js";
+import { startWebServer, type WebUiHandle } from "./web/server.js";
 import type { RepairOutcome } from "./web/api.js";
 import { forget as forgetHost } from "./forget.js";
 import { createServiceClient, nodeSystemCaArgs, probeService, type MemPlusService } from "./model/client.js";
 import { createLogger } from "./log.js";
-import { startEmbedderRepair, startEmbedderRepairOnce } from "./embedder-repair.js";
+import { registerMemoryVariant } from "./llm.js";
+import { startEmbedderRepair } from "./embedder-repair.js";
 import { createDreamingRun } from "./dreaming-run.js";
 import { createRuntimeActions } from "./web-runtime-actions.js";
-import { indexPath, memoryRelativePath, missingVectorCount, openIndex, rewriteLegacyEmbedderModels } from "./memory-index.js";
-import { buildMemoryTools, EMBED_BUDGET } from "./memory-tools.js";
-import { createAutoEmbedScheduler } from "./auto-embed.js";
+import { indexPath, memoryRelativePath, openStartupIndex, rewriteLegacyEmbedderModels } from "./memory-index.js";
+import { buildMemoryTools, type RetrievalDeps } from "./memory-tools.js";
+import { createAutoEmbedScheduler, createEmbeddingActivity } from "./auto-embed.js";
 import { createIndexWrites } from "./index-writes.js";
+import { indexFileId } from "./memory-scan.js";
 import { createIndexReconciler } from "./index-reconcile.js";
+import { createArchiveScheduler } from "./memory-archive.js";
+import { readArchiveConfig } from "./archive-config.js";
 import { buildStandingIntentTool } from "./standing-intents.js";
 import { maybeCapturePreferences } from "./preference-capture.js";
 import { installMemoryInjection } from "./recall-inject.js";
@@ -67,8 +76,7 @@ import { createRecallPushLane } from "./recall-push.js";
 import { createRecallIntentGate } from "./recall-intent-embed.js";
 import { recallToolsFor, readDeepRecallConfig } from "./deep-recall.js";
 import { resolveOptions } from "./config-file.js";
-import { adoptOpenclawStateDir, logFile, stateRoot } from "./paths.js";
-import { clearActiveProjectKeys } from "./project-key.js";
+import { adoptOpenclawStateDir, logFile, memoryHomeDir, stateRoot } from "./paths.js";
 import { createContextHooks } from "./context-hooks.js";
 import {
   eventBelongsToWorkspace,
@@ -130,12 +138,17 @@ export default Plugin.define({
     const workspaceDir = ctx.location.directory;
     // Lane-one injection (trigger recall + project memory), once the index exists.
     let memoryInjection: { dispose: () => Promise<void> } | undefined;
+    let webServerTask: Promise<WebUiHandle> | undefined;
+    const disposeWebServer = async (): Promise<void> => {
+      if (webServerTask) await (await webServerTask).stop();
+    };
+    let disposeRecallIntent: () => Promise<void> = async () => {};
     // First line in the log file, so an empty or stale log is unambiguous.
     log(`plugin loaded, workspace ${workspaceDir}`);
     log(`log file ${logFile()}`);
 
     // Landing zone storage: the pipeline's only remaining host dependency.
-    configureMemoryCoreDreamingState(createStorageOpenKeyedStore(ctx));
+    configureMemoryCoreDreamingState(createStorageOpenKeyedStore(ctx), { writeWorkspaceDir: memoryHomeDir() });
 
     // Settings resolution happens once, here, so the precedence
     // (built-in defaults < `ctx.options` < `~/.config/opencode/mem-plus/config.jsonc`)
@@ -146,10 +159,12 @@ export default Plugin.define({
     if (resolved.error) log(`config file unusable, falling back to plugin options -- ${resolved.error}`);
     else if (!resolved.hasFile) log(`no settings file yet; created ${resolved.file}`);
     const options = resolved.options;
+    const archiveConfig = readArchiveConfig(options);
+    if (archiveConfig.error) log(`archive disabled: ${archiveConfig.error}`);
 
     const modelConfig = readModelConfig(options);
     const serviceConfig = readServiceConfig(options);
-    // 装载时的运行时 tag：自动对齐把 runtime.json 写新后，status 用它算
+    // 装载时的推理引擎版本标识：自动对齐把 runtime.json 写新后，status 用它算
     // tagPending（=旧值≠现值），与变体 pending 同款「重启生效」语义。
     const runtimeTagAtLoad = runtimeTag();
     const wikiConfig = readWikiConfig(options);
@@ -159,8 +174,12 @@ export default Plugin.define({
     // never take capture or consolidation down with it.
     const embedAvailability = resolveEmbedAvailability(modelConfig);
     const vectorsUsable = embedAvailability.mode !== "fts-only" && !embedAvailability.missingPath;
-    const hostedLabel = modelConfig.hostedModel
-      ? `${modelConfig.hostedModel.providerID}/${modelConfig.hostedModel.id}`
+    const selection = await registerMemoryVariant(ctx, modelConfig.hostedModel).catch(error => {
+      log("memory variant registration failed, using original host variant", error);
+      return { model: modelConfig.hostedModel, dispose: async () => {} };
+    });
+    const hostedLabel = selection.model
+      ? `${selection.model.providerID}/${selection.model.id}${selection.model.variant ? `#${selection.model.variant}` : ""}`
       : "opencode default";
 
     // The service is embedding-only, so it is created for that slot alone.
@@ -173,14 +192,15 @@ export default Plugin.define({
     // 写回 runtime.json→缺则下载→完即退，不监听。开关关着不跑；离线时
     // server.mjs 内部降级继续（10s 探测上限，只落日志），不碰服务与索引。
     // 下一次 OpenCode 启动会带着新 tag 装载（行身份不变，重启只为让
-    // spawn 用上新 tag 的运行时目录）。
+      // spawn 用上新 tag 的推理引擎目录）。
+    // 自动准备使用独立模式：家族锁忙即退，下载与解压共用两分钟预算。
     if (vectorsUsable && serviceConfig.autoPrepareRuntime && !runtimeAlignStarted) {
       const alignEntry = serverEntryPath();
       if (existsSync(alignEntry)) {
         runtimeAlignStarted = true;
         const align = spawn(
           process.execPath.startsWith("node") ? process.execPath : "node",
-          [...nodeSystemCaArgs(), alignEntry, "--variant", serviceConfig.runtimeVariant, "--ensure",
+          [...nodeSystemCaArgs(), alignEntry, "--variant", serviceConfig.runtimeVariant, "--auto-ensure",
             ...(serviceConfig.autoDeleteRuntime ? [] : ["--no-auto-delete"])],
           { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
         );
@@ -205,7 +225,7 @@ export default Plugin.define({
     // It always runs on the user's own OpenCode model. `hostedComplete` throws on
     // failure, which keeps openclaw's landing zone honest: the record stays pending
     // and is retried, so a memory is written later rather than dropped.
-    const complete: CaptureCompleteOverride = hostedComplete(ctx, modelConfig.hostedModel, log);
+    const complete: CaptureCompleteOverride = hostedComplete(ctx, selection.model, log);
 
     const captureDeps = createCaptureDependencies(ctx, complete, readDurableMessagePage);
     const capture = createMemoryCapture(captureDeps);
@@ -244,6 +264,7 @@ export default Plugin.define({
             log,
           })
         : null;
+    if (recallIntentGate) disposeRecallIntent = recallIntentGate.dispose;
     void recallIntentGate?.prepare().catch((error) => log("recall-intent gate prepare failed", error));
 
     /**
@@ -261,18 +282,15 @@ export default Plugin.define({
      * they call these no-ops instead of branching on `index`/`retrieval`.
      */
     let scheduleAutoEmbed: (file: string) => void = () => {};
-    let disposeAutoEmbed: () => void = () => {};
+    let disposeAutoEmbed: () => Promise<void> = async () => {};
+    let disposeEmbedderRepair: () => Promise<void> = async () => {};
     /** openclaw's 5-minute recovery scan: files the write path never named. */
-    let disposeIndexReconcile: () => void = () => {};
-    /**
-     * Whole-index background embed pass, driven by the recovery scan.
-     *
-     * Bound by the retrieval block, which is the only place with a live
-     * `retrieval` object; calling it before that is a no-op. `closed` is read
-     * per batch so a plugin unload stops the loop between chunks rather than
-     * running to the end of a long index.
-     */
-    let embedWholeIndex: (budget: number) => Promise<number> = async () => 0;
+    let disposeIndexReconcile: () => Promise<void> = async () => {};
+    let disposeArchive: () => Promise<void> = async () => {};
+    // Whole-index background embedding previously drained every missing batch.
+    // Recovery now owns only file/FTS synchronization; explicit repair owns the
+    // historical vector backlog (docs/embedding-scheduling.md).
+    const embeddingActivity = createEmbeddingActivity();
 
     // The extraction transport. `model.content` decides this, and nothing else does.
     //
@@ -295,9 +313,11 @@ export default Plugin.define({
     //
     // Nothing here loads a model. Vector search fills in lazily, on the first
     // reindex that asks for it, so opening a project does not pay for bge-m3.
-    const index = openIndex({ log });
+    const index = await openStartupIndex(indexPath(), log);
     if (index) {
       log(`index ${indexPath()}`);
+      const archiveScheduler = createArchiveScheduler({ home: memoryHomeDir(), db: index, config: archiveConfig, log });
+      disposeArchive = archiveScheduler.dispose;
 
       // 旧身份行（带 nightly tag / `-cuda` 后缀）一次性改写成当前身份，
       // 必须在 repair 扫描与任何检索之前——同一批向量不值得为身份串白烧
@@ -310,7 +330,8 @@ export default Plugin.define({
       // connection the tools use, so there is exactly one reader of index.db.
       // Fire-and-forget -- static files plus a loopback socket must not delay
       // plugin loading, and the URL lands in the log either way.
-      const retrieval = buildMemoryTools({
+      const retrievalDeps: RetrievalDeps = {
+        onQueryEmbedded: () => autoEmbed.notifyModelReady(),
         db: index,
         workspaceDir,
         // Null service = vector modes off (see the note above); extraction above
@@ -324,43 +345,29 @@ export default Plugin.define({
         options,
         log,
         readSession: (sessionID, signal) => ctx.session.context({ sessionID }, { signal }),
-      });
+      };
+      const retrieval = buildMemoryTools(retrievalDeps);
 
       // openclaw embeds inside its reindex (`manager-index-preparation.ts:79`);
       // mem-plus has a separate budgeted pass, so the write path must schedule
       // it. Only the documents that pass names are queued -- snapshots rewrite
       // every turn and stay on-demand.
       const autoEmbed = createAutoEmbedScheduler({
-        embedMissing: (budget, signal, paths) =>
-          retrieval.embedMissing(budget, signal, paths),
         log,
         enabled: retrieval.available && vectorsUsable,
-        budget: EMBED_BUDGET,
+        pending: { db: index, workspaceDir, model: modelConfig.embedderId },
+        serviceReady: async () => (await probeService(serviceConfig))?.health.loaded?.embed === true,
+        // Also enforce warm-only admission per request: the service may exit
+        // between the probe above and the first chunk.
+        embedMissing: (budget, signal, paths, restoredIds) => retrieval.embedMissing(budget, signal, paths, { autostart: false }, restoredIds),
         // 电池暂停：队列原地保留（auto-embed.ts 的 run() 预检）。
         pausedOnBattery: () => isBatteryPaused(serviceConfig),
       });
       scheduleAutoEmbed = (file) => autoEmbed.schedule(memoryRelativePath(file));
       disposeAutoEmbed = autoEmbed.dispose;
 
-      // The whole-index embed pass. Loops while a batch fills its budget, because
-      // the recovery scan asks it to drain everything that is missing rather
-      // than take one slice of it; a batch that did not fill the budget means
-      // nothing is left. Single-flight by construction: `embedMissing` is
-      // `RetrievalTools`'s own, which is bound once here, and the reconcile pass
-      // is the only caller -- `repairEmbedder` has its own loop and its own
-      // in-flight promise.
-      embedWholeIndex = async (budget: number): Promise<number> => {
-        let total = 0;
-        for (;;) {
-          if (closed) break;
-          // No `paths`: the whole index. No `signal`: this is a background loop
-          // with no request to cancel, same as `repairEmbedder`.
-          const written = await retrieval.embedMissing(budget);
-          total += written;
-          if (written < budget) break;
-        }
-        return total;
-      };
+      // The former whole-index loop and its separate single-flight owner are
+      // deliberately absent: a per-batch limit did not bound total GPU time.
 
       // Upstream's recovery pass, at its own five-minute cadence. Covers what
       // the write path cannot name -- a hand-edited MEMORY.md, a wiki page -- and
@@ -368,42 +375,29 @@ export default Plugin.define({
       // becomes visible. It does not replace `memory_reindex`: that still rebuilds
       // everything explicitly.
       //
-      // Deliberately placed BEFORE the embedder repair below: the repair looks
-      // for stale rows, which is a different question from "is anything missing",
-      // and the two must not race over the same chunks.
+      // Recovery repairs file discovery without scheduling vector work. The
+      // explicit repair entry point below owns stale or missing vectors.
       const reconcile = createIndexReconciler({
         db: index,
         ...(modelConfig.embedderId ? { model: modelConfig.embedderId } : {}),
         options,
         log,
-        vectorsEnabled: vectorsUsable,
-        missingVectors: () => missingVectorCount(index, modelConfig.embedderId),
-        // Probe only. A recovery pass must never be the thing that pulls a
-        // multi-GB model into memory, so the question is "is one already up",
-        // answered by the same `probeService` the Runtime page uses.
-        serviceUp: async () => (await probeService(serviceConfig)) !== null,
-        // 电池暂停：门在 serviceUp 探测之前（探测会刷 lastUsedAt，见
-        // IndexReconcileOptions.pausedOnBattery 的注释）。
-        pausedOnBattery: () => isBatteryPaused(serviceConfig),
-        scheduleEmbed: () => {
-          // Fire-and-forget: the pass that scheduled it has nothing to report to.
-          void embedWholeIndex(EMBED_BUDGET).catch((error) =>
-            log("index reconcile embed failed", error),
-          );
-        },
       });
       disposeIndexReconcile = reconcile.dispose;
 
-      // 换嵌入运行时/模型后，旧行的向量已失效且向量 lane 查不到它们
-      // （`searchVector` 只查 `model = embedderId`）——后台按需全重嵌。
-      // 只在真有活时开跑（函数内部先查 stale/missing，零活即返回，
-      // 不碰服务不发请求）；`ready()` 失败只推迟不重试，下次启动自愈。
+      // 更换嵌入推理引擎或模型后，旧行的向量已失效且向量 lane 查不到它们
+      // （`searchVector` 只查 `model = embedderId`）——由显式修复请求全重嵌。
+      // 只在用户触发且真有活时开跑（函数内部先查 stale/missing，零活即返回，
+      // 不碰服务不发请求）；`ready()` 失败只推迟不重试，等待下次显式请求。
       // 手动入口（Runtime 页按钮）走同一个 runner，并发时合流到在跑的那次。
       // 单飞状态与轮询循环本体在 embedder-repair.ts；这里只留宿主接线。
+      const repairController = new AbortController();
+      let repairTask: Promise<RepairOutcome> | undefined;
       const repairParams = {
         db: index,
         retrieval,
         embedderId: modelConfig.embedderId,
+        signal: repairController.signal,
         // 电池暂停也走 false：热服务上 ready() 会成功，修复是后台批量
         // 重嵌，电池上不开跑（postponed 到下次启动/插电后的手动触发）。
         serviceReady: async (): Promise<boolean> => {
@@ -411,23 +405,28 @@ export default Plugin.define({
             log("embedder repair postponed: paused on battery (service.pauseOnBattery)");
             return false;
           }
+          if (repairController.signal.aborted) return false;
           return localService?.ready() ?? false;
         },
         log,
       };
-      const runEmbedderRepair = (): Promise<RepairOutcome> =>
-        startEmbedderRepair(repairParams);
-      if (vectorsUsable && retrieval.available) {
-        startEmbedderRepairOnce(repairParams);
-      }
+      const runEmbedderRepair = async (): Promise<RepairOutcome> => {
+        repairController.signal.throwIfAborted();
+        return repairTask = startEmbedderRepair(repairParams);
+      };
+      disposeEmbedderRepair = async () => {
+        repairController.abort();
+        try { await repairTask; }
+        catch (error) { if (error !== repairController.signal.reason) throw error; }
+      };
+      // Startup must not claim a historical vector backlog or start inference.
+      // The Runtime button above remains the explicit full-repair entry point.
 
       // Lane one, upstream's way: the matched curated entries ride along as
       // request-scoped system context on every agent-loop model call. Registered
       // here because this is where the index becomes available.
       //
-      // Lane 2 gets its tools from the same `buildMemoryTools` output rather than a second
-      // implementation: upstream resolves `toolsAllow` against the host's memory tool
-      // registry at run time, and that registry is here.
+      // Lane 2 uses the same tool implementation with automatic recall scope.
       //
       // Relevance push (`recall-push.ts`, no upstream counterpart): warm-only —
       // probeService never spawns, so a cold service means this lane stays quiet
@@ -449,7 +448,9 @@ export default Plugin.define({
         options,
         intentEmbedGate: recallIntentGate ?? undefined,
         recallPush,
-        recallTools: () => recallToolsFor(readDeepRecallConfig(options), retrieval),
+        model: selection.model,
+        recallTools: (preferenceAdmission) => recallToolsFor(readDeepRecallConfig(options),
+          buildMemoryTools({ ...retrievalDeps, automaticRecall: true, preferenceAdmission })),
       });
       memoryInjection = injection;
 
@@ -460,7 +461,7 @@ export default Plugin.define({
         editor.add(buildStandingIntentTool({ workspaceDir, log }));
       });
 
-      void startWebServer(
+      webServerTask = startWebServer(
         readWebConfig(options),
         {
           db: index,
@@ -468,7 +469,10 @@ export default Plugin.define({
           // Read per request rather than snapshotted here: the model list changes
           // when the user edits providers, and a picker holding a stale list is
           // worse than one that costs a call.
-          listModels: () => ctx.model.list() as Promise<{ data?: unknown[] }>,
+          listModels: async () => {
+            const [models, selected] = await Promise.all([ctx.model.list(), ctx.model.default().catch(() => null)]);
+            return { data: models.data, default: selected?.data };
+          },
           // The page's "rebuild with vectors" button runs the *tool's* execute,
           // not a second implementation of the same walk. The tool object already
           // carries the db, the embedding service and the report text, so reusing
@@ -490,8 +494,11 @@ export default Plugin.define({
           // defaults `dryRun`, so this route previews unless asked otherwise.
           forget: async (input) =>
             (await forgetHost(input, index)) as unknown as Record<string, unknown>,
+           // Restored history is indexed by the restore path itself. Its missing
+           // vectors remain under explicit repair, just like hot snapshots.
+           archive: { config: archiveConfig, model: modelConfig.embedderId },
           reindex: retrieval.available
-            ? async ({ embed, embedBudget }) => {
+              ? async ({ embed, embedBudget, signal: reindexSignal }) => {
                 const tool = retrieval.tools.find((candidate) => candidate.name === "memory_reindex");
                 if (!tool) throw new Error("memory_reindex is not registered");
                 // `execute` returns OpenCode's tool result shape, whose `content` is a
@@ -508,7 +515,7 @@ export default Plugin.define({
                   { embed, embedBudget },
                   {
                     agent: "mem-plus-web" as never,
-                    signal: new AbortController().signal,
+                    signal: reindexSignal ?? new AbortController().signal,
                     progress: async () => {},
                     sessionID: "web" as never,
                     messageID: "web" as never,
@@ -534,6 +541,7 @@ export default Plugin.define({
         },
         (message) => log(message)
       );
+      void webServerTask.catch((error) => log("web server startup failed", error));
       log(
         wikiConfig.enabled
           ? `wiki corpus ${wikiConfig.dir} (search it with memory_search corpus "wiki")`
@@ -564,7 +572,54 @@ export default Plugin.define({
 
     const controller = new AbortController();
     const settleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    const landings = new Map<string, Set<Promise<void>>>();
+    const messageTasks = new Map<string, Promise<void>>();
     let closed = false;
+    // OpenCode releases plugin storage after cleanup resolves. Detached event,
+    // startup and settle work must finish before returning that boundary.
+    const backgroundTasks = new Set<Promise<void>>();
+    const runBackground = (task: Promise<unknown>): void => {
+      const pending = task
+        .then(() => {}, (error) => log("background memory task failed", error))
+        .finally(() => backgroundTasks.delete(pending));
+      backgroundTasks.add(pending);
+    };
+
+    // One wakeup per workspace. The sweep rechecks the persisted deadline,
+    // claim and withdrawal state, even if a normal settle won the race.
+    const lookupDeadlines = new Map<string, number>();
+    let lookupTimer: ReturnType<typeof setTimeout> | undefined;
+    let nextLookup = Infinity;
+    const armLookup = (after: number): void => {
+      if (closed || !Number.isFinite(after) || after >= nextLookup) return;
+      if (lookupTimer) clearTimeout(lookupTimer);
+      nextLookup = after;
+      lookupTimer = setTimeout(() => {
+        lookupTimer = undefined;
+        nextLookup = Infinity;
+        if (closed) return;
+        const now = Date.now();
+        const promptIds = new Set<string>();
+        let next = Infinity;
+        for (const [id, deadline] of lookupDeadlines) {
+          if (deadline > now) next = Math.min(next, deadline);
+          else { lookupDeadlines.delete(id); promptIds.add(id); }
+        }
+        armLookup(next);
+        if (!promptIds.size) return;
+        runBackground((async () => {
+          const outcomes = await capture.runSweep({ promptIds });
+          logCaptureOutcomes(outcomes, log, "lookup");
+          await indexCapturedOutcomes(outcomes);
+        })());
+      }, Math.min(2_147_483_647, Math.max(1, after - Date.now())));
+      lookupTimer.unref?.();
+    };
+    captureDeps.scheduleModelLookup = (id, after) => {
+      if (closed || !Number.isFinite(after)) return;
+      lookupDeadlines.set(id, after);
+      armLookup(after);
+    };
 
     // --- pre-compaction flush ------------------------------------------------
     // openclaw's fourth write path. Body, both triggers and the single-flight
@@ -578,13 +633,14 @@ export default Plugin.define({
       isClosed: () => closed,
       captureDeps,
       indexAppended,
+      runBackground,
       log,
     });
 
     // Bootstrap injection into the session system prompt: body lives in
     // context-hooks.ts (file list + home MEMORY.md provenance gate +
     // missing-session-id warning); this is only the host wiring.
-    await createContextHooks({ ctx, workspaceDir, log });
+    await createContextHooks({ ctx, workspaceDir, log, model: selection.model });
 
     /**
      * Daily dreaming sweep, gated to once per calendar day. The body lives in
@@ -595,7 +651,7 @@ export default Plugin.define({
     const maybeRunDreaming = createDreamingRun({
       ctx,
       options,
-      hostedModel: modelConfig.hostedModel,
+      hostedModel: selection.model,
       log,
       indexMemoryFile: indexReplaced,
     });
@@ -604,19 +660,32 @@ export default Plugin.define({
      *  cannot outlive the next turn's snapshot of the same session. */
     const settle = async (sessionID: string): Promise<void> => {
       if (closed) return;
+      // Join only deliveries already in flight for this session. A lock retry
+      // must not arrive just after the final sweep has found an empty queue.
+      const pending = landings.get(sessionID);
+      if (pending) await Promise.allSettled([...pending]);
+      if (closed) return;
       let snapshot: Awaited<ReturnType<typeof writeSessionSnapshot>> = null;
       try {
-        snapshot = await writeSessionSnapshot(ctx, sessionID);
+        // Share one retry across registration, publication and cleanup.
+        let retried = false;
+        snapshot = await writeSessionSnapshot(ctx, sessionID, undefined, async () => {
+          if (retried || controller.signal.aborted) return false;
+          retried = true;
+          log("snapshot: retrying workspace lock");
+          return waitForLockRetry(controller.signal);
+        });
         if (snapshot) {
-          log(`snapshot ${snapshot.bytes} B -> ${snapshot.path}`);
+          log("snapshot written", { id: indexFileId(snapshot.path), bytes: snapshot.bytes });
           // One file, in the session's own project slice of the home: a
           // cross-project search finds it under the project that had it.
-          // autoEmbed: a changed snapshot re-ids its chunks (hash over text +
-          // span), leaving zero-length vectors behind; without this they pile
-          // up until the next startup's repair — 641 once, 11 minutes of
-          // double-stack GPU contention (2026-11-05). `embedMissing` only
-          // fills what is missing, so an unchanged settle costs one query.
-          await indexReplaced([snapshot.path], { autoEmbed: true });
+          // Historical rationale for automatic snapshots was the 641 missing
+          // chunks seen on 2026-11-05. A resumed old session can instead create
+          // thousands of first-time chunks. Preserve its full text, but reserve
+          // historical vectors for explicit repair; curated captures below keep
+          // their bounded automatic path (docs/embedding-scheduling.md).
+          await indexReplaced([snapshot.path], { snapshots: new Map([[snapshot.path,
+            { contentHash: snapshot.contentHash, stamp: snapshot.stamp }]]) });
         }
       } catch (error) {
         log("snapshot failed", error);
@@ -642,7 +711,7 @@ export default Plugin.define({
       void localService;
 
       try {
-        const outcomes = await capture.runSweep({ sessionId: sessionID });
+        const outcomes = await capture.runSweep({ sessionId: sessionID, restoredTurn: snapshot?.restoredTurn });
         // Report persistence outcomes before indexing can fail; an empty outcome
         // list means no eligible prompts in this request's workspace/session,
         // not that the entire landing zone is empty.
@@ -653,17 +722,18 @@ export default Plugin.define({
       }
 
       // Dreaming runs at most once per day; every settled turn checks the clock.
-      void maybeRunDreaming();
+      if (!closed) await maybeRunDreaming();
     };
 
     const scheduleSettle = (sessionID: string): void => {
+      if (closed) return;
       const pending = settleTimers.get(sessionID);
       if (pending !== undefined) clearTimeout(pending);
       settleTimers.set(
         sessionID,
         setTimeout(() => {
           settleTimers.delete(sessionID);
-          void settle(sessionID);
+          runBackground(settle(sessionID));
         }, TURN_SETTLE_MS),
       );
     };
@@ -674,90 +744,153 @@ export default Plugin.define({
     // carry this project's label. The index is shared, the event stream is not
     // per-workspace -- only the window that ran the turn may settle it.
     const onEvent = async (raw: unknown): Promise<void> => {
+      if (closed) return;
       const event = unwrapEvent(raw);
       const canonicalType = normaliseEventType(event?.type);
       if (!event || !canonicalType) return;
       const sessionID = event.data?.sessionID;
       if (typeof sessionID !== "string" || sessionID.length === 0) return;
-      if (!(await eventBelongsToWorkspace(ctx, raw, event))) return;
-
-      if (canonicalType === "session.inbox.enqueued") {
+      // Inference is machine-wide. Observe activity before the workspace filter
+      // so another project's foreground turn also pauses automatic embedding.
+      if (canonicalType === "session.execution.started") embeddingActivity.update(sessionID, true);
+      else if (isExecutionEnded(canonicalType) || canonicalType === "session.deleted") embeddingActivity.update(sessionID, false);
+      if (canonicalType === "session.deleted") {
+        // Earlier inbox events may still be resolving their workspace.
+        const pending = [...(landings.get(sessionID) ?? [])];
+        if (!(await eventBelongsToWorkspace(ctx, raw, event)) || closed) return;
+        clearTimeout(settleTimers.get(sessionID));
+        settleTimers.delete(sessionID);
+        await Promise.allSettled(pending);
+        if (closed) return;
+        try {
+          await landCapturePrompt(async () => {
+            const count = await pauseDeletedCaptureSession(workspaceDir, sessionID);
+            if (count) log(`capture: paused ${count} pending prompt(s) for deleted session ${sessionID}`);
+          }, controller.signal);
+        } catch (error) { log("capture: failed to pause deleted session", error); }
+        return;
+      }
+      if (canonicalType === "session.inbox.enqueued" || canonicalType === "session.inbox.cancelled" ||
+          canonicalType === "session.revert.committed") {
         const prompt = userPromptFromEvent(event);
-        if (!prompt) return;
-        // `inboxID` is the durable message id, so a redelivered event is a no-op:
-        // `recordCapturePrompt` returns the existing record unchanged.
-        void capture
-          .onUserPrompt(prompt)
-          .catch((error: unknown) => log("landing failed", error));
-        // Phase 3 item 1: the preference pass. Detached like capture -- the gate
-        // is regex-only, so an ordinary message costs nothing and a durable one
-        // costs one small model call that can fail silently. Never awaited here:
-        // the inbox handler runs on the turn's own critical path.
-        void maybeCapturePreferences({
-          ctx,
-          workspaceDir,
-          text: prompt.content,
-          model: modelConfig.hostedModel,
-          log,
-        });
+        if (!prompt && canonicalType === "session.inbox.enqueued") return;
+        const messageId = canonicalType === "session.revert.committed" ? event.data?.to : event.data?.inboxID;
+        if (!messageId) return;
+        // Reserve stream order before asynchronous workspace routing. A revert
+        // must wait for its own landing, without serializing unrelated prompts.
+        const key = JSON.stringify([sessionID, messageId]);
+        const previous = messageTasks.get(key);
+        const nowMs = Date.now();
+        const active = landings.get(sessionID) ?? new Set<Promise<void>>();
+        landings.set(sessionID, active);
+        const landing = (async () => {
+          await previous;
+          if (!(await eventBelongsToWorkspace(ctx, raw, event)) || closed) return;
+          if (!prompt) {
+            const reason = canonicalType === "session.revert.committed" ? "reverted" : "cancelled";
+            await landCapturePrompt(async () => {
+              if (await withdrawCapturePrompt({ workspaceDir, sessionId: sessionID, messageId }, reason)) {
+                log(`capture: pending prompt ${reason} (session=${sessionID} message=${messageId})`);
+              }
+            }, controller.signal);
+            return;
+          }
+          runBackground(maybeCapturePreferences({
+            ctx, workspaceDir, text: prompt.content, sessionID, messageID: messageId, model: selection.model, log,
+          }));
+          await landCapturePrompt(async retrying => {
+            if (retrying) log("landing: retrying workspace lock");
+            await capture.onUserPrompt({ ...prompt, nowMs });
+            if (retrying) log("landing: workspace lock retry completed");
+          }, controller.signal);
+        })()
+          .catch((error: unknown) => log("landing failed", error))
+          .finally(() => {
+            if (messageTasks.get(key) === landing) messageTasks.delete(key);
+            active.delete(landing);
+            if (!active.size) landings.delete(sessionID);
+          });
+        messageTasks.set(key, landing);
+        active.add(landing);
+        runBackground(landing);
         return;
       }
 
+      if (!(await eventBelongsToWorkspace(ctx, raw, event)) || closed) return;
       if (canonicalType === "session.compaction.started") {
         // The backstop trigger. The context hook normally gets there first; this
         // covers a manual `/compact` and a turn that outgrew the window without
         // returning to the hook. The event's own id is what keeps two compactions
         // in one day from sharing a marker.
-        void maybeFlush(sessionID, "compaction", {
+        runBackground(maybeFlush(sessionID, "compaction", {
           compactionID: event.data?.inputID ?? event.id,
-        });
+        }));
         return;
       }
 
       if (isExecutionEnded(canonicalType)) scheduleSettle(sessionID);
     };
 
-    void (async () => {
+    runBackground((async () => {
       try {
         for await (const raw of ctx.event.subscribe({ signal: controller.signal })) {
           // Not awaited: the stream must keep draining while a workspace lookup is in
           // flight, or one slow `session.get` stalls every later event.
-          void onEvent(raw);
+          runBackground(onEvent(raw));
         }
       } catch (error) {
         if (!closed) log("event stream ended", error);
       }
-    })();
+    })());
 
     // Drain anything a previous process left behind before its settle timer fired.
-    void (async () => {
+    runBackground((async () => {
       try {
         const pruned = await pruneStalePrompts();
         if (pruned > 0) log(`pruned ${pruned} stale prompt(s)`);
+        if (closed) return;
         const outcomes = await capture.runSweep();
         logCaptureOutcomes(outcomes, log, "startup");
         await indexCapturedOutcomes(outcomes);
+        const retry = await retryStartupCaptureLocks({ outcomes, signal: controller.signal,
+          sweep: promptIds => capture.runSweep({ promptIds }) });
+        if (retry) {
+          log("startup sweep: lock retry completed");
+          logCaptureOutcomes(retry, log, "startup");
+          await indexCapturedOutcomes(retry);
+        }
       } catch (error) {
         log("startup sweep failed", error);
       }
-    })();
+    })());
 
     log(`ready in ${workspaceDir}`);
 
-    return () => {
+    let shutdown: Promise<void> | undefined;
+    return () => shutdown ??= (async () => {
       closed = true;
-      disposeAutoEmbed();
-      disposeIndexReconcile();
+      if (lookupTimer) clearTimeout(lookupTimer);
+      lookupDeadlines.clear();
+      embeddingActivity.dispose();
+      const autoEmbedStopped = disposeAutoEmbed().catch(error => log("auto-embed shutdown failed", error));
+      const repairStopped = disposeEmbedderRepair().catch(error => log("embedder repair shutdown failed", error));
+      const reconcileStopped = disposeIndexReconcile().catch(error => log("index reconcile shutdown failed", error));
+      const archiveStopped = disposeArchive().catch(error => log("archive shutdown failed", error));
+      const webServerStopped = disposeWebServer().catch(error => log("web server shutdown failed", error));
+      const recallIntentStopped = disposeRecallIntent().catch(error => log("recall-intent shutdown failed", error));
       controller.abort();
       for (const timer of settleTimers.values()) clearTimeout(timer);
       settleTimers.clear();
-      // Upstream keeps the active repository keys in session runtime state and never
-      // persists them. A reload is a new runtime, so the sets go with it -- otherwise a
-      // session that ran before the reload would keep its scope, which is exactly the
-      // "new session inherits old scope" behaviour the set exists to prevent.
-      clearActiveProjectKeys();
-      void memoryInjection?.dispose();
-      void localService?.dispose();
-    };
+      const injectionStopped = memoryInjection?.dispose()
+        .catch((error) => log("memory injection shutdown failed", error));
+      while (backgroundTasks.size > 0) {
+        await Promise.all([...backgroundTasks]);
+      }
+      // OpenCode awaits async cleanup; keep a started archive pass inside it.
+      await Promise.all([archiveStopped, injectionStopped, reconcileStopped, autoEmbedStopped, repairStopped,
+        webServerStopped, recallIntentStopped]);
+      try { await localService?.dispose(); }
+      finally { await selection.dispose(); }
+    })();
   },
 });

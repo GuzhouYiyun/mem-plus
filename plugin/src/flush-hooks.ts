@@ -25,7 +25,7 @@ import {
   resolveContextWindow,
   shouldFlushForOccupancy,
 } from "./flush-config.js";
-import { runFlush, type FlushTrigger } from "./flush-run.js";
+import { flushEntryKey, runFlush, type FlushTrigger } from "./flush-run.js";
 import { asSessionMessage, type PluginContext, type SessionMessageView } from "./opencode.js";
 import type { createCaptureDependencies } from "./capture-deps.js";
 
@@ -61,6 +61,8 @@ export type FlushHooksParams = {
   readonly captureDeps: ReturnType<typeof createCaptureDependencies>;
   /** The setup-local `indexAppended` (daily-file tail path, index-writes.ts). */
   readonly indexAppended: (file: string) => Promise<void>;
+  /** Track detached occupancy reads and flush work until the host cleanup boundary. */
+  readonly runBackground: (task: Promise<unknown>) => void;
   readonly log: (message: string, detail?: unknown) => void;
 };
 
@@ -72,10 +74,10 @@ export async function createFlushHooks(params: FlushHooksParams): Promise<{
   maybeFlush: (
     sessionID: string,
     trigger: FlushTrigger,
-    options?: { readonly compactionID?: string; readonly note?: string },
+    options?: { readonly compactionID?: string; readonly cycleID?: string; readonly note?: string },
   ) => Promise<void>;
 }> {
-  const { ctx, options, isClosed, captureDeps, indexAppended, log } = params;
+  const { ctx, options, isClosed, captureDeps, indexAppended, runBackground, log } = params;
   // --- pre-compaction flush ------------------------------------------------
   //
   // openclaw's fourth write path, ported from `extensions/memory-core/src/
@@ -100,7 +102,7 @@ export async function createFlushHooks(params: FlushHooksParams): Promise<{
   /** Token usage of the newest assistant message, and that model's window. */
   const readOccupancy = async (
     sessionID: string,
-  ): Promise<{ used: number; window: number } | null> => {
+  ): Promise<{ used: number; window: number; cycleID?: string } | null> => {
     const messages = await ctx.session
       .context({ sessionID } as Parameters<typeof ctx.session.context>[0])
       .catch(() => null);
@@ -110,8 +112,10 @@ export async function createFlushHooks(params: FlushHooksParams): Promise<{
       used: number;
       model?: { id?: string; providerID?: string };
     } | null = null;
+    let compaction: { id: string; created: number } | undefined;
     for (const raw of messages) {
       const message = asSessionMessage(raw) as SessionMessageView & {
+        readonly status?: string;
         readonly tokens?: {
           readonly input?: number;
           readonly output?: number;
@@ -119,6 +123,15 @@ export async function createFlushHooks(params: FlushHooksParams): Promise<{
           readonly cache?: { readonly read?: number; readonly write?: number };
         };
       };
+      // OpenClaw persists a per-session compactionCount. OpenCode exposes durable
+      // compaction messages instead (@opencode/schema SessionMessage.Compaction).
+      // Only completed messages advance the cycle; a failed/manual retry cannot
+      // invalidate a successful occupancy flush. Reading the marker here keeps
+      // the prompt path at one context read and survives plugin/process restarts.
+      if (message.type === "compaction" && message.status === "completed" && message.id &&
+          (!compaction || (message.time?.created ?? 0) >= compaction.created)) {
+        compaction = { id: message.id, created: message.time?.created ?? 0 };
+      }
       if (message.type !== "assistant" || !message.tokens) continue;
       const usage = message.tokens;
       const used =
@@ -134,7 +147,7 @@ export async function createFlushHooks(params: FlushHooksParams): Promise<{
     }
     if (!newest) return null;
     const window = await resolveFlushWindow(ctx, newest.model);
-    return { used: newest.used, window };
+    return { used: newest.used, window, cycleID: compaction?.id };
   };
 
   /**
@@ -169,46 +182,59 @@ export async function createFlushHooks(params: FlushHooksParams): Promise<{
   };
 
   /**
-   * One flush at a time. The gate can fire from two places within milliseconds of
-   * each other (the hook and a compaction), and two concurrent flushes would run
-   * the same extraction twice and race on the same daily file -- the marker makes
-   * the second append a no-op, but only after both models have answered.
+   * One flush per identity at a time. The gate can fire from two places within
+   * milliseconds of each other (the hook and a compaction), and duplicate calls
+   * would run the same extraction twice and race on the same daily file -- the
+   * marker makes the second append a no-op, but only after both models answered.
+   * Independent sessions/cycles must keep their work: a project-wide busy boolean
+   * silently discarded the second session. Existing shared writer locks serialize
+   * publication; join only an identical in-flight request at this model-call gate.
    */
-  let flushInFlight = false;
+  const flushInFlight = new Map<string, Promise<void>>();
   const maybeFlush = async (
     sessionID: string,
     trigger: FlushTrigger,
-    options?: { readonly compactionID?: string; readonly note?: string },
+    options?: { readonly compactionID?: string; readonly cycleID?: string; readonly note?: string },
   ): Promise<void> => {
-    if (isClosed() || flushInFlight) return;
-    flushInFlight = true;
+    if (isClosed()) return;
+    const nowMs = Date.now();
+    const key = flushEntryKey({ sessionID, trigger, nowMs,
+      compactionID: options?.compactionID, cycleID: options?.cycleID });
+    const existing = flushInFlight.get(key);
+    if (existing) return existing;
     const note = options?.note ? ` (${options.note})` : "";
-    try {
-      const result = await runFlush({
-        deps: captureDeps,
-        trigger,
-        compactionID: options?.compactionID,
-        loadRecentTurn: () => loadRecentTurn(sessionID),
-        log,
-      });
-      if (result.kind === "captured" && result.path) {
-        log(`flush ${trigger}: appended -> ${result.path}${note}`);
-        // The daily file only grows, so only its new block needs indexing -- the
-        // same tail path the ordinary capture uses.
-        await indexAppended(result.path);
-      } else if (result.kind === "failed") {
-        log(`flush ${trigger}: failed -- ${result.detail ?? "?"}${note}`);
-      } else if (result.kind !== "already") {
-        log(`flush ${trigger}: skipped (${result.detail ?? "?"})`);
+    const pending = (async () => {
+      try {
+        const result = await runFlush({
+          deps: captureDeps,
+          trigger,
+          sessionID,
+          nowMs,
+          cycleID: options?.cycleID,
+          compactionID: options?.compactionID,
+          loadRecentTurn: () => loadRecentTurn(sessionID),
+          log,
+        });
+        if (result.kind === "captured" && result.path) {
+          log(`flush ${trigger}: appended -> ${result.path}${note}`);
+          // The daily file only grows, so only its new block needs indexing -- the
+          // same tail path the ordinary capture uses.
+          await indexAppended(result.path);
+        } else if (result.kind === "failed") {
+          log(`flush ${trigger}: failed -- ${result.detail ?? "?"}${note}`);
+        } else if (result.kind !== "already") {
+          log(`flush ${trigger}: skipped (${result.detail ?? "?"})`);
+        }
+        // `already` stays silent on purpose: the occupancy gate is re-evaluated on
+        // every turn for as long as the session runs above the threshold, and a
+        // marker hit is the expected answer to all but the first of them.
+      } catch (error) {
+        log(`flush ${trigger}: threw`, error);
       }
-      // `already` stays silent on purpose: the occupancy gate is re-evaluated on
-      // every turn for as long as the session runs above the threshold, and a
-      // marker hit is the expected answer to all but the first of them.
-    } catch (error) {
-      log(`flush ${trigger}: threw`, error);
-    } finally {
-      flushInFlight = false;
-    }
+    })();
+    flushInFlight.set(key, pending);
+    try { await pending; }
+    finally { flushInFlight.delete(key); }
   };
   // The flush occupancy gate runs once per inbound user prompt. Upstream runs it once
   // per user turn, in reply preparation (`reply-agent-turn-preparation.ts:568`,
@@ -222,10 +248,10 @@ export async function createFlushHooks(params: FlushHooksParams): Promise<{
   // must not wait for it.
   await ctx.session.hook("prompt", async (event) => {
     const sessionID = event.sessionID;
-    if (typeof sessionID !== "string" || sessionID.length === 0) return;
-    void (async () => {
+    if (isClosed() || typeof sessionID !== "string" || sessionID.length === 0) return;
+    runBackground((async () => {
       const occupancy = await readOccupancy(sessionID);
-      if (!occupancy || occupancy.window <= 0) return;
+      if (isClosed() || !occupancy || occupancy.window <= 0) return;
       if (
         shouldFlushForOccupancy({
           totalTokens: occupancy.used,
@@ -234,12 +260,13 @@ export async function createFlushHooks(params: FlushHooksParams): Promise<{
         })
       ) {
         await maybeFlush(sessionID, "occupancy", {
+          cycleID: occupancy.cycleID,
           note:
             `context ${Math.round((occupancy.used / occupancy.window) * 100)}% of ` +
             `${occupancy.window} tokens`,
         });
       }
-    })();
+    })());
   });
   return { maybeFlush };
 }

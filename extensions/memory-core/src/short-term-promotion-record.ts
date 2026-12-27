@@ -9,6 +9,7 @@ import { uniqueStrings } from "openclaw/plugin-sdk/string-coerce-runtime";
 import pLimit from "p-limit";
 import { deriveConceptTags } from "./concept-vocabulary.js";
 import {
+  listForgottenMemoryEntryKeys,
   listMemorySessionTombstones,
   recordMemoryEntryOrigins,
   type MemoryEntryOrigin,
@@ -37,6 +38,9 @@ import {
   truncateShortTermSnippet,
 } from "./short-term-promotion-utils.js";
 import { resolveMemoryCoreNowMs, resolveMemoryCoreTimestamp } from "./time.js";
+import { createShortTermRecallSourceVersion, readShortTermRecallSourceVersion,
+  type ShortTermRecallSourceVersion } from "./short-term-recall-source.js";
+import { MEMORY_AGENT_ID } from "./memory-forget-guards.js";
 
 // One recall batch can inspect every retained entry; cap filesystem pressure.
 const SHORT_TERM_SOURCE_FILE_CHECK_CONCURRENCY = 32;
@@ -141,6 +145,7 @@ export async function recordShortTermRecalls(params: {
     MemorySearchResult & {
       identitySnippet?: string;
       sessionOrigin?: SessionEntryOrigin;
+      sourceVersion?: ShortTermRecallSourceVersion;
       query?: string;
       signalCount?: number;
       dayBucket?: string;
@@ -193,6 +198,7 @@ export async function recordShortTermRecalls(params: {
   const todayBucket = formatMemoryDreamingDay(nowMs, params.timezone);
   await withMemoryWorkspaceLock(workspaceDir, async () => {
     const store = await readStore(workspaceDir, nowIso);
+    const forgottenEntryKeys = new Set(listForgottenMemoryEntryKeys(MEMORY_AGENT_ID));
     const forgottenByAgent = new Map<string, Set<string>>();
     for (const [agentId, sessionIds] of sourceSessions) {
       forgottenByAgent.set(
@@ -215,6 +221,7 @@ export async function recordShortTermRecalls(params: {
       return;
     }
     const origins: MemoryEntryOrigin[] = [];
+    const recorded: typeof admitted = [];
     for (const result of admitted) {
       const normalizedPath = normalizeMemoryPath(result.path);
       const rawSnippet = normalizeSnippet(result.snippet);
@@ -248,22 +255,30 @@ export async function recordShortTermRecalls(params: {
           : undefined;
       // Non-daily writers retain their path-qualified identity unless daily
       // ingestion has already established the canonical claim entry.
-      const claimKey =
-        signalType === "daily"
-          ? buildDailyClaimEntryKey(claimHash)
-          : buildEntryKey({
-              path: normalizedPath,
-              startLine: Math.max(1, Math.floor(result.startLine)),
-              endLine: Math.max(1, Math.floor(result.endLine)),
-              source: "memory",
-              claimHash,
-            });
+      const dailyClaimKey = buildDailyClaimEntryKey(claimHash);
+      const sourceClaimKey = buildEntryKey({
+        path: normalizedPath,
+        startLine: Math.max(1, Math.floor(result.startLine)),
+        endLine: Math.max(1, Math.floor(result.endLine)),
+        source: "memory",
+        claimHash,
+      });
+      const claimKey = signalType === "daily" ? dailyClaimKey : sourceClaimKey;
       const dailyClaimEntry =
-        signalType === "daily" ? undefined : store.entries[buildDailyClaimEntryKey(claimHash)];
+        signalType === "daily" ? undefined : store.entries[dailyClaimKey];
       const key =
         nonDailyEntry?.key ??
         dailyClaimEntry?.key ??
         (signalType !== "recall" || store.entries[claimKey] ? claimKey : buildEntryKey(result));
+      // OpenClaw rechecks sessionOrigin under this lock. OpenCode file hits may
+      // lack that field, so honor their durable entry tombstones as well. Check
+      // the existing signal-key forms before a later writer can switch forms;
+      // these identities do not infer ownership from current files or snippets.
+      if ([key, buildEntryKey(result), sourceClaimKey, dailyClaimKey].some(
+        candidate => forgottenEntryKeys.has(candidate),
+      )) {
+        continue;
+      }
       const existing = store.entries[key];
       const score = clampScore(result.score);
       const effectiveQuery =
@@ -354,6 +369,16 @@ export async function recordShortTermRecalls(params: {
         ...(projectKey ? { projectKey } : {}),
         ...(existing?.promotedAt ? { promotedAt: existing.promotedAt } : {}),
       };
+      // The retrieval generation must already bind the incoming projection.
+      // Never read today's file to manufacture evidence for a historical hit.
+      // Daily claim merging can preserve another path/range; it cannot inherit
+      // this source's generation even when the normalized text is identical.
+      const sourceVersion = readShortTermRecallSourceVersion(result.sourceVersion, result);
+      const stored = store.entries[key];
+      if (sourceVersion && stored.path === normalizedPath &&
+          stored.startLine === result.startLine && stored.endLine === result.endLine) {
+        stored.sourceVersion = createShortTermRecallSourceVersion(stored, sourceVersion.fileHash);
+      }
       if (result.sessionOrigin) {
         origins.push({
           entryKey: key,
@@ -364,6 +389,10 @@ export async function recordShortTermRecalls(params: {
           observedAt: sourceProvenance.observedAt,
         });
       }
+      recorded.push(result);
+    }
+    if (recorded.length === 0) {
+      return;
     }
     // Reserve lineage before publishing candidates. A failed provenance write
     // must not leave durable staged content without its source-session facts.
@@ -382,8 +411,8 @@ export async function recordShortTermRecalls(params: {
       type: "memory.recall.recorded",
       timestamp: nowIso,
       query,
-      resultCount: admitted.length,
-      results: admitted.map((result) => ({
+      resultCount: recorded.length,
+      results: recorded.map((result) => ({
         path: normalizeMemoryPath(result.path),
         startLine: Math.max(1, Math.floor(result.startLine)),
         endLine: Math.max(1, Math.floor(result.endLine)),
@@ -396,7 +425,7 @@ export async function recordShortTermRecalls(params: {
         buildMemoryRecallSkippedEvent({
           timestamp: nowIso,
           query,
-          eligibleResultCount: admitted.length,
+          eligibleResultCount: recorded.length,
           skipped,
         }),
       );

@@ -27,8 +27,8 @@ type ReindexCounts = {
   skipped?: number;
   pruned?: number;
   embedded?: number;
-  documents?: number;
-  units?: number;
+  sources?: number;
+  chunks?: number;
   vectors?: number;
 };
 
@@ -40,7 +40,7 @@ function describe(t: (key: string, vars?: Record<string, string>) => string, m: 
   if ((m.skipped ?? 0) > 0) lines.push(t("reindex-unchanged", { count: n(m.skipped) }));
   if ((m.pruned ?? 0) > 0) lines.push(t("reindex-pruned", { count: n(m.pruned) }));
   lines.push(t("reindex-embedded", { count: n(m.embedded) }));
-  lines.push(t("reindex-index-now", { documents: n(m.documents), units: n(m.units), vectors: n(m.vectors) }));
+  lines.push(t("reindex-index-now", { documents: n(m.sources), units: n(m.chunks), vectors: n(m.vectors) }));
   return lines;
 }
 
@@ -56,13 +56,14 @@ function describe(t: (key: string, vars?: Record<string, string>) => string, m: 
  * the default location empty). That message is shown as a toast and kept inline: a
  * toast alone fades before you have read the path out of it.
  */
-export function ReindexRow({ embedEnabled }: { embedEnabled: boolean }) {
+export function ReindexRow({ embedEnabled, onComplete }: { embedEnabled: boolean; onComplete: () => void }) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  async function run() {
+  async function run(embed: boolean) {
+    if (busy || (embed && !embedEnabled)) return;
     setBusy(true);
     setError(null);
     setReport(null);
@@ -75,7 +76,7 @@ export function ReindexRow({ embedEnabled }: { embedEnabled: boolean }) {
         // first-time embed on a real store has more than 64 chunks -- at the default
         // it would reindex everything, embed 64, and report a partial success that
         // reads like the rest were impossible. 500 is the tool's cap.
-        body: JSON.stringify({ embed: true, embedBudget: 500 }),
+        body: JSON.stringify(embed ? { embed, embedBudget: 500 } : { embed }),
         // The walk plus embedding is minutes of work on a real memory store, well
         // past the 30s default -- and the request must not be cut off halfway,
         // because a half-embedded index is the confusing outcome.
@@ -83,10 +84,11 @@ export function ReindexRow({ embedEnabled }: { embedEnabled: boolean }) {
       });
       if (result.success && result.data) {
         setReport(describe(t, result.data.metadata ?? {}).join("\n"));
+        onComplete();
       } else {
         const message = result.error ?? t("reindex-failed");
         setError(message);
-        toast.error(t("reindex-no-model-title"), { description: message });
+        toast.error(t("reindex-failed"), { description: message });
       }
     } finally {
       setBusy(false);
@@ -94,25 +96,29 @@ export function ReindexRow({ embedEnabled }: { embedEnabled: boolean }) {
   }
 
   return (
-    <div className="grid gap-1.5 sm:grid-cols-[minmax(0,15rem)_minmax(0,1fr)] sm:items-start sm:gap-4">
+    <div className="grid gap-3">
       <div className="min-w-0 space-y-0.5">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="text-sm font-medium">{t("reindex-label")}</span>
         </div>
-        <p className="truncate font-mono text-xs text-muted-foreground">POST /api/reindex</p>
+        <p className="text-sm text-muted-foreground">手动修改文件后，可以重新扫描所有项目和已启用的参考文档。仅更新文本索引时不会调用向量模型。</p>
       </div>
 
       <div className="min-w-0 space-y-1.5">
-        <Button size="sm" disabled={busy} onClick={() => void run()}>
+        <div className="flex flex-wrap gap-2">
+        <Button size="sm" disabled={busy} onClick={() => void run(false)}>
           {busy ? (
             <>
               <RefreshCw className="me-1.5 inline size-3 animate-spin" />
               {t("reindex-running")}
             </>
           ) : (
-            t("reindex-run")
+            "更新文本索引"
           )}
         </Button>
+        <Button size="sm" variant="outline" disabled={busy || !embedEnabled} onClick={() => void run(true)}>{t("reindex-run")}</Button>
+        </div>
+        {embedEnabled ? <p className="text-sm text-muted-foreground">生成向量会使用本地模型，每次最多处理 500 个片段。</p> : null}
 
         {!embedEnabled ? (
           <p className="text-sm text-muted-foreground">{t("reindex-needs-embed")}</p>
@@ -124,7 +130,7 @@ export function ReindexRow({ embedEnabled }: { embedEnabled: boolean }) {
         ) : null}
 
         {report ? (
-          <pre className="overflow-x-auto rounded-lg border border-border bg-muted/40 p-2.5 text-sm whitespace-pre-wrap">
+          <pre role="status" className="overflow-x-auto rounded-lg border border-border bg-muted/40 p-2.5 text-sm whitespace-pre-wrap">
             {report}
           </pre>
         ) : null}

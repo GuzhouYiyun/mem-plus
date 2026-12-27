@@ -20,14 +20,16 @@
 //   `plugin/src/standing-intents.ts` already writes under. It is named here once so
 //   the lineage rows a forget selects are the rows promotion wrote.
 import fs from "node:fs/promises";
+import path from "node:path";
 import { listMemoryEntryOrigins, recordMemorySessionTombstones } from "../../extensions/memory-core/src/memory-entry-origins.js";
 import { forgetMemoryEntries, type MemoryForgetReport } from "../../extensions/memory-core/src/memory-forget.js";
-import { discoverHomeFiles } from "./memory-scan.js";
 import { memoryHomeDir } from "./paths.js";
+import { MEMORY_AGENT_ID } from "../../extensions/memory-core/src/memory-forget-guards.js";
+import { DREAMS_FILENAMES } from "../../extensions/memory-core/src/dreaming-dreams-file.js";
 import type { DatabaseSync } from "node:sqlite";
 
 /** The single agent mem-plus runs. Matches `standing-intents.ts`. */
-const AGENT_ID = "main";
+const AGENT_ID = MEMORY_AGENT_ID;
 
 export type ForgetInput = {
   sessionIds?: string[];
@@ -47,17 +49,50 @@ export type ForgetInput = {
  */
 const DREAMS_FILENAME = "DREAMS.md";
 
-async function listForgetableFiles(memoryHome: string): Promise<string[]> {
-  const discovered = await discoverHomeFiles();
-  const files = discovered.map((entry) => entry.file);
-  try {
-    const dreams = `${memoryHome}\\${DREAMS_FILENAME}`.replace(/\\/g, "/");
-    await fs.stat(dreams);
-    files.push(dreams.replace(/\//g, "\\"));
-  } catch {
-    // No dream diary yet, which is the normal state for a fresh install.
+export async function listForgetableFiles(memoryHome: string): Promise<string[]> {
+  // Unlike ordinary discovery, forget must cover cold copies and must fail
+  // visibly on unreadable/truncated trees. Never follow a directory junction.
+  const files: string[] = [];
+  const walk = async (target: string, depth = 0): Promise<void> => {
+    let info;
+    try { info = await fs.lstat(target); }
+    catch (error) {
+      // No dream diary yet, which is the normal state for a fresh install.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    if (info.isSymbolicLink()) throw new Error("Cannot forget memory through a symbolic link or junction");
+    if (depth > 16 || files.length >= 50_000) throw new Error("Memory forget file inventory exceeds its safety limit");
+    if (info.isDirectory()) {
+      for (const entry of await fs.readdir(target)) await walk(path.join(target, entry), depth + 1);
+    } else if (info.isFile() && target.toLowerCase().endsWith(".md")) {
+      files.push(target);
+    }
+  };
+  await walk(path.join(memoryHome, "memory"));
+  await walk(path.join(memoryHome, "archive"));
+  for (const name of new Set(["MEMORY.md", "memory.md", DREAMS_FILENAME, ...DREAMS_FILENAMES])) {
+    await walk(path.join(memoryHome, name));
   }
-  return files;
+  // Windows aliases upper/lowercase root filenames to the same physical file.
+  return [...new Map(files.map(file => [process.platform === "win32" ? file.toLowerCase() : file, file])).values()];
+}
+
+export async function readForgetFile(memoryHome: string, file: string): Promise<string> {
+  const root = await fs.realpath(memoryHome);
+  const canonical = await fs.realpath(file);
+  const relative = path.relative(root, canonical);
+  if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)) {
+    throw new Error("Memory forget path escapes the memory home");
+  }
+  const bytes = await fs.readFile(canonical);
+  const content = bytes.toString("utf8");
+  // Match legacy migration's byte-preserving read. Lossy decoding would let a
+  // shared-file rewrite replace unrelated invalid bytes with U+FFFD.
+  if (!Buffer.from(content).equals(bytes)) {
+    throw Object.assign(new Error("Cannot forget memory from a file with invalid UTF-8"), { code: "MEMORY_FORGET_INVALID_UTF8" });
+  }
+  return content;
 }
 
 export async function forget(
@@ -71,13 +106,12 @@ export async function forget(
     ...(input.sessionIds ? { sessionIds: input.sessionIds } : {}),
     ...(input.hookSources ? { hookSources: input.hookSources } : {}),
     ...(input.participants ? { participants: input.participants } : {}),
-    ...(input.since ? { since: input.since } : {}),
+    ...(input.since !== undefined ? { since: input.since } : {}),
     dryRun: input.dryRun,
-    readFile: (absolutePath) => fs.readFile(absolutePath, "utf8"),
+    readFile: (absolutePath) => readForgetFile(memoryHome, absolutePath),
     listMemoryFiles: () => listForgetableFiles(memoryHome),
     listOrigins: async (agentId) => listMemoryEntryOrigins({ agentId }),
-    markForgotten: ({ agentId, sessionIds }) =>
-      recordMemorySessionTombstones({ agentId, sessionIds }),
+    markForgotten: (selection) => recordMemorySessionTombstones(selection),
     // Upstream's purge reaches its index through a worker borrowing openclaw's agent
     // database. mem-plus's index is the plugin's own `index.db`, so it is handed over
     // directly. Null when the retrieval runtime is not registered -- the file scrub

@@ -8,6 +8,8 @@ import {
   writeMemoryCoreWorkspaceEntries,
   writeMemoryCoreWorkspaceEntry,
 } from "./dreaming-state.js";
+import { listForgottenMemoryEntryKeys } from "./memory-entry-origins.js";
+import { MEMORY_AGENT_ID } from "./memory-forget-guards.js";
 import type {
   ShortTermPhaseSignalEntry,
   ShortTermPhaseSignalStore,
@@ -84,6 +86,14 @@ export async function readStore(
     await readShortTermStore(workspaceDir, "recall", nowIso),
     nowIso,
   );
+  // OpenClaw normalizes this runtime view before applying retention. OpenCode
+  // commits forget tombstones before its separate KV purge, which may fail.
+  // Recheck after the read settles; leave raw retry rows untouched and keep
+  // forgotten rows out of rankings, phase signals, stats and dream prompts.
+  const forgottenKeys = new Set(listForgottenMemoryEntryKeys(MEMORY_AGENT_ID));
+  for (const key of Object.keys(store.entries)) {
+    if (forgottenKeys.has(key)) delete store.entries[key];
+  }
   enforceShortTermRecallStoreRetention(store);
   return store;
 }

@@ -28,7 +28,10 @@ import type { EventView, PluginContext } from "./opencode.js";
  * before lookup, so they are not listed here.
  */
 const EVENT_ALIASES: Readonly<Record<string, string>> = {
+  "session.deleted": "session.deleted",
   "session.inbox.enqueued": "session.inbox.enqueued",
+  "session.inbox.cancelled": "session.inbox.cancelled",
+  "session.revert.committed": "session.revert.committed",
   // `started` is the pre-compaction signal the flush hangs off; `ended` keeps its
   // own name rather than collapsing into `session.compacted`, because "the
   // compaction finished" and "the compaction is about to start" are different
@@ -36,6 +39,7 @@ const EVENT_ALIASES: Readonly<Record<string, string>> = {
   "session.compaction.started": "session.compaction.started",
   "session.compaction.ended": "session.compacted",
   "session.compacted": "session.compacted",
+  "session.execution.started": "session.execution.started",
   "session.execution.succeeded": "session.execution.succeeded",
   "session.execution.failed": "session.execution.failed",
   "session.execution.interrupted": "session.execution.interrupted",
@@ -102,6 +106,7 @@ export function unwrapEvent(raw: unknown): EventView | undefined {
           ? ((data.info as Record<string, unknown>).id as string)
           : undefined),
       inboxID: typeof data.inboxID === "string" ? data.inboxID : undefined,
+      to: typeof data.to === "string" ? data.to : undefined,
       // Optional in the event's own schema, so both this and the envelope id are
       // read: the flush needs one stable id per compaction and either will do.
       inputID: typeof data.inputID === "string" ? data.inputID : undefined,

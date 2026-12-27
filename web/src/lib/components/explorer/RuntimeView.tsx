@@ -8,6 +8,7 @@ import { Input } from "$lib/components/ui/input";
 import { Picker, type PickerOption } from "$lib/components/ui/picker";
 import { Switch } from "$lib/components/ui/switch";
 import { useI18n } from "$lib/i18n";
+import { ROUTES } from "$lib/router";
 
 type RuntimeVariant = "vulkan" | "cuda" | "cpu";
 /** 列表行的 id：三个真变体（harmony/office 行已按机主 2026-11-05 指令删除）。 */
@@ -63,7 +64,7 @@ type RuntimeStatus = {
   variantSelected: RuntimeVariant;
   variantActive: RuntimeVariant;
   variantPending: boolean;
-  /** 自动对齐把 runtime.json 写新后：重启 OpenCode 生效（换 spawn 用的运行时）。 */
+  /** 自动对齐把 runtime.json 写新后：重启 OpenCode 生效（换 spawn 用的推理引擎版本）。 */
   tagPending: boolean;
   autoPrepareRuntime: boolean;
   autoDeleteRuntime: boolean;
@@ -122,7 +123,7 @@ function CardRow({
 }
 
 /**
- * 运行时页：LM Studio Runtime 设置页的布局移植（机主 2026-11-04 拍板：
+ * 推理引擎页：LM Studio Runtime 设置页的布局移植（机主 2026-11-04 拍板：
  * 「布局格式功能一致，配色风格用我们的」，且三件被砍过的件逐件做真功能——
  * 自动补下开关、更新通道、搜索/过滤都接真配置与真过滤）。蓝本来自本机
  * LM Studio 的字符串定点抽取（REA 对 36.9MB 单行 webpack 包解析失败，
@@ -381,8 +382,12 @@ export function RuntimeView() {
       ) : null}
 
       <section className="flex min-h-0 flex-1 flex-col rounded-xl border border-border bg-card">
-        <div className="shrink-0 space-y-2 p-4">
+        <div className="runtime-summary shrink-0 space-y-2">
           <div className="flex flex-wrap items-center gap-2">
+            <Cpu aria-hidden="true" className="size-5 text-primary" />
+            <h2 className="font-semibold">{t("rt-service-heading")}</h2>
+            {status ? <Badge variant="secondary">{!status.embedEnabled ? "已关闭" : !status.embedModelPresent ? "缺少模型" : status.service ? t("rt-service-up") : "未连接"}</Badge> : null}
+            {status?.service ? <span className="text-sm">{variantLabel(status.variantActive)}</span> : null}
             {status && !status.tagKnown ? <Badge variant="secondary">{t("rt-runtime-tag-bad")}</Badge> : null}
             <Button
               variant="outline"
@@ -395,6 +400,15 @@ export function RuntimeView() {
               <RefreshCw className={`size-4 ${loading ? "animate-spin" : ""}`} />
             </Button>
           </div>
+          {status ? <div className="space-y-1 text-sm text-muted-foreground">
+            <p>{!status.embedEnabled ? "向量检索已关闭，仍可使用关键词查找记忆。" : !status.embedModelPresent ? "没有找到向量模型，请检查模型目录和文件名。" :
+              `${status.embedModelPath.split(/[\\/]/).pop()} · ${status.service?.loadedEmbed ? t("rt-loaded-yes") : "模型尚未加载"}`}</p>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <a className="text-primary underline-offset-4 hover:underline" href={`${ROUTES.config}#向量检索`}>设置向量模型</a>
+              <a className="text-primary underline-offset-4 hover:underline" href={ROUTES.manage}>维护索引</a>
+              {status.missing > 0 ? <span>{status.missing} 个片段没有向量</span> : null}
+            </div>
+          </div> : null}
           {/* 变体「待重启」横幅回来了（2026-11-06：选中不再起服务，服务在跑且
               引擎还是旧的时，只有重启 OpenCode 才能换过来）。tagPending 仍在：
               自动对齐写新 runtime.json 后要重载才换 spawn 用的目录。 */}
@@ -433,7 +447,7 @@ export function RuntimeView() {
           ) : null}
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden pb-2 [scrollbar-gutter:stable]">
+        <div className="runtime-details min-h-0 flex-1 overflow-auto">
           {!status && !error ? (
             <div className="px-4 py-3 text-sm text-muted-foreground">…</div>
           ) : status ? (
@@ -442,10 +456,11 @@ export function RuntimeView() {
               <Heading>{t("rt-sel-heading")}</Heading>
               <Card>
                 <CardRow
-                  label="GGUF"
+                  label={<label htmlFor="runtime-backend">默认引擎</label>}
                   stackOnMobile
                   children={
                     <Picker
+                      id="runtime-backend"
                       className="w-full sm:w-80"
                       value={status.variantSelected}
                       options={engineOptions}
@@ -483,16 +498,20 @@ export function RuntimeView() {
                 {/* 搜索与过滤紧贴引擎列表，窄屏自然换行。 */}
                 <Heading>{t("rt-engines-heading")}</Heading>
                 <div className="flex flex-wrap items-center gap-2 px-4 pb-2">
-                  <div className="relative w-48">
+                  <div className="engine-search relative">
                     <Search className="pointer-events-none absolute start-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                     <Input
+                      type="search"
+                      aria-label="搜索引擎名称"
                       className="ps-8"
-                      placeholder={t("rt-filter-search")}
+                      placeholder="搜索 CPU、Vulkan 或 CUDA"
                       value={filterQuery}
                       onChange={(event) => setFilterQuery(event.target.value)}
                     />
                   </div>
+                  <label htmlFor="runtime-filter" className="sr-only">兼容性筛选</label>
                   <Picker
+                    id="runtime-filter"
                     className="w-32"
                     value={filterCompat}
                     options={[
@@ -595,7 +614,7 @@ export function RuntimeView() {
                             <Button
                               size="sm"
                               className="h-7 px-2.5 text-xs"
-                              disabled={!usable || v.preparing || busyAny}
+                              disabled={!usable || !v.compatible || v.preparing || busyAny}
                               onClick={() => void prepareRow(v, false)}
                             >
                               {v.preparing ? <RefreshCw className="size-3 animate-spin" /> : null}
@@ -612,7 +631,8 @@ export function RuntimeView() {
                                 variant="ghost"
                                 size="icon"
                                 className="size-8"
-                                aria-label="更多操作"
+                                aria-label={`${v.label} 更多操作`}
+                                aria-expanded={menuFor === v.id}
                                 disabled={!usable}
                                 onClick={() => setMenuFor(menuFor === v.id ? null : v.id)}
                               >
@@ -625,7 +645,7 @@ export function RuntimeView() {
                                     <button
                                       type="button"
                                       className="w-full px-3 py-1.5 text-start text-sm hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
-                                      disabled={v.preparing || busyAny}
+                                      disabled={!v.compatible || v.preparing || busyAny}
                                       onClick={() => void prepareRow(v, true)}
                                     >
                                       {t("rt-menu-redownload")}

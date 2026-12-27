@@ -28,13 +28,13 @@ import { matchStandingIntentsForPrompt } from "./standing-intents.js";
 import {
   runDeepRecall,
   readDeepRecallConfig,
-  buildRecallOutcomePrefix,
 } from "./deep-recall.js";
 import type { RecallPushLane } from "./recall-push.js";
 import { asSessionMessage, type PluginContext, type SessionMessageView } from "./opencode.js";
-import { activeProjectKeys, prepareActiveProjectKey } from "./project-key.js";
+import { resolveProjectKey } from "./project-key.js";
 import { noteDeepRecall } from "./recall-taint.js";
 import { projectSlug } from "./paths.js";
+import { loadLegacyPreferenceAdmission, type PreferenceAdmission } from "./semantic-preference-scope.js";
 
 /** OpenCode's `SystemPart` text shape, as the hook's `system` array accepts it. */
 type TextSystemPart = { readonly type: "text"; readonly text: string };
@@ -90,7 +90,8 @@ export async function installMemoryInjection(params: {
   workspaceDir: string;
   log: (message: string, detail?: unknown) => void;
   /** Lane 2's tool allowlist, resolved from the tools the agent already has. */
-  recallTools?: () => readonly import("./memory-tools.js").MemoryTool[];
+  recallTools?: (preferences?: PreferenceAdmission) => readonly import("./memory-tools.js").MemoryTool[];
+  model?: import("./model/config.js").HostedModelRef;
   /** Embed fallback for the upstream recall-intent regexes; see `recall-intent-embed.ts`. */
   intentEmbedGate?: import("./recall-intent-embed.js").RecallIntentGate;
   /**
@@ -103,14 +104,6 @@ export async function installMemoryInjection(params: {
   const verdicts = new Map<string, Verdict>();
   const recallConfig = readDeepRecallConfig(params.options);
 
-  // Upstream's active repository keys, per session. Deliberately NOT the project slug:
-  // `projectSlug` hashes the *path*, so two clones of one repository get different keys
-  // and one repository opened at two paths gets two. Upstream's key is the normalised
-  // `origin` remote (see project-key.ts), and the set is per session and never
-  // persisted -- a fresh conversation starts with an empty set and therefore inherits
-  // no curated memory from a repository it is not working in.
-  const activeKeys = (sessionID: string): string[] => [...activeProjectKeys(sessionID)];
-
   // Stage 1 -- decide. Once per inbound user prompt.
   const prompt = await params.ctx.session.hook("prompt", async (event) => {
     // A new prompt retires the previous verdict first, so a turn that decides nothing
@@ -119,17 +112,19 @@ export async function installMemoryInjection(params: {
     const message = event.prompt?.text ?? "";
     if (message.trim().length === 0) return;
     try {
-      // Upstream prepares the repository when a turn runs in it, and that preparation
-      // is what makes its entries eligible. Awaited rather than fired: the gate below
-      // reads the set immediately, and reading it a tick early would return the
-      // previous turn's keys.
-      await prepareActiveProjectKey(event.sessionID, params.workspaceDir);
-      const activeProjectKeys = activeKeys(event.sessionID);
+      // Repository annotations follow origin. Daily files follow the local directory.
+      const activeProjectKeys = [await resolveProjectKey(params.workspaceDir)];
+      const preferences = await loadLegacyPreferenceAdmission({
+        ctx: params.ctx, sessionID: event.sessionID, workspaceDir: params.workspaceDir,
+        message, messageID: event.messageID, model: params.model, log: params.log,
+      });
       const trigger = await resolveTriggerRecall({
+        preferences,
         db: params.db,
         message,
         activeProjectKeys,
         currentProject: projectSlug(params.workspaceDir),
+        workspaceDir: params.workspaceDir,
         signal: undefined,
         onError: (why) => params.log("trigger recall query failed", why),
       });
@@ -139,7 +134,7 @@ export async function installMemoryInjection(params: {
       const deep = await runDeepRecall({
         ctx: params.ctx,
         config: recallConfig,
-        tools: params.recallTools?.() ?? [],
+        tools: params.recallTools?.(preferences) ?? [],
         message,
         conversationContext: message,
         searchQuery: message,
@@ -154,24 +149,28 @@ export async function installMemoryInjection(params: {
       const push =
         params.recallPush &&
         !trigger.hasStrongHit &&
-        deep.context === buildRecallOutcomePrefix("skipped-no-recall-intent")
+        (deep.reason === "no-recall-intent" || deep.reason === "mode-off")
           ? await params.recallPush.evaluate({
               db: params.db,
               sessionID: event.sessionID,
+              workspaceDir: params.workspaceDir,
               message,
               activeProjectKeys,
+              preferences,
             })
           : undefined;
       verdicts.set(event.sessionID, {
         trigger: trigger.context,
         project: prepareProjectMemoryBootstrap({
           db: params.db,
+          workspaceDir: params.workspaceDir,
           activeProjectKeys,
           log: params.log,
         }),
         deep: deep.context ?? undefined,
         push,
         standing: await matchStandingIntentsForPrompt({
+          preferences,
           workspaceDir: params.workspaceDir,
           prompt: message,
           log: params.log,
@@ -184,7 +183,7 @@ export async function installMemoryInjection(params: {
       // `prompt` hook carries that identity as `messageID`. The snapshot writer withholds
       // the whole turn on that key, which is upstream's exclusion at
       // `session-files.ts:788-794`. See `recall-taint.ts`.
-      if (deep.context) {
+      if (deep.reason === "summary") {
         noteDeepRecall(event.messageID);
       }
     } catch (error) {

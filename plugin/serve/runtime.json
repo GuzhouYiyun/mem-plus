@@ -1,20 +1,20 @@
 {
-  "tag": "b12138",
+  "tag": "b13729",
   "assets": {
     "vulkan": {
-      "sha256": "5fd9523dc1d4ce634a697d760addf5722ec8f7f2dc722234c75124d506d3bb41",
-      "sizeBytes": 37677878
+      "sha256": "7d44fb73f38344cdcf69d92e1617586d34074e32ac7ec53c9c27d924f772edb2",
+      "sizeBytes": 31196067
     },
     "cpu": {
-      "sha256": "aa345c7052ef2d03814a3d5a13bd55e70bc27057ee3021d8371199f6ae67e355",
-      "sizeBytes": 24728204
+      "sha256": "3b6294cce190079e62d8d331557991d0ce88108451f1d34b4b187679eb6e1f4a",
+      "sizeBytes": 27791543
     },
     "cuda": {
-      "variant": "cuda-13.4",
-      "sha256": "55976a7f4a2d711e84b092bbf653fe29a1df538baad8fd5b35f6d214ccef13c1",
-      "sizeBytes": 170766413,
-      "cudartSha256": "738f8c251ac22b70c3ae6f83a10cf222725df0395246a2cf58f32bdb85fbe668",
-      "cudartSizeBytes": 423535356
+      "variant": "cuda-12.4",
+      "sha256": "26377c007dbbbff7406965080f86945ebed141435567a11467a517468c1f29f3",
+      "sizeBytes": 392404379,
+      "cudartSha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
+      "cudartSizeBytes": 391443627
     }
   }
 }

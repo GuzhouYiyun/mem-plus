@@ -21,6 +21,7 @@ import { runPromotionRound } from "./promotion.js";
 import { runSelfGeneratedRehearsalRound } from "./rehearsal.js";
 import { applySemanticRewardGate } from "./semantic-reward.js";
 import { dreamingMarker, memoryHomeDir, MEMORY_FILE_NAME } from "./paths.js";
+import { withArchiveReadActivity } from "./memory-archive.js";
 import type { PluginContext } from "./opencode.js";
 
 export type DreamingRunDeps = {
@@ -221,5 +222,5 @@ export function createDreamingRun(deps: DreamingRunDeps): () => Promise<void> {
       log("dreaming sweep failed", error);
     }
   };
-  return maybeRunDreaming;
+  return () => withArchiveReadActivity(memoryHomeDir(), maybeRunDreaming);
 }

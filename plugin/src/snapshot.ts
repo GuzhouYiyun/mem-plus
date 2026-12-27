@@ -20,9 +20,21 @@
 //   themselves. Both are indexed, so `memory_search` can surface either.
 import fs from "node:fs/promises";
 import path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { readDurableMessagePage, snapshotTurnReader, type DurableMessagePageReader } from "./capture-deps.js";
 import { formatMemoryDreamingDay } from "../../extensions/memory-core/src/capture/day.js";
-import { memoryDir, titleSlug } from "./paths.js";
-import { excludeRecalledMemoryTurns } from "./recall-taint.js";
+import { listPendingCapturePrompts } from "../../extensions/memory-core/src/capture/landing.js";
+import { CAPTURE_DEFAULT_MAX_RETRIES } from "../../extensions/memory-core/src/capture/constants.js";
+import { memoryDir, memoryHomeDir, titleSlug } from "./paths.js";
+import { withMemoryWorkspaceLock } from "../../extensions/memory-core/src/memory-workspace-lock.js";
+import { deleteMemoryCoreWorkspaceEntry, readMemoryCoreWorkspaceEntry, writeMemoryCoreWorkspaceEntry } from "../../extensions/memory-core/src/dreaming-state.js";
+import { isPidDefinitelyDead } from "../../src/plugin-sdk/process-runtime.js";
+import { isMemorySessionForgotten } from "../../extensions/memory-core/src/memory-forget-guards.js";
+import { recordSnapshotArchiveIdentity, withArchiveReadActivity } from "./memory-archive.js";
+import { excludeRecalledMemoryTurns, isRecalledMemoryTurn } from "./recall-taint.js";
+import { hashText } from "../../packages/memory-host-sdk/src/host/hash.js";
+import { fileVersion } from "./index-publication.js";
+import { snapshotDestination } from "./snapshot-paths.js";
 import {
   asSessionMessage,
   type PluginContext,
@@ -184,18 +196,102 @@ export function renderSessionSnapshot(params: {
   return `${lines.join("\n")}\n`;
 }
 
-async function writeFileAtomicish(filePath: string, content: string): Promise<void> {
+type PublishRename = (rename: () => Promise<void>) => Promise<void>;
+
+async function writeFileAtomicish(filePath: string, content: string, publish: PublishRename): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   // Upsert, not append: a snapshot describes the session as of now, so the previous
   // contents are stale by construction. A crash mid-write is repaired by the next
   // `session.execution.succeeded`.
-  await fs.writeFile(filePath, content, "utf-8");
+  const temporary = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temporary, content, { encoding: "utf-8", flag: "wx" });
+    await publish(() => fs.rename(temporary, filePath));
+  } finally {
+    await fs.rm(temporary, { force: true });
+  }
+}
+
+/** Read the durable timeline, never the compacted model-context projection. */
+async function readSnapshotMessages(sessionID: string, readPage: DurableMessagePageReader): Promise<readonly unknown[]> {
+  const messages: unknown[] = [];
+  const cursors = new Set<string>();
+  const ids = new Set<string>();
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await readPage(sessionID, cursor);
+    for (const raw of page.data) {
+      const id = asSessionMessage(raw).id;
+      if (id && ids.has(id)) continue;
+      if (id) ids.add(id);
+      messages.push(raw);
+    }
+    const next = page.cursor?.next;
+    if (!next) return messages.reverse();
+    if (cursors.has(next)) throw new Error("snapshot transcript pagination repeated a cursor");
+    cursors.add(next);
+    cursor = next;
+  }
 }
 
 export type SnapshotResult = {
   path: string;
   bytes: number;
+  /** Hash of rendered contents; use with `stamp` to fence concurrent replacement. */
+  contentHash: string;
+  /** Filesystem identity captured after the atomic write. */
+  stamp: string;
+  restoredTurn?: ReturnType<typeof snapshotTurnReader>;
 };
+
+// Workspace admission orders readers across instances. Keep host I/O outside
+// the lock so a hung page cannot block a later snapshot or a forget request.
+type Reader = { id: string; pid: number };
+async function withSnapshotReader<T>(home: string, sessionID: string,
+  run: (publication: { current(): Promise<boolean>; publish: PublishRename }) => Promise<T>,
+  retryAdmission?: () => Promise<boolean>,
+): Promise<T> {
+  const entry = { workspaceDir: home, namespace: "snapshot-readers", key: hashText(sessionID) };
+  const id = randomUUID();
+  const read = async () => (await readMemoryCoreWorkspaceEntry<Reader[]>(entry)) ?? [];
+  const save = (value: Reader[]) => value.length
+    ? writeMemoryCoreWorkspaceEntry({ ...entry, value }) : deleteMemoryCoreWorkspaceEntry(entry);
+  await withMemoryWorkspaceLock(home, async () => {
+    const active = (await read()).filter(reader => !isPidDefinitelyDead(reader.pid));
+    await save([...active, { id, pid: process.pid }]);
+  }, { retryAdmission });
+  let settled = false;
+  try {
+    // Both callbacks run under the same workspace lock as the atomic rename.
+    return await run({
+      async current() { return (await read()).some(reader => reader.id === id); },
+      async publish(rename) {
+        const active = await read();
+        const index = active.findIndex(reader => reader.id === id);
+        if (index < 0) throw new Error("SNAPSHOT_READER_MISSING");
+        // Fence earlier readers before the only operation that changes the file.
+        // A failed cleanup or process exit after rename must never revive them.
+        if (index > 0) await save(active.slice(index));
+        try {
+          await rename();
+        } catch (error) {
+          await save(active.filter(reader => reader.id !== id));
+          settled = true;
+          throw error;
+        }
+        await save(active.slice(index + 1));
+        settled = true;
+      },
+    });
+  } finally {
+    // Failed reads and writes withdraw only themselves. Earlier valid reads
+    // remain eligible until a later writer has actually replaced the file.
+    if (!settled) await withMemoryWorkspaceLock(home, async () => {
+      const active = await read();
+      if (active.some(reader => reader.id === id)) await save(active.filter(reader => reader.id !== id));
+    }, { retryAdmission });
+  }
+}
 
 /**
  * Render `sessionID` and upsert the snapshot into the memory home under the
@@ -206,15 +302,22 @@ export type SnapshotResult = {
 export async function writeSessionSnapshot(
   ctx: PluginContext,
   sessionID: string,
+  readPage: DurableMessagePageReader = readDurableMessagePage,
+  retryAdmission?: () => Promise<boolean>,
 ): Promise<SnapshotResult | null> {
+  const home = memoryHomeDir();
+  return withArchiveReadActivity(home, () => withSnapshotReader(home, sessionID, async publication => {
+  if (isMemorySessionForgotten(sessionID)) return null;
   let session: SessionInfoView;
   let messages: readonly unknown[];
   try {
     session = (await ctx.session.get({ sessionID })) as unknown as SessionInfoView;
-    messages = await ctx.session.context({ sessionID });
   } catch {
     return null;
   }
+  // Reuse capture's official read-only client. A failed or partial page read
+  // must not replace an existing full snapshot with the available context tail.
+  messages = await readSnapshotMessages(sessionID, readPage);
 
   const hasUser = messages.some((raw) => asSessionMessage(raw).type === "user");
   if (!hasUser) return null;
@@ -224,10 +327,31 @@ export async function writeSessionSnapshot(
 
   const createdAt = session.time?.created ?? Date.now();
   const day = formatMemoryDreamingDay(createdAt);
-  const fileName = `${day}-${titleSlug(session.title, sessionID)}.md`;
+  const slug = `${day}-${titleSlug(session.title, sessionID)}`;
+  const identity = createHash("sha256").update(sessionID).digest("hex").slice(0, 24);
+  const fileName = `${slug}--${identity}.md`;
 
   const target = path.join(memoryDir(workspaceDir), fileName);
-  await writeFileAtomicish(target, content);
-
-  return { path: target, bytes: Buffer.byteLength(content, "utf-8") };
+  const legacyTarget = path.join(memoryDir(workspaceDir), `${slug}.md`);
+  // A failed queue lookup must not block the snapshot. The sweep will read
+  // history normally for any prompt missing from this point-in-time set.
+  const pending = session.id === sessionID && workspaceDir === ctx.location.directory
+    ? await listPendingCapturePrompts({ workspaceDir, sessionId: sessionID, maxRetries: CAPTURE_DEFAULT_MAX_RETRIES })
+        .catch(() => []) : [];
+  const ids = new Set(pending.map(record => record.messageId).filter(id => !isRecalledMemoryTurn(id)));
+  const restoredTurn = ids.size ? snapshotTurnReader(workspaceDir, sessionID, messages, ids) : undefined;
+  // Share forget's admission across processes. Recheck after host reads and once
+  // the lock is owned: either this write finishes first or forget blocks it.
+  return withMemoryWorkspaceLock(home, async () => {
+    if (isMemorySessionForgotten(sessionID) || !(await publication.current())) return null;
+    // Retain a legacy path only when its own session marker proves ownership.
+    // Matching titles alone cannot authorize replacing another session's file.
+    const destination = await snapshotDestination(target, legacyTarget, sessionID);
+    await writeFileAtomicish(destination, content, publication.publish);
+    await recordSnapshotArchiveIdentity({ home: memoryHomeDir(), file: destination, text: content,
+      sessionId: sessionID, workspaceDir, updatedAt: session.time?.updated ?? Date.now() });
+    return { path: destination, bytes: Buffer.byteLength(content, "utf-8"), contentHash: hashText(content),
+      stamp: fileVersion(destination).stamp, restoredTurn };
+  }, { retryAdmission });
+  }, retryAdmission), retryAdmission);
 }

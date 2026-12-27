@@ -1,20 +1,19 @@
-import { useEffect, useState, type MouseEvent } from "react";
-import { Menu } from "lucide-react";
+import { useEffect } from "react";
 import { AppSidebar } from "$lib/components/explorer/AppSidebar";
+import { LibraryView } from "$lib/components/explorer/LibraryView";
+import { ManageView } from "$lib/components/explorer/ManageView";
 import { PromptFilesView } from "$lib/components/explorer/PromptFilesView";
 import { DreamsView } from "$lib/components/explorer/DreamsView";
 import { ConfigView } from "$lib/components/explorer/ConfigView";
-import { ConfigFileView } from "$lib/components/explorer/ConfigFileView";
 import { RuntimeView } from "$lib/components/explorer/RuntimeView";
-import { Button } from "$lib/components/ui/button";
 import { Toaster } from "$lib/components/ui/sonner";
 import { useI18n } from "$lib/i18n";
-import { initRouter, navigate, ROUTES, useAppView } from "$lib/router";
+import { initRouter, useAppView } from "$lib/router";
 
 // Five tabs: the two surfaces openclaw writes for a person to read (the injected
 // prompt files, the dream diary), two takes on the plugin's own settings --
 // 设置 is the form, 配置文件 is the same form beside a live preview of the JSON
-// it writes -- and 运行时, the diagnostics page for the llama.cpp runtime and
+// it writes -- and the inference engine page for llama.cpp and
 // the inference service (status rows plus download / restart / repair actions).
 // The transcript view is gone -- openclaw has no browsable session
 // record by design, and a page built on the capture snapshots was showing
@@ -24,38 +23,30 @@ import { initRouter, navigate, ROUTES, useAppView } from "$lib/router";
 export default function App() {
   const { t } = useI18n();
   const currentView = useAppView();
-  const [sidebarOpen, setSidebarOpen] = useState(false);
 
   useEffect(() => {
     // Routing only. There is nothing to poll: every view derives from local state.
     return initRouter();
   }, []);
 
-  const viewTitle =
-    currentView === "dreams"
-      ? t("tab-dreams")
-      : currentView === "config"
-        ? t("cfg-title")
-        : currentView === "configFile"
-          ? t("tab-config-file")
-          : currentView === "runtime"
-            ? t("tab-runtime")
-            : t("tab-prompt-files");
+  const viewTitle = {
+    library: "记忆库", manage: "数据管理",
+    promptFiles: t("tab-prompt-files"), dreams: t("tab-dreams"),
+    config: t("cfg-title"), configFile: t("cfg-title"), runtime: t("tab-runtime"),
+  }[currentView];
 
-  function onHomeClick(event: MouseEvent) {
-    if (
-      event.defaultPrevented ||
-      event.button !== 0 ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey
-    ) {
-      return;
-    }
-    event.preventDefault();
-    navigate(ROUTES.promptFiles);
-  }
+  const description = {
+    library: "按项目查找对话里留下的决定、偏好和解决办法。",
+    manage: "恢复归档、维护索引，或按会话清除记忆。",
+    promptFiles: t("prompt-page-description"),
+    dreams: t("dreams-page-description"),
+    config: t("cfg-page-description"),
+    configFile: t("cfg-preview-page-description"),
+    runtime: t("runtime-page-description"),
+  }[currentView];
+  useEffect(() => {
+    document.title = `${currentView === "configFile" ? t("cfg-view-preview") : viewTitle} · mem-plus`;
+  }, [viewTitle, currentView, t]);
 
   return (
     <>
@@ -67,58 +58,37 @@ export default function App() {
           body scrolls. `overflow-y-auto` on the column is the fallback for a window
           too short to hold the chrome: then the whole column scrolls instead of the
           bottom being cut off. */}
-      <div className="flex h-svh overflow-hidden bg-background text-foreground">
+      <div className="studio flex h-svh overflow-hidden bg-background text-foreground">
+        <a href="#content" className="skip-link">跳到正文</a>
         <AppSidebar
-          open={sidebarOpen}
-          onOpenChange={setSidebarOpen}
           currentView={currentView}
           brand={t("brand")}
           promptFilesLabel={t("tab-prompt-files")}
           dreamsLabel={t("tab-dreams")}
           configLabel={t("cfg-title")}
-          configFileLabel={t("tab-config-file")}
           runtimeLabel={t("tab-runtime")}
-          themeLabel={t("nav-theme")}
-          closeLabel={t("nav-close")}
           memoryGroupLabel={t("nav-group-memory")}
-          configGroupLabel={t("nav-group-config")}
           systemGroupLabel={t("nav-group-system")}
         />
 
-        <div className="flex min-w-0 flex-1 flex-col bg-[radial-gradient(1200px_400px_at_20%_-10%,color-mix(in_oklab,var(--primary)_8%,transparent),transparent_60%)]">
-          <div className="z-30 flex shrink-0 items-center gap-2 border-b border-border/80 bg-background/90 px-3 py-2 backdrop-blur md:hidden">
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              onClick={() => setSidebarOpen(true)}
-              aria-label={t("nav-menu")}
-            >
-              <Menu className="size-4" />
-            </Button>
-            <a
-              href={ROUTES.promptFiles}
-              className="min-w-0 truncate text-[13px] font-medium text-foreground"
-              onClick={onHomeClick}
-            >
-              {t("brand")}
-            </a>
-            <span className="shrink-0 text-[10px] text-muted-foreground">v{__APP_VERSION__}</span>
-          </div>
-
-          <div className="mx-auto flex w-full max-w-[76rem] flex-1 flex-col gap-5 overflow-y-auto overflow-x-hidden px-4 py-5 [scrollbar-gutter:stable] md:px-8 md:py-7">
-            <header className="flex shrink-0 items-end justify-between gap-3 border-b border-border/60 pb-3">
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col" data-view={currentView}>
+          <div className="desk">
+            <header className="desk-heading">
               <div className="min-w-0">
-                <h1 className="truncate text-[1.05rem] font-semibold tracking-tight text-foreground">{viewTitle}</h1>
+                <h1 id="content" tabIndex={-1}>{viewTitle}</h1>
+                <p>{description}</p>
               </div>
             </header>
 
             <div className="flex min-h-0 flex-1 flex-col">
-              {currentView === "dreams" ? (
+              {currentView === "library" ? (
+                <LibraryView />
+              ) : currentView === "manage" ? (
+                <ManageView />
+              ) : currentView === "dreams" ? (
                 <DreamsView />
-              ) : currentView === "config" ? (
-                <ConfigView />
-              ) : currentView === "configFile" ? (
-                <ConfigFileView />
+              ) : currentView === "config" || currentView === "configFile" ? (
+                <ConfigView preview={currentView === "configFile"} />
               ) : currentView === "runtime" ? (
                 <RuntimeView />
               ) : (
@@ -126,7 +96,7 @@ export default function App() {
               )}
             </div>
           </div>
-        </div>
+        </main>
       </div>
     </>
   );

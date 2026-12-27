@@ -1,7 +1,15 @@
 <!doctype html>
-<html lang="zh" class="dark">
+<html lang="zh">
   <head>
     <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" sizes="any" href="/mem-plus.svg" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        const theme = localStorage.getItem("mem-plus-theme");
+        if (theme === "light" || theme === "dark") document.querySelector('meta[name="color-scheme"]').content = theme;
+      } catch {}
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>mem-plus 记忆浏览器</title>
   </head>

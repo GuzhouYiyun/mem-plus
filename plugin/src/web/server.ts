@@ -64,6 +64,9 @@ import {
   type MemoryApiDeps,
 } from "./api.js";
 import { WebAuth } from "./auth.js";
+import { handleArchiveApi } from "./archive-api.js";
+import { handleLibrary } from "./library.js";
+import { createHostRestart, restartLocalHost } from "./host-restart.js";
 import { AUTH_HEADER, getOrCreateAuthToken, isAuthorizedApiRequest } from "./auth-token.js";
 import { describeAuth, type WebConfig } from "./config.js";
 
@@ -108,11 +111,11 @@ const CONTENT_TYPES: Record<string, string> = {
 
 type RunningServer = {
   readonly url: string;
-  stop(): void;
+  stop(): void | Promise<void>;
 };
 
 type BunGlobal = {
-  serve(options: unknown): { port: number; stop(closeActiveConnections?: boolean): void };
+  serve(options: unknown): { port: number; stop(closeActiveConnections?: boolean): void | Promise<void> };
 };
 
 const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
@@ -129,7 +132,7 @@ function serveWithBun(options: {
     hostname: options.host,
     fetch: options.handler,
   });
-  return { url: `http://${options.host}:${handle.port}`, stop: () => handle.stop(true) };
+  return { url: `http://${options.host}:${handle.port}`, stop: () => handle.stop(false) };
 }
 
 async function serveWithNode(options: {
@@ -178,10 +181,7 @@ async function serveWithNode(options: {
 
   return {
     url: `http://${options.host}:${boundPort}`,
-    stop: () => {
-      server.closeAllConnections();
-      server.close();
-    },
+    stop: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
 
@@ -248,24 +248,22 @@ function injectToken(html: string, token: string): string {
   return html.slice(0, at) + script + html.slice(at);
 }
 
-/** True when something already serving our health envelope holds this port. */
-async function ownedByMemPlus(url: string): Promise<boolean> {
+/** A failed request during startup or shutdown does not identify the owner. */
+async function probeOwner(url: string): Promise<"peer" | "foreign" | "unknown"> {
   try {
-    const response = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(1_500) });
-    if (!response.ok) return false;
-    // Every route is enveloped, health included, so the service name is under
-    // `data`. `status` is checked too because a foreign server could answer 200
-    // with a `service` field of its own.
+    const response = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(1_500), redirect: "manual" });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return response.status >= 500 ? "unknown" : "foreign";
+    }
     const body = (await response.json()) as {
       success?: boolean;
       data?: { status?: string; service?: string };
     };
-    return (
-      body.success === true &&
-      (body.data?.service === "mem-plus" || body.data?.status === "ok")
-    );
+    if (body?.data?.service !== "mem-plus") return "foreign";
+    return body.success === true && body.data.status === "ok" ? "peer" : "unknown";
   } catch {
-    return false;
+    return "unknown";
   }
 }
 
@@ -273,7 +271,8 @@ export type WebUiHandle = {
   /** Where the page is, or null when it could not be served. */
   readonly url: string | null;
   readonly dir: string | null;
-  stop(): void;
+  /** Stop admission, cancel reindex and wait for active request handlers. */
+  stop(): Promise<void>;
 };
 
 /**
@@ -282,13 +281,17 @@ export type WebUiHandle = {
  */
 export async function startWebServer(
   config: WebConfig,
-  api: MemoryApiDeps,
+  api: MemoryApiDeps & { restartHost?: typeof restartLocalHost },
   log: (message: string, detail?: unknown) => void = createLogger("[mem-plus:web]"),
 ): Promise<WebUiHandle> {
-  const inert: WebUiHandle = { url: null, dir: null, stop: () => {} };
-  if (!config.enabled) return inert;
-
-  const webDir = resolveWebDir(config.dir);
+  const inert: WebUiHandle = { url: null, dir: null, stop: async () => {} };
+  const preferred = resolveWebDir(config.dir);
+  if (config.dir && !preferred) {
+    // A wrong `web.dir` must not take the settings page down with it: this page is
+    // the only place those settings can be changed back.
+    log(`web.dir ${config.dir} has no index.html; using the bundled page`);
+  }
+  const webDir = preferred ?? (config.dir ? resolveWebDir() : null);
   if (!webDir) {
     log("page not built -- run `npm --prefix web install && npm --prefix web run build`");
     log(`looked in: ${webDistDirs().join(", ")}`);
@@ -301,6 +304,10 @@ export async function startWebServer(
   const auth = new WebAuth({ password: config.authPassword, username: config.authUser });
   const warning = describeAuth(config);
   if (warning) log(`WARNING ${warning}`);
+  let acceptingRequests = true;
+  const lifecycle = new AbortController();
+  const restart = createHostRestart(config.host, lifecycle.signal, api.restartHost ?? restartLocalHost, log);
+  const activeRequests = new Set<Promise<Response>>();
 
   const handler = async (request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url);
@@ -328,7 +335,11 @@ export async function startWebServer(
           }
         );
       }
-      // Writes are confined to twelve routes; everything else here is a read.
+      if (pathname === "/api/config/restart") return restart.request(request);
+      if (pathname === "/api/library" || pathname.startsWith("/api/library/")) return handleLibrary(request, api);
+      const archiveResponse = await handleArchiveApi(request, api);
+      if (archiveResponse) return archiveResponse;
+      // Writes are confined to the explicit routes below; everything else is a read.
       if (pathname === "/api/runtime/download" && request.method === "POST") {
         try {
           const body = (await request.json().catch(() => ({}))) as { force?: unknown };
@@ -455,6 +466,7 @@ export async function startWebServer(
             embedReady: api.embedReady,
             embed: body.embed === true,
             embedBudget: typeof body.embedBudget === "number" ? body.embedBudget : undefined,
+            signal: lifecycle.signal,
             log,
           });
         } catch (error) {
@@ -485,6 +497,7 @@ export async function startWebServer(
             sha256?: unknown;
             create?: unknown;
           };
+          if (restart.status().state === "pending") return Response.json({ success: false, error: "OpenCode 正在重启，请稍后再保存。" }, { status: 409 });
           return await saveSettings({
             options: body.options,
             sha256: typeof body.sha256 === "string" ? body.sha256 : "",
@@ -507,9 +520,15 @@ export async function startWebServer(
             content?: unknown;
             baseSha256?: unknown;
           };
+          if (!body || typeof body.content !== "string") {
+            return new Response(JSON.stringify({ success: false, error: "content must be a string" }), {
+              status: 400,
+              headers: { "content-type": "application/json; charset=utf-8" },
+            });
+          }
           return await savePromptFile({
             name: typeof body.name === "string" ? body.name : "",
-            content: typeof body.content === "string" ? body.content : "",
+            content: body.content,
             baseSha256: typeof body.baseSha256 === "string" ? body.baseSha256 : "",
             db: api.db,
             workspaceDir: api.workspaceDir,
@@ -528,10 +547,10 @@ export async function startWebServer(
       // A failed query must not answer with an HTML error page: the page reads
       // every response as the JSON envelope and would render the stack trace.
       try {
-        if (pathname === "/api/stats") return handleMemoryStats(api.db);
+        if (pathname === "/api/stats") return handleMemoryStats(api.db, api.embedReady);
         if (pathname === "/api/prompt-files") return handlePromptFiles(api.workspaceDir);
         if (pathname === "/api/dreams") return handleDreams();
-        if (pathname === "/api/config") return handlePluginConfig();
+        if (pathname === "/api/config") return handlePluginConfig(restart.status());
         if (pathname === "/api/update-check") return await handleUpdateCheck();
         if (pathname === "/api/resolved-paths") return await handleResolvedPaths();
         if (pathname === "/api/model-files") return handleModelFiles();
@@ -556,35 +575,136 @@ export async function startWebServer(
     if (request.method !== "GET" && request.method !== "HEAD") return notFound();
     return serveStatic(webDir, pathname, token);
   };
+  const handleRequest = (request: Request): Promise<Response> => {
+    if (!acceptingRequests) return Promise.resolve(new Response("Service Unavailable", { status: 503 }));
+    const pending = handler(request);
+    activeRequests.add(pending);
+    void pending.finally(() => activeRequests.delete(pending)).catch(() => {});
+    return pending;
+  };
 
   const maxTries = 10;
-  for (let attempt = 0; attempt <= maxTries; attempt++) {
-    const port = config.port + attempt;
-    const url = `http://${config.host}:${port}`;
-    try {
-      const server = isBun
-        ? serveWithBun({ port, host: config.host, handler })
-        : await serveWithNode({ port, host: config.host, handler });
-      log(`memory browser at ${server.url}/ (serving ${webDir})`);
-      if (auth.isEnabled()) {
-        log(`http basic auth on (user "${auth.getUsername()}")`);
+  /** How often an adopting instance re-checks a peer it is riding on. */
+  const PEER_PROBE_MS = 15_000;
+  /** One bind sweep over `config.port`..`config.port + maxTries`. */
+  const tryBind = async (): Promise<{ server: RunningServer } | { peer: string } | null> => {
+    // Bound the extra wait across the whole port range, including takeovers.
+    let retried = false;
+    for (let attempt = 0; attempt <= maxTries; attempt++) {
+      if (stopped) return null;
+      const port = config.port + attempt;
+      const url = `http://${config.host}:${port}`;
+      try {
+        const server = isBun
+          ? serveWithBun({ port, host: config.host, handler: handleRequest })
+          : await serveWithNode({ port, host: config.host, handler: handleRequest });
+        log(`memory browser at ${server.url}/ (serving ${webDir})`);
+        if (auth.isEnabled()) {
+          log(`http basic auth on (user "${auth.getUsername()}")`);
+        }
+        log(`api token required (${AUTH_HEADER}, exempting /api/health)`);
+        return { server };
+      } catch (error) {
+        const code = (error as { code?: string } | null)?.code;
+        if (code !== "EADDRINUSE") {
+          log(`failed to bind ${url}`, error);
+          return null;
+        }
+        const owner = await probeOwner(url);
+        if (owner === "unknown" && !retried && !stopped) {
+          retried = true;
+          await new Promise(resolve => setTimeout(resolve, 150));
+          // Retry the bind itself: the old listener may have closed after 503.
+          attempt--;
+          continue;
+        }
+        if (owner === "peer") {
+          // Another window's plugin already serves the same bundle. It can exit
+          // later, so the caller keeps watching this port -- see `watchPeer`.
+          log(`memory browser already served at ${url}/ (another instance owns the port)`);
+          return { peer: url };
+        }
+        log(`port ${port} busy (owner: ${owner}), trying ${port + 1}`);
       }
-      log(`api token required (${AUTH_HEADER}, exempting /api/health)`);
-      return { url: server.url, dir: webDir, stop: server.stop };
-    } catch (error) {
-      const code = (error as { code?: string } | null)?.code;
-      if (code !== "EADDRINUSE") {
-        log(`failed to bind ${url}`, error);
-        return inert;
-      }
-      if (await ownedByMemPlus(url)) {
-        // Another window's plugin already serves the same bundle.
-        log(`memory browser already served at ${url}/ (another instance owns the port)`);
-        return { url, dir: webDir, stop: () => {} };
-      }
-      log(`port ${port} busy (not a mem-plus page server), trying ${port + 1}`);
     }
+    log(`no free port in ${config.port}-${config.port + maxTries}`);
+    return null;
+  };
+
+  let server: RunningServer | undefined;
+  let watcher: ReturnType<typeof setInterval> | undefined;
+  let stopped = false;
+
+  const stop = async () => {
+    if (stopped) return;
+    stopped = true;
+    if (watcher) {
+      clearInterval(watcher);
+      watcher = undefined;
+    }
+    acceptingRequests = false;
+    lifecycle.abort();
+    await Promise.allSettled([...activeRequests]);
+    await server?.stop();
+  };
+
+  // The adopting instance used to record the peer's URL and never look again, so
+  // when that peer exited (window closed, service restarted) the surviving windows
+  // kept pointing at a closed port. Probe the peer instead: two consecutive misses
+  // mean it is gone, and this instance then binds the first free port in the range.
+  // One miss is not enough -- a busy host can time out a single 1.5 s request while
+  // the owning server is still alive.
+  let peer: string;
+  const watchPeer = (): void => {
+    let misses = 0;
+    let busy = false;
+    const tick = async (): Promise<void> => {
+      if (stopped || busy || server) return;
+      busy = true;
+      try {
+        if (await probeOwner(peer) === "peer") {
+          misses = 0;
+          return;
+        }
+        misses += 1;
+        if (misses < 2) return;
+        const outcome = await tryBind();
+        if (outcome && "server" in outcome) {
+          if (stopped) {
+            // stop() ran while this sweep was binding: do not leave a socket behind.
+            await outcome.server.stop();
+            return;
+          }
+          server = outcome.server;
+          misses = 0;
+          if (watcher) {
+            clearInterval(watcher);
+            watcher = undefined;
+          }
+          log(`memory browser took over ${peer}/ after the owning instance exited`);
+        } else if (outcome && "peer" in outcome) {
+          peer = outcome.peer;
+          misses = 0;
+        }
+      } catch (error) {
+        log("memory browser takeover probe failed", error);
+      } finally {
+        busy = false;
+      }
+    };
+    watcher = setInterval(tick, PEER_PROBE_MS);
+    // Same reason as the reconcile timer: OpenCode exits while the plugin is
+    // loaded, and a live interval turns that into a hang.
+    watcher.unref();
+  };
+
+  const initial = await tryBind();
+  if (!initial) return inert;
+  if ("peer" in initial) {
+    peer = initial.peer;
+    watchPeer();
+    return { get url() { return server?.url ?? peer; }, dir: webDir, stop };
   }
-  log(`no free port in ${config.port}-${config.port + maxTries}`);
-  return inert;
+  server = initial.server;
+  return { url: initial.server.url, dir: webDir, stop };
 }

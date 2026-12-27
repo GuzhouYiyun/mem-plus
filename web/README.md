@@ -1,17 +1,20 @@
 # web —— 记忆浏览器（React 前端）
 
-四个标签页：**提示词文件**、**梦境日记**、**mem-plus 配置**、**设置**。技术栈
+主导航包括记忆库、偏好与规则、梦境日记、数据管理、设置和向量引擎。技术栈采用
 React 19 + Vite 8 + Tailwind 4 + shadcn/radix + lucide，自成一个 npm 子项目，
 不与插件共用依赖。中文单语。
 
 | 路由 | 页面 | 内容 | 接口 |
 |---|---|---|---|
-| `/prompt-files` | 提示词文件 | 6 个注入文件的正文，标签页切换，可编辑保存 | `GET` / `PUT /api/prompt-files` |
-| `/dreams` | 梦境日记 | `DREAMS.md`，**只读**，按日记条目分卡 | `GET /api/dreams` |
-| `/config` | 设置 | 模型相关的选项，13 个字段，分「抽取／文件／运行」三段 | `GET` / `PUT /api/config` |
+| `/library` | 记忆库 | 按项目、日期和关键词筛选日常记录，单独查看长期记忆并核对原文 | `/api/library`、`/api/library/*` |
+| `/prompt-files` | 偏好与规则 | 阅读或编辑 5 个项目文件和全局 `MEMORY.md` | `GET` / `PUT /api/prompt-files` |
+| `/dreams` | 梦境日记 | 按日期倒序阅读 `DREAMS.md`，支持搜索日期和正文 | `GET /api/dreams` |
+| `/manage` | 数据管理 | 索引维护、归档与恢复、按会话遗忘 | `/api/stats`、`/api/reindex`、`/api/archive`、`/api/forget` |
+| `/config` | 设置 | 按用途选择设置分类，默认打开「记忆生成」 | `GET` / `PUT /api/config`、`POST /api/config/restart` |
+| `/config-file` | JSON 预览 | 与设置表单共享草稿，宽屏可对照查看 | `GET` / `PUT /api/config` |
+| `/runtime` | 向量引擎 | 查看本地向量服务状态，筛选、安装和管理引擎 | `GET /api/runtime`、`/api/runtime/*` |
 
-`/` 会重定向到 `/prompt-files`；任何不认识的路径也一样（router 用 `replaceState`
-改写地址栏），所以旧的 `/project-memories`、`/user-profile` 都会落到提示词文件页。
+`/` 会重定向到 `/library`。旧的 `/project-memories`、`/user-profile` 和未知路径仍进入偏好与规则页。
 旧的 `/settings`（只读状态页，已删）重定向到 `/config` —— 一个书签点进来却落到
 无关页面，看起来就像站点坏了。
 
@@ -35,14 +38,11 @@ openclaw 自己的软件设置里有一个可视化改 JSONC 的配置页，但�
 所以这里是**重写**，而且只重写有用的那一半：表单字段表在 `web/src/lib/config-schema.ts`，
 服务端在 `plugin/src/web/config-file.ts`。
 
-### 表单只留模型那一节
+### 设置分类与草稿
 
-字段表里现在只有 `model.*`（14 个字段），**默认全部折叠**。`web.*` / `service.*` /
-`wiki.*` 仍然有效、仍有各自的默认值、保存时仍被保留 —— 只是从这个页面上编辑不了了。
-这是关于页面的取舍，不是关于插件的：`web.port`、`web.authPassword` 现在得手动改配置文件。
-
-`ConfigField.kind` 里的 `secret` 分支没有字段在用，但留着 —— 把 `web` 那一节加回
-表里，密码框立刻就能用。
+`CONFIG_SECTIONS` 定义各分类的字段，`groupOrder` 确定目录顺序。向量检索、深度召回、长期记忆、
+保留期限等分类共用同一个配置对象。数据管理页各项操作独立于配置草稿。
+`ConfigView` 持有草稿，`ConfigFileView` 只读预览，切换视图时保留尚未保存的选择。
 
 ### 配置页写的是哪个文件
 
@@ -94,19 +94,19 @@ openclaw 自己的软件设置里有一个可视化改 JSONC 的配置页，但�
 别的字段"恢复默认"是把默认值**显式写进去**，服务端因此不需要知道表单管哪些键。
 
 写入是逐叶子的，所以你在文件里写的注释不会因为改一个数字而丢掉；临时文件 + rename
-原子替换。改完仍然需要 `opencode service restart`。
+原子替换。保存后可以在本机页面点击「重启 OpenCode」。浏览器会核对新服务实例和已保存配置的 SHA-256。
 
 ## 怎么打开
 
 装好 mem-plus 之后，OpenCode 一启动插件就把页面服务拉起来（`127.0.0.1:4747`，
 端口被占时顺延），浏览器打开 <http://127.0.0.1:4747/> 即可。日志里会有一行
-`[mem-plus:web] memory browser at http://127.0.0.1:4747/`。关掉这个开关：
-`"web": { "enabled": false }`；换端口：`"web": { "port": 4750 }`。
+`[mem-plus:web] memory browser at http://127.0.0.1:4747/`。页面是唯一的设置界面，
+所以没有关闭开关；换端口：`"web": { "port": 4750 }`。
 
 服务由插件侧的 `plugin/src/web/server.ts` 提供（与 opencode-mem 同一形态：Bun.serve
 优先、node:http 兜底，静态托管 + SPA 回退，端口冲突时顺延，被另一个实例占用时复用
-它的地址）。它在 `openIndex()` 之后 fire-and-forget 启动，拿的是插件自己打开的那条
-SQLite 连接。
+它的地址；占用者退出后，复用方每 15 秒探测一次，确认离开就重新绑定）。它在
+`openIndex()` 之后 fire-and-forget 启动，拿的是插件自己打开的那条 SQLite 连接。
 
 改完页面要重新构建才会生效：
 
@@ -157,24 +157,19 @@ cd web; npm run build        # tsc -b && vite build -> web/dist
 
 ## 接口
 
-服务端路由全在 `plugin/src/web/api.ts`，页面侧封装在 `src/lib/api.ts`（`fetchAPI`，
+服务端路由在 `plugin/src/web/server.ts`，页面侧封装在 `src/lib/api.ts`（`fetchAPI`，
 统一读 `{ success, data | error }` 信封）。**每个端点都用这个信封**，包括 `/api/health` ——
 早先 health 单独返回裸对象，于是页面把它读成 `undefined`，改成信封后第二个 OpenCode
 窗口的端口复用探测也跟着改成读 `data.service`。
 
-### 设置（侧栏第三项，`/config`）
+### 设置（`/config`）
 
 设置是个**普通的标签页**，不是弹窗 —— 弹窗会让地址栏停在上一页，浏览器「后退」键的
 行为也变得莫名其妙。
 
-这一页只有「模型」一节，13 个字段按「抽取 → 文件 → 运行」排：先决定抽取跑在哪个模型
-上，再决定那个模型的文件在哪，最后才是机器怎么跑它。三段之间是小标题，不是可折叠的
-二级栏 —— 只有一个 section 的时候，折叠栏只是点开点关都只看到一节。
-
-字段控件按值域选，不是一个输入框走天下：`enum` 和 `modelRef` 是页面自己画的
-listbox（原生 `<select>` 的弹层由操作系统绘制，字体不归页面管），`number` 是
-`type="number"`（`gpuLayers` 只能填 `auto` 或 0–999，因为 `readGpuLayers` 会把
-其它一切静默落回 `auto`），`text` 只剩三个文件路径。
+「记忆生成」使用 OpenCode 的模型目录。「向量检索」管理本地 GGUF 文件。
+推理强度以单选组呈现，使用模型默认值时不附加档位。`recallPush.minScore`、
+`promotion.minScore` 和 `model.vramPadding` 支持小数，整数字段按各自的范围处理。
 
 **设置里没有密码，也不该有。** 访问控制是配置（`web.authPassword`，见上面的「鉴权」），
 在这里既改不了；而且在一个你已经登录进去的页面上复述"你有没有设密码"，信息量是零 ——
@@ -196,14 +191,16 @@ dreaming 就在日记块末尾插入一条 `\n---\n\n*<日期>*\n\n<正文>\n`�
 | 路由 | 方法 | 说明 |
 |---|---|---|
 | `/api/health` | GET | 存活探针（鉴权放行），返回索引状态与 `authEnabled`；页面不读它，是**端口复用探测**（`ownedByMemPlus`）和外部健康检查用的 |
-| `/api/stats` | GET | 索引计数：文档数、条目数、向量数、字节数。**页面已不读它** —— 唯一读它的只读状态页删了；端点留着，因为从插件的 HTTP 表面上摘掉一个接口和删掉读它的标签页是两件事 |
+| `/api/stats` | GET | 数据管理使用的索引计数和向量模型可用性 |
+| `/api/library`、`/api/library/capture` | GET | 项目列表和当前工作区的待提炼计数 |
+| `/api/library/search`、`/api/library/source` | POST | 分页查询和原文核对，正文以文件当前版本为准 |
+| `/api/config/restart` | POST | 限本机同源请求，校验已保存配置的 SHA-256 和实例标识，只在显式点击后请求重启 |
 | `/api/prompt-files` | GET / PUT | 6 个注入文件；PUT 带 sha256，并发写冲突回 409 |
 | `/api/dreams` | GET | `DREAMS.md`，只有读没有写 |
 | `/api/config` | GET / PUT | mem-plus 自己的 `config.jsonc`；PUT 带 sha256，`create: true` 表示文件不在、由页面创建。详见上面「配置页写的是哪个文件」 |
-| `/api/models` | GET | OpenCode 能用到的模型，给配置页的模型下拉框；宿主没有该接口时返回 `available: false`，页面退回手填 |
+| `/api/models` | GET | 模型目录、默认模型、可选档位 `variants` 和对应的强度 `efforts`。缺少目录时可手填 `providerID/modelID#variant` |
 
-没有暴露索引的接口：`/api/memories`、`/api/search`、`/api/tags` 已随会话历史页删除
-（实测 404）。索引只喂给 `memory_search`。
+记忆库从索引取片段位置，仅展示项目日常文件和 `MEMORY.md`。来源文件变动、归档或遗忘后，页面会隐藏无法核对的片段。
 
 可写的有两处：那 6 个注入文件（`AGENTS.md`、`SOUL.md`、`IDENTITY.md`、`USER.md`、
 `BOOTSTRAP.md` 取自工作区，`MEMORY.md` 取自记忆库），白名单在 `promptFileTarget()`；
@@ -217,16 +214,12 @@ dreaming 就在日记块末尾插入一条 `\n---\n\n*<日期>*\n\n<正文>\n`�
 
 ## 页面侧现状
 
-- 数据全部来自接口，没有本地 store、没有轮询；每个页面挂载时拉一次，另有刷新按钮。
-- 提示词文件页的编辑是「编辑 → 底部固定操作栏的保存/取消」（不随滚动跑）。
-- 四个标签页都是「外壳固定、只有正文滚动」：标签栏/文件头/路径/说明/操作栏都是
-  `shrink-0`，正文 `flex-1 overflow-y-auto`；窗口本身 `h-svh overflow-hidden`。
-- 配置页的字段都标了「默认」：配置文件里没写的键 = 跑在默认值上。表里把默认值显式
-  写出来，是因为"框里是 4747"不告诉你是你设的还是本来就那样。改一个值会把这个键
-  显式写进文件，「恢复默认」把键删掉。
+- 数据来自插件接口。引擎准备期间每 4 秒刷新一次状态。配色默认跟随系统，手动选择保存在浏览器的 `mem-plus-theme` 中。
+- 偏好与规则页的保存和取消按钮固定在阅读区底部。
+- 桌面布局固定导航与操作区，正文独立滚动。窄屏将文件目录和设置分类切换成下拉选择，低矮窗口允许整页滚动。
+- 配置页对比当前值和内置默认值。点击「恢复默认」通常会把默认值写进草稿。
 - `model.hostedModel` 是**下拉框**，选项来自 `GET /api/models`（OpenCode 的
-  `ctx.model.list()`）。值是 `providerID/modelID` —— 没有猜的办法，与其让人去
-  `opencode models` 复制一行，不如直接列出来。已停用的模型**列出来但标记并禁用**
+  `ctx.model.list()`）。值为 `providerID/modelID`，可附加 `#variant`。已停用的模型**列出来但标记并禁用**
   （你配过又停用的那个正是你想在列表里看到的）；配置里写着一个当前列表里没有的
   id 时，它会作为「当前不可用」保留在选中项里，而不是被悄悄删掉 —— 删掉等于把抽取
   换到另一个模型。列表为空或接口不存在时退回手填输入框。
@@ -239,5 +232,5 @@ dreaming 就在日记块末尾插入一条 `\n---\n\n*<日期>*\n\n<正文>\n`�
 
 `web/` 的**源码**不进 tgz（不在插件导入闭包里，两个类型门禁也不包含它），但
 **`web/dist` 进** —— `scripts/audit-npm-pack.mjs` 把 `web/dist` 列为固定目录，缺了它就算
-漂移；`prepack` 先跑 `scripts/build-web.mjs`（已构建则跳过，不在背后重 build），再跑审计。
-源码要随包分发的话得另说，目前分发渠道只有 GitHub Release 的 tgz。
+漂移。`prepack` 先跑 `scripts/build-web.mjs`，仅当已有入口且构建输入未更新时跳过构建，
+随后执行审计。Windows 安装器从 tgz 提取同一份网页资源。

@@ -63,7 +63,7 @@ export {
   reclaimOrphanedCapturePrompts,
   releaseCaptureClaim,
 } from "./landing.js";
-export { performCapture } from "./pipeline.js";
+export { performCapture, withdrawCapturePrompt, pauseDeletedCaptureSession } from "./pipeline.js";
 export { captureEntryKey, captureEntryMarker, renderCaptureEntry } from "./render.js";
 export { appendCaptureEntry, resolveCaptureWriteTarget } from "./write.js";
 export type {
@@ -97,7 +97,7 @@ export type CaptureAttachment = {
     modelId?: string | null;
     nowMs?: number;
   }) => Promise<CapturePromptResult>;
-  runSweep: (params?: { sessionId?: string; nowMs?: number }) => Promise<CaptureOutcome[]>;
+  runSweep: (params?: { sessionId?: string; nowMs?: number; restoredTurn?: CaptureDependencies["restoredTurn"]; promptIds?: ReadonlySet<string> }) => Promise<CaptureOutcome[]>;
 };
 
 /**
@@ -126,8 +126,9 @@ export function createMemoryCapture(deps: CaptureDependencies): CaptureAttachmen
       }),
     runSweep: (params) =>
       performCapture({
-        deps,
+        deps: params?.restoredTurn ? { ...deps, restoredTurn: params.restoredTurn } : deps,
         sessionId: params?.sessionId,
+        promptIds: params?.promptIds,
         nowMs: params?.nowMs,
       }),
   };

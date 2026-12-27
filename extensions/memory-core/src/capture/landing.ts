@@ -10,10 +10,13 @@ import {
   deleteMemoryCoreWorkspaceEntry,
   openMemoryCoreStateStore,
   readMemoryCoreWorkspaceEntries,
+  resolveMemoryCoreWriteWorkspaceDir,
   writeMemoryCoreWorkspaceEntry,
 } from "../dreaming-state.js";
 import { CAPTURE_CLAIM_TTL_MS, CAPTURE_PROMPTS_NAMESPACE } from "./constants.js";
 import type { CapturePromptRecord } from "./types.js";
+import { isMemorySessionForgotten } from "../memory-forget-guards.js";
+import { withMemoryWorkspaceLock } from "../memory-workspace-lock.js";
 
 export type CapturePromptKey = {
   workspaceDir: string;
@@ -59,12 +62,27 @@ async function readRecord(key: CapturePromptKey): Promise<CapturePromptRecord | 
 }
 
 async function writeRecord(record: CapturePromptRecord): Promise<void> {
-  await writeMemoryCoreWorkspaceEntry<CapturePromptRecord>({
-    namespace: CAPTURE_PROMPTS_NAMESPACE,
-    workspaceDir: record.workspaceDir,
-    key: `${record.sessionId}:${record.messageId}`,
-    value: record,
+  await withMemoryWorkspaceLock(resolveMemoryCoreWriteWorkspaceDir(record.workspaceDir), async () => {
+    if (isMemorySessionForgotten(record.sessionId)) return;
+    await writeMemoryCoreWorkspaceEntry<CapturePromptRecord>({
+      namespace: CAPTURE_PROMPTS_NAMESPACE,
+      workspaceDir: record.workspaceDir,
+      key: `${record.sessionId}:${record.messageId}`,
+      value: record,
+    });
+    // A KV write can settle after forget's deletion. Check again so releasing an
+    // in-flight claim cannot resurrect the raw prompt or its completed copy.
+    if (isMemorySessionForgotten(record.sessionId)) await deleteCapturePrompt(record);
   });
+}
+
+/** All capture states, including captured/exhausted rows needed for legacy lineage. */
+export async function listAllCapturePrompts(): Promise<CapturePromptRecord[]> {
+  const store = openMemoryCoreStateStore<WorkspaceValue<CapturePromptRecord>>({
+    namespace: CAPTURE_PROMPTS_NAMESPACE,
+    maxEntries: CAPTURE_PROMPTS_MAX_ENTRIES,
+  });
+  return (await store.entries()).map(entry => entry.value.value).filter(record => record.version === 1);
 }
 
 /**
@@ -111,8 +129,39 @@ export async function recordCapturePrompt(params: {
     // where the work actually happened.
     projectKey: params.projectKey ?? null,
   };
-  await writeRecord(record);
-  return record;
+  // Redelivery can win while the first writer waits for a workspace lock.
+  // Never replace that writer's claim, capture state or original timestamp.
+  return withMemoryWorkspaceLock(resolveMemoryCoreWriteWorkspaceDir(record.workspaceDir), async () => {
+    const winner = await readRecord(key);
+    if (winner) return winner;
+    await writeRecord(record);
+    return record;
+  });
+}
+
+/** Keep the original key for redelivery and the existing age-based cleanup. */
+export async function withdrawPendingPrompt(key: CapturePromptKey, reason: NonNullable<CapturePromptRecord["withdrawn"]>) {
+  return withMemoryWorkspaceLock(resolveMemoryCoreWriteWorkspaceDir(key.workspaceDir), async () => {
+    const record = await readRecord(key);
+    if (!record || record.captured !== 0 || record.withdrawn || record.writeStartedAt !== undefined) return false;
+    await writeRecord({ ...record, withdrawn: reason });
+    return true;
+  });
+}
+
+/** Keep identities for redelivery and exact restoration. Never park writes in doubt. */
+export async function pauseDeletedSession(params: { workspaceDir: string; sessionId: string; maxRetries: number }) {
+  return withMemoryWorkspaceLock(resolveMemoryCoreWriteWorkspaceDir(params.workspaceDir), async () => {
+    let count = 0;
+    for (const record of await listPendingCapturePrompts(params)) {
+      if (record.sessionId !== params.sessionId || record.writeStartedAt !== undefined || record.historyRetry?.sessionDeleted) continue;
+      await writeRecord({ ...record, historyRetry: {
+        ...(record.historyRetry ?? { failures: 0, after: 0 }), sessionDeleted: true,
+      } });
+      count++;
+    }
+    return count;
+  });
 }
 
 /** Pending prompts, oldest first, excluding any that already exhausted their retries. */
@@ -130,6 +179,7 @@ export async function listPendingCapturePrompts(params: {
     .filter(
       (record) =>
         record.version === 1 &&
+        !record.withdrawn &&
         record.captured === 0 &&
         record.captureAttempts < params.maxRetries &&
         (!params.sessionId || record.sessionId === params.sessionId),
@@ -177,7 +227,7 @@ export async function claimCapturePrompt(
   record: CapturePromptRecord,
   nowMs: number,
 ): Promise<CapturePromptRecord | null> {
-  if (record.captured !== 0) {
+  if (record.captured !== 0 || record.withdrawn) {
     return null;
   }
   const claimed: CapturePromptRecord = { ...record, captured: 2, claimedAt: nowMs };

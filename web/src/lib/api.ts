@@ -40,7 +40,7 @@ export async function fetchAPI<T = unknown>(
       ...rest,
       credentials: "same-origin",
       headers: { ...(headers as Record<string, string> | undefined), [AUTH_HEADER]: authToken() },
-      signal: controller.signal,
+      signal: rest.signal ? AbortSignal.any([controller.signal, rest.signal]) : controller.signal,
     });
     // A 401 body is JSON like any other failure, but the message would be a bare
     // "Unauthorized" -- say what to do about it instead.
@@ -58,6 +58,7 @@ export async function fetchAPI<T = unknown>(
   } catch (error) {
     return {
       success: false,
+      transportError: true,
       error: error instanceof Error ? error.message : String(error),
     };
   } finally {

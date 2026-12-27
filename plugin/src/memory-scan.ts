@@ -28,6 +28,11 @@ import { resolveMemoryPathClassification } from "./memory-path-provenance.js";
 import { sourceOf } from "./memory-corpus.js";
 import { chunkingIdentity, chunkingMetadataKey } from "./memory-chunking.js";
 import { sha256Hex } from "../../packages/normalization-core/src/node-crypto.js";
+import { withMemoryWorkspaceLock } from "../../extensions/memory-core/src/memory-workspace-lock.js";
+import { fileVersion, indexFailure, indexLocation, publishInWorker, validateVersion } from "./index-publication.js";
+import type { PublicationHooks } from "./memory-index-write.js";
+import { createLogger } from "./log.js";
+import { supersededSnapshots } from "./snapshot-paths.js";
 
 /** Guard against a pathological tree; a memory directory is never this large. */
 const MAX_FILES = 20_000;
@@ -150,6 +155,10 @@ export type ReindexReport = {
   readonly mirrored: number;
 };
 
+type IndexedSource = {
+  bytes: number; mtime: number; hash: string | null; classified: boolean; model: string | null; mixed: boolean; chunking: string | null;
+};
+
 /**
  * Sources whose size and mtime match what was indexed last time, keyed by the
  * memory-home-RELATIVE path the index stores.
@@ -184,13 +193,11 @@ export type ReindexReport = {
 function unchangedSources(
   db: DatabaseSync,
   root: IndexRoot,
-): Map<
-  string,
-  { bytes: number; mtime: number; classified: boolean; model: string | null; mixed: boolean; chunking: string | null }
-> {
+  relative?: string,
+): Map<string, IndexedSource> {
   const rows = db
     .prepare(
-      `SELECT s.path AS path, s.size AS size, s.mtime AS mtime,
+      `SELECT s.path AS path, s.size AS size, s.mtime AS mtime, s.hash AS hash,
               MAX(CASE WHEN p.chunk_id IS NOT NULL THEN 1 ELSE 0 END) AS classified,
               COUNT(DISTINCT c.model) AS models,
               MIN(c.model) AS model, m.value AS chunking
@@ -199,13 +206,14 @@ function unchangedSources(
                 ON c.path = s.path AND c.source = s.source
          LEFT JOIN memory_index_chunk_provenance p ON p.chunk_id = c.id
          LEFT JOIN memory_index_meta m ON m.key = ? || s.path
-        WHERE s.source = ?
-        GROUP BY s.path, s.size, s.mtime`,
+        WHERE s.source = ?${relative === undefined ? "" : " AND s.path = ?"}
+        GROUP BY s.path, s.size, s.mtime, s.hash`,
     )
-    .all(chunkingMetadataKey(sourceOf(root), ""), sourceOf(root)) as {
+    .all(chunkingMetadataKey(sourceOf(root), ""), sourceOf(root), ...(relative === undefined ? [] : [relative])) as {
     path: string;
     size: number;
-    mtime: number;
+     mtime: number;
+     hash: string | null;
     classified: number;
     models: number;
     model: string | null;
@@ -217,6 +225,7 @@ function unchangedSources(
       {
         bytes: row.size,
         mtime: row.mtime,
+        hash: row.hash,
         classified: row.classified === 1,
         model: row.model,
         mixed: row.models > 1,
@@ -242,7 +251,7 @@ function unchangedSources(
 async function classify(
   memoryHome: string | undefined,
   entry: DiscoveredFile,
-  text: string,
+  contentHash: string,
 ): Promise<DocumentProvenance | undefined> {
   if (!memoryHome) return undefined;
   const relativePath = path.relative(memoryHome, entry.file).replaceAll(path.sep, "/");
@@ -259,23 +268,128 @@ async function classify(
         }),
       readMemoryArtifactProvenance({ workspaceDir: memoryHome, relativePath }),
     ]);
-    const stale = recorded !== undefined && recorded.fileHash !== sha256Hex(text);
+    const stale = recorded !== undefined && recorded.fileHash !== contentHash;
     if (stale && recorded) {
       await clearMemoryArtifactProvenance({
         workspaceDir: memoryHome,
         relativePath,
-        contentBefore: text,
+        contentHash,
       });
     }
     const isUserMd = path.basename(entry.file).toLowerCase() === "user.md";
     return {
       originClass: stale ? (isUserMd ? "owner" : "untrusted") : classification.originClass,
-      sessionKind: recorded && !stale ? "interactive" : "unknown",
+      sessionKind: recorded && !stale ? recorded.sessionKind ?? "interactive" : "unknown",
       observedAt: recorded && !stale ? recorded.observedAt : entry.mtime,
       curatedRoot: classification.curatedRoot,
     };
   } catch {
     // No classification means no provenance, which fails closed at the injection gate.
+    return undefined;
+  }
+}
+
+type IndexLog = (message: string, detail?: unknown) => void;
+type FileRequest = Pick<DiscoveredFile, "file" | "root" | "project"> & {
+  db: DatabaseSync; model?: string; memoryHome?: string;
+  snapshot?: { contentHash: string; stamp: string }; log: IndexLog;
+};
+
+function isCurrent(previous: IndexedSource | undefined,
+  entry: Pick<DiscoveredFile, "bytes" | "mtime">, model: string, contentHash?: string) {
+  if (!previous || previous.bytes !== entry.bytes ||
+      (contentHash === undefined ? previous.mtime !== entry.mtime : previous.hash !== contentHash) ||
+      previous.chunking !== chunkingIdentity()) return false;
+  // Zero bytes cannot produce a chunk or model. Only the committed source and
+  // chunking marker can establish completion here. Repair any stale chunks.
+  if (entry.bytes === 0) return previous.model === null;
+  return previous.classified && !previous.mixed && previous.model === model;
+}
+
+// Keep short notes cheap. Replacing a large source with a tiny one can still
+// require thousands of FTS deletes, so both generations count towards the cutoff.
+const WORKER_BYTES = 128 * 1024;
+export function indexFileId(file: string) { return sha256Hex(memoryRelativePath(file)).slice(0, 16); }
+
+async function publishFile(params: FileRequest, origin: "scan" | "immediate") {
+  const { file, db, root, model, snapshot, log } = params;
+  const relative = memoryRelativePath(file);
+  const start = performance.now();
+  const id = indexFileId(file);
+  const elapsed = () => Math.round(performance.now() - start);
+  let stage = "queue", since = 0, bytes = 0, chunks = 0;
+  const timings: Record<string, number> = {};
+  const phase = (name: string, count?: number) => {
+    const now = elapsed();
+    timings[`${stage}Ms`] = (timings[`${stage}Ms`] ?? 0) + now - since;
+    stage = name;
+    since = now;
+    if (count !== undefined) chunks = count;
+  };
+  log("index file start", { id, origin, root });
+  const publish = async () => {
+    phase("check");
+    for (let attempt = 1; ; attempt++) {
+      const version = fileVersion(file);
+      bytes = version.bytes;
+      const previous = unchangedSources(db, root, relative).get(relative);
+      // Only the periodic scan decides "unchanged" from size and mtime. The
+      // immediate path is called because the host just wrote this file: an equal
+      // size inside the same millisecond is a real rewrite, not a no-op, and
+      // skipping it would leave the previous generation in the index.
+      const snapshotUnchanged = origin === "immediate" && snapshot?.stamp === version.stamp;
+      if (origin === "scan" && isCurrent(previous, version, model ?? "fts-only")) return null;
+      if (snapshotUnchanged && isCurrent(previous, version, model ?? "fts-only", snapshot.contentHash)) {
+        if (previous && previous.mtime !== version.mtime) {
+          db.prepare("UPDATE memory_index_sources SET mtime = ? WHERE path = ? AND source = ? AND hash = ? AND size = ?")
+            .run(version.mtime, relative, sourceOf(root), snapshot.contentHash, version.bytes);
+        }
+        return null;
+      }
+      const location = indexLocation(db);
+      const background = Math.max(bytes, previous?.bytes ?? 0) >= WORKER_BYTES;
+      const metadata = (hash: string) => classify(params.memoryHome, { file, root, project: params.project, ...version }, hash);
+      const onPhase: PublicationHooks["phase"] = (name, count) => {
+        phase(name, count);
+        if (background && name !== "done") log("index file phase", { id, stage, bytes, chunks, ms: elapsed() });
+      };
+      phase("prepare");
+      try {
+        if (background && location) {
+          if (db.isTransaction) throw new Error("INDEX_TRANSACTION_ACTIVE");
+          return await publishInWorker({ location, file, root, model, home: memoryHomeDir(), ...version }, metadata, onPhase);
+        }
+        const text = await readFile(file, "utf8");
+        // The full-scan path has always classified; this per-turn path did not, which is
+        // worse than it looks. Snapshots rewrite their whole file every turn and this is
+        // the ONLY path they take, so the document row was rewritten with a NULL
+        // provenance on every single turn -- there was no window in which the value was
+        // ever right. `isPromotedTrustedMemoryEntry` then rejected every candidate and
+        // lane 1c could not fire, no matter what the user asked.
+        const provenance = await metadata(sha256Hex(text));
+        const validate = () => validateVersion(file, version.stamp);
+        validate();
+        return indexDocument({ db, file, root, model, text, bytes, mtime: version.mtime, provenance,
+          publication: { validate, phase: onPhase } });
+      } catch (error) {
+        if (indexFailure(error) !== "INDEX_SOURCE_CHANGED" || attempt >= 3) throw error;
+        log("index file changed", { id, attempt, stage, ms: elapsed() });
+        phase("check");
+      }
+    }
+  };
+  try {
+    // The read, provenance lookup and publication share forget's admission.
+    // A synchronous tombstone check alone cannot exclude another process.
+    const result = root === "home" ? await withMemoryWorkspaceLock(params.memoryHome ?? memoryHomeDir(), publish)
+      : await publish();
+    phase("end");
+    log("index file end", { id, origin, bytes, chunks: result?.written ?? 0, skipped: !result, ...timings, ms: elapsed() });
+    return result;
+  } catch (error) {
+    const failedAt = stage;
+    phase("end");
+    log("index file failed", { id, origin, bytes, chunks, stage: failedAt, reason: indexFailure(error), ...timings, ms: elapsed() });
     return undefined;
   }
 }
@@ -289,6 +403,7 @@ async function classify(
  */
 export async function reindexFiles(params: {
   db: DatabaseSync;
+  log?: IndexLog;
   files: readonly DiscoveredFile[];
   root: IndexRoot;
   /**
@@ -311,58 +426,78 @@ export async function reindexFiles(params: {
   // (`memory-index-write.ts` NO_MODEL); comparing against that same literal keeps the
   // no-model path consistent with what was actually written.
   const targetModel = params.model ?? "fts-only";
+  const log = params.log ?? createLogger("index");
   const known = unchangedSources(params.db, params.root);
+  const older = await supersededSnapshots(params.root === "home" ? params.files : []);
   const seen = new Set<string>();
   let indexed = 0;
   let skipped = 0;
   let units = 0;
   let mirrored = 0;
 
-  for (const entry of params.files) {
+  // Publish the preferred revisions first. Failed or racing replacements must
+  // keep their previous searchable evidence, including on a fresh index.
+  const ordered = older.size ? [...params.files.filter(entry => !older.has(entry.file)),
+    ...params.files.filter(entry => older.has(entry.file))] : params.files;
+  for (const entry of ordered) {
+    const pair = older.get(entry.file);
+    if (pair) {
+      const relative = memoryRelativePath(pair.latest.file);
+      const indexed = unchangedSources(params.db, params.root, relative).get(relative);
+      try {
+        const version = fileVersion(pair.latest.file);
+        if (version.stamp === pair.latest.stamp && fileVersion(entry.file).stamp === pair.previous.stamp &&
+            isCurrent(indexed, version, targetModel)) {
+          skipped++;
+          continue;
+        }
+      } catch {
+        // A disappeared or unreadable latest snapshot cannot replace this one.
+      }
+    }
     seen.add(entry.file);
     // The index keys on the memory-home-relative path; the scanner walks absolute ones.
     // `upstreamRelativePath` is not exported -- `indexDocument` applies it -- so the same
     // relativisation is done here by exporting it from `memory-index.ts`.
     const relative = memoryRelativePath(entry.file);
     const previous = known.get(relative);
-    if (
-      previous &&
-      previous.bytes === entry.bytes &&
-      previous.mtime === entry.mtime &&
-      previous.classified &&
-      previous.chunking === chunkingIdentity() &&
-      // A chunk's identity includes its model, and `embedMissing` only fills rows
-      // already carrying the target model. Skipping an fts-only source because its
-      // bytes did not change would make the first embed a no-op; see
-      // `unchangedSources`.
-      !previous.mixed &&
-      previous.model === targetModel
-    ) {
+    // A chunk's identity includes its model, and `embedMissing` only fills rows
+    // already carrying the target model. Skipping an fts-only source because its
+    // bytes did not change would make the first embed a no-op; see
+    // `unchangedSources`.
+    if (isCurrent(previous, entry, targetModel)) {
       skipped += 1;
       continue;
     }
-    try {
-      const text = await readFile(entry.file, "utf-8");
-      const result = indexDocument({
-        db: params.db,
-        file: entry.file,
-        root: entry.root,
-        project: entry.project,
-        text,
-        bytes: entry.bytes,
-        mtime: entry.mtime,
-        provenance: await classify(params.memoryHome, entry, text),
-        ...(params.model ? { model: params.model } : {}),
-      });
+    const result = await publishFile({ ...entry, db: params.db, model: params.model, memoryHome: params.memoryHome, log }, "scan");
+    if (result === null) skipped++;
+    else if (result) {
       units += result.written;
       if (result.mirrored) mirrored += 1;
       indexed += 1;
-    } catch {
-      // Unreadable file: leave whatever was indexed before alone.
     }
+    // Unreadable file: leave whatever was indexed before alone.
   }
 
-  const pruned = pruneMissing({ db: params.db, root: params.root, present: seen });
+  // A later file may have yielded to another writer. Revalidate immediately
+  // before pruning, under the same lease used to replace session snapshots.
+  const prune = () => {
+    for (const [file, pair] of older) {
+      if (seen.has(file)) continue;
+      const relative = memoryRelativePath(pair.latest.file);
+      const indexed = unchangedSources(params.db, params.root, relative).get(relative);
+      try {
+        const version = fileVersion(pair.latest.file);
+        if (version.stamp === pair.latest.stamp && fileVersion(file).stamp === pair.previous.stamp &&
+            isCurrent(indexed, version, targetModel)) continue;
+      } catch {
+        // Another pass can decide after the files settle.
+      }
+      seen.add(file);
+    }
+    return pruneMissing({ db: params.db, root: params.root, present: seen });
+  };
+  const pruned = older.size ? await withMemoryWorkspaceLock(params.memoryHome ?? memoryHomeDir(), async () => prune()) : prune();
   return {
     scanned: params.files.length,
     indexed,
@@ -406,35 +541,9 @@ export async function indexWrittenFile(params: {
    * only fills rows whose model matches.
    */
   model?: string;
+  /** Snapshot identity created atomically with the just-written source. */
+  snapshot?: { contentHash: string; stamp: string };
   log: (message: string, detail?: unknown) => void;
 }): Promise<number> {
-  try {
-    const info = await stat(params.file);
-    const text = await readFile(params.file, "utf-8");
-    const mtime = Math.trunc(info.mtimeMs);
-    return indexDocument({
-      db: params.db,
-      file: params.file,
-      root: params.root,
-      project: params.project,
-      text,
-      bytes: info.size,
-      mtime,
-      // The full-scan path has always classified; this per-turn path did not, which is
-      // worse than it looks. Snapshots rewrite their whole file every turn and this is
-      // the ONLY path they take, so the document row was rewritten with a NULL
-      // provenance on every single turn -- there was no window in which the value was
-      // ever right. `isPromotedTrustedMemoryEntry` then rejected every candidate and
-      // lane 1c could not fire, no matter what the user asked.
-      provenance: await classify(
-        params.memoryHome,
-        { file: params.file, root: params.root, project: params.project, bytes: info.size, mtime },
-        text,
-      ),
-      ...(params.model ? { model: params.model } : {}),
-    }).written;
-  } catch (error) {
-    params.log(`index update skipped for ${params.file}`, error);
-    return 0;
-  }
+  return (await publishFile(params, "immediate"))?.written ?? 0;
 }

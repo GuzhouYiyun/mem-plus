@@ -73,6 +73,11 @@ type WriteSourceResult = {
   readonly written: number;
 };
 
+export type PublicationHooks = {
+  phase: (name: "chunk" | "begin" | "clear" | "write" | "commit" | "done", chunks?: number) => void;
+  validate: () => void;
+};
+
 /**
  * Upstream's `replaceRows`: clear `(path, source)`, then write the chunks whole.
  *
@@ -93,9 +98,18 @@ export function writeSourceChunks(params: {
   readonly embeddings?: ReadonlyMap<string, readonly number[]>;
   readonly model?: string;
   readonly chunking?: { readonly tokens: number; readonly overlap: number };
+  readonly publication?: PublicationHooks;
 }): WriteSourceResult {
   const { db, relativePath, source, provenance } = params;
   const model = params.model ?? NO_MODEL;
+  const hooks = params.publication;
+  hooks?.phase("chunk");
+  const chunks = chunkMemorySource({
+    content: params.content,
+    source,
+    relativePath,
+    ...(params.chunking ? { chunking: params.chunking } : {}),
+  });
 
   // A re-index must not erase vectors for chunks that did not change.
   //
@@ -108,26 +122,17 @@ export function writeSourceChunks(params: {
   // the same id and can keep its old blob. A changed chunk gets a new id and
   // correctly starts with no vector.
   const preserved = new Map<string, Uint8Array>();
-  {
-    const rows = db
-      .prepare(
-        "SELECT id, embedding FROM memory_index_chunks WHERE path = ? AND source = ? AND model = ? AND length(embedding) > 0",
-      )
-      .all(relativePath, source, model) as { id: string; embedding: Uint8Array }[];
-    for (const row of rows) preserved.set(row.id, row.embedding);
-  }
+  const preservedByText = new Map<string, Uint8Array>();
 
-  const chunks = chunkMemorySource({
-    content: params.content,
-    source,
-    relativePath,
-    ...(params.chunking ? { chunking: params.chunking } : {}),
-  });
-
+  // Upstream manager-chunk-writer.ts also updates on the stable ID: a long
+  // physical line can yield identical fragments with the same span and hash.
+  // Keep source replacement atomic without treating those fragments as new rows.
   const insertChunk = db.prepare(
     `INSERT INTO memory_index_chunks
        (id, path, source, start_line, end_line, hash, model, text, embedding, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (id) DO UPDATE SET hash = excluded.hash, model = excluded.model,
+       text = excluded.text, embedding = excluded.embedding, updated_at = excluded.updated_at`,
   );
   const insertProvenance = db.prepare(
     `INSERT OR REPLACE INTO memory_index_chunk_provenance
@@ -176,39 +181,72 @@ export function writeSourceChunks(params: {
   );
 
   const now = params.mtime || Date.now();
-  let written = 0;
+  // A single physical line may contain repeated fragments. As in the old
+  // upsert loop, the last occurrence supplies the row's annotations.
+  const publication = new Map<string, (typeof chunks)[number]>();
+  for (const chunk of chunks) {
+    const id = hashText(`${source}:${relativePath}:${chunk.startLine}:${chunk.endLine}:${chunk.hash}:${model}`);
+    publication.set(id, chunk);
+  }
+  const snapshot = chunks.some(chunk => chunk.snapshotRole !== undefined);
+  const retained = new Set<string>();
   let cleared = 0;
   // Upstream's own guard, from `memory-schema-provenance.ts:41-46`: the writer may be
   // called from inside a caller's transaction, and a bare `BEGIN` there is "cannot start a
   // transaction within a transaction" -- which would abort the caller's whole unit of work
   // over a detail of ours. Joining an open transaction is what "atomic" means here anyway.
   const own = !db.isTransaction;
-  if (own) db.exec("BEGIN");
+  hooks?.phase("begin", chunks.length);
+  if (own) db.exec("BEGIN IMMEDIATE");
   try {
-    // Upstream: `this.clear(entry.path, source)` -- the whole de-duplication story.
-    // Publication and its identity share this transaction. Parsing or a failed
-    // insert must leave the previous chunk generation available (chain §2).
-    cleared = clearSource(db, relativePath, source);
-    for (const chunk of chunks) {
-      // Upstream's row identity, verbatim.
-      const id = hashText(
-        `${source}:${relativePath}:${chunk.startLine}:${chunk.endLine}:${chunk.hash}:${model}`,
-      );
+    hooks?.validate();
+    // Read vectors after writer admission so concurrent embedding during parsing survives.
+    const rows = db.prepare(
+      "SELECT id, text, embedding FROM memory_index_chunks WHERE path = ? AND source = ? AND model = ? AND length(embedding) > 0 ORDER BY id",
+    ).all(relativePath, source, model) as { id: string; text: string; embedding: Uint8Array }[];
+    for (const row of rows) {
+      preserved.set(row.id, row.embedding);
+      // /embed receives only the chunk text. A citation move changes the row
+      // identity but keeps that input; never look outside this source or model.
+      if (!preservedByText.has(row.text)) preservedByText.set(row.text, row.embedding);
+    }
+    hooks?.phase("clear");
+    const priorFormat = snapshot ? db.prepare("SELECT value FROM memory_index_meta WHERE key = ?")
+      .get(chunkingMetadataKey(source, relativePath)) as { value: string } | undefined : undefined;
+    if (priorFormat?.value === chunkingIdentity(params.chunking)) {
+      // Compare inside the writer transaction. Deleting and reinserting an
+      // unchanged row rebuilds both FTS indexes, including every CJK trigram.
+      const previous = db.prepare("SELECT id FROM memory_index_chunks WHERE path = ? AND source = ?")
+        .all(relativePath, source) as { id: string }[];
+      const remove = db.prepare("DELETE FROM memory_index_chunks WHERE id = ?");
+      const removeRole = db.prepare("DELETE FROM memory_index_meta WHERE key = ?");
+      for (const { id } of previous) {
+        if (publication.has(id)) retained.add(id);
+        else {
+          removeRole.run(`mem-plus-role:${id}`);
+          remove.run(id);
+          cleared++;
+        }
+      }
+      // updated_at and embedding are outside the FTS UPDATE OF column list.
+      if (retained.size) db.prepare("UPDATE memory_index_chunks SET updated_at = ? WHERE path = ? AND source = ? AND updated_at <> ?")
+        .run(now, relativePath, source, now);
+    } else {
+      cleared = clearSource(db, relativePath, source);
+    }
+    hooks?.phase("write");
+    const saveRole = db.prepare("INSERT OR REPLACE INTO memory_index_meta (key, value) VALUES (?, ?)");
+    const refreshVector = db.prepare("UPDATE memory_index_chunks SET embedding = ? WHERE id = ?");
+    for (const [id, chunk] of publication) {
       const fresh = params.embeddings?.get(id);
-      const embedding =
-        fresh !== undefined ? chunkEmbeddingColumn(fresh) : (preserved.get(id) ?? chunkEmbeddingColumn(undefined));
-      insertChunk.run(
-        id,
-        relativePath,
-        source,
-        chunk.startLine,
-        chunk.endLine,
-        chunk.hash,
-        model,
-        chunk.text,
-        embedding,
-        now,
-      );
+      const embedding = fresh !== undefined ? chunkEmbeddingColumn(fresh) : preserved.get(id) ?? preservedByText.get(chunk.text);
+      if (retained.has(id)) {
+        if (embedding && (fresh !== undefined || !preserved.has(id))) refreshVector.run(embedding, id);
+      } else {
+        insertChunk.run(id, relativePath, source, chunk.startLine, chunk.endLine, chunk.hash, model,
+          chunk.text, embedding ?? chunkEmbeddingColumn(undefined), now);
+      }
+      // Role, annotations and provenance can change without changing the ID.
       insertProvenance.run(
         id,
         provenance.originClass,
@@ -217,17 +255,20 @@ export function writeSourceChunks(params: {
         provenance.supersedesKey ?? null,
       );
       insertRecall.run(id, chunk.importance, chunk.triggers, chunk.projectKey);
-      written += 1;
+      if (chunk.snapshotRole) saveRole.run(`mem-plus-role:${id}`, chunk.snapshotRole);
     }
     upsertSource.run(relativePath, source, params.hash, params.mtime, params.bytes, dayOf(relativePath) ?? "");
     db.prepare("INSERT INTO memory_index_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
       .run(chunkingMetadataKey(source, relativePath), chunkingIdentity(params.chunking));
+    hooks?.validate();
+    hooks?.phase("commit", publication.size);
     if (own) db.exec("COMMIT");
   } catch (error) {
-    if (own) db.exec("ROLLBACK");
+    if (own && db.isTransaction) db.exec("ROLLBACK");
     throw error;
   }
-  return { path: relativePath, source, cleared, written };
+  hooks?.phase("done", publication.size);
+  return { path: relativePath, source, cleared, written: publication.size };
 }
 
 /** Remove every row for one `(path, source)`, including the vectors behind them. */
@@ -245,9 +286,13 @@ export function clearSource(db: DatabaseSync, relativePath: string, source: MemP
   const own = !db.isTransaction;
   if (own) db.exec("BEGIN");
   try {
+    db.prepare(`DELETE FROM memory_index_meta WHERE key IN (
+      SELECT 'mem-plus-role:' || id FROM memory_index_chunks WHERE path = ? AND source = ?
+    )`).run(relativePath, source);
     db.prepare("DELETE FROM memory_index_chunks WHERE path = ? AND source = ?").run(relativePath, source);
     db.prepare("DELETE FROM memory_index_sources WHERE path = ? AND source = ?").run(relativePath, source);
     db.prepare("DELETE FROM memory_index_meta WHERE key = ?").run(chunkingMetadataKey(source, relativePath));
+    if (source === "memory") db.prepare("DELETE FROM memory_index_meta WHERE key = ?").run(`mem-plus-pending-embed:${hashText(relativePath)}`);
     if (own) db.exec("COMMIT");
   } catch (error) {
     if (own) db.exec("ROLLBACK");

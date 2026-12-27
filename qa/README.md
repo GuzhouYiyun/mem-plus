@@ -1,0 +1,121 @@
+# 开发验证导航
+
+`probes/` 放可执行回归与校准脚本，`eval/` 放质量评估程序，
+`scenarios/memory/` 保留声明式验收场景。场景 YAML 不等于已执行的测试。
+仓库没有统一测试运行器或 `npm test`；按改动范围执行相应入口。
+
+以下命令均从仓库根目录执行。使用 Bun 的脚本直接运行 TypeScript；
+Node 入口保留 `.mjs`。每个探针的注释说明具体隔离方式与依赖。
+
+## 隔离回归
+
+| 范围 | 命令 | 验证内容 |
+|---|---|---|
+| 对话捕获 | `bun qa/probes/probe-capture-contract.mts` | 真实捕获、落盘和索引，受控宿主与模型；可传离线消息 JSON |
+| 偏好语义范围 | `bun qa/probes/probe-preference-scope.mts` | 受控模型下的近期上下文、全局/项目路由、项目注解、隔离注入、不明范围拒绝、范围内纠正及当前消息锚点 |
+| 旧偏好注入隔离 | `bun qa/probes/probe-semantic-preference-injection.mts [MEMORY.md]` | 归属复用、逐轮相关性、原文锚点、超时与并发改源；真实 hook/FTS/文本/向量/混合检索，覆盖跨块工具输出、角色切换、偏好副本、旧索引升级窗口及显式历史访问。可传现场文件，只读复制到隔离环境，模型响应受控 |
+| 大快照索引 | `bun qa/probes/probe-index-stall.mts` | worker 线程不阻塞宿主、并发读写和失败回滚；相同快照跳过发布、尾部追加统计触发 FTS 的行操作、等长修改刷新 FTS 与后续补扫 |
+| 索引启动锁 | `bun qa/probes/probe-index-open-lock.mts [隔离包目录]` | 三个连接异步等待同线程写锁释放、全文检索、超时、非数据库错误与完整性；插件入口的 `contention` 场景另验重试后注册检索工具 |
+| 记忆生成与推理强度 | `bun qa/probes/probe-hosted-variant.mts` | 目录别名、档位设置、JSONC 保存与重置、受控宿主生成，可追加隔离安装副本目录 |
+| 记忆库与设置重启 | `bun qa/probes/probe-web-library.mts` | 真实 HTTP、临时 SQLite 索引与文件，覆盖项目范围、日期与中文关键词、来源核对、队列统计、保存与重启状态。重启使用替身，可追加隔离安装副本目录 |
+| 压缩前保存 | `bun qa/probes/probe-memory-flush.mts` | 12 项：真实会话身份、会话与压缩周期去重、并发、共享副本遗忘、索引清理及墓碑防回流 |
+| 旧摘要来源审计 | `bun qa/probes/probe-legacy-flush-audit.mts` | 精确消息/事件证据、未知与冲突、跨项目撞键、归档身份、围栏排除及只读验证；不执行补登记 |
+| 旧摘要迁移与读取围栏 | `bun qa/probes/probe-legacy-flush-migration.mts` | 隔离迁移、恢复、受管副本准入、遗忘、缓存注入及异步检索发布；不迁移真实记忆 |
+| 记忆检索 | `bun qa/probes/probe-memory-retrieval.mts` | 写入、召回通道、同一行多块的身份与关键词回退、显式历史排序与自动召回边界、公开工具、来源行号、长段落与中文项目范围、标题改名时的独立连接并发发布，以及 reconcile、auto-embed、repair、召回预热退出等待 |
+| 自动向量预算 | `bun qa/probes/probe-embedding-budget.mts` | 可追加隔离安装目录；单批停止、冷服务保留有限路径且不轮询、查询成功与探测竞态、耗时预算、前台让路、跨项目准入及批次冷却 |
+| 向量请求调度 | `bun qa/probes/probe-embedding-service.mts` | 真实 HTTP 双跳取消、请求总超时、响应中断、端口发现总预算、查询优先、队列容量、冷服务准入、逐分块并发及迟到写入围栏；不启动真实推理引擎 |
+| 推理服务生命周期 | `bun qa/probes/probe-service-lifecycle.mts` | 停止与卸载会取消并排空活动查询/探活；外部服务保留；临时停止后客户端可复用；不启动真实推理引擎 |
+| 推理子进程归属 | `node --import tsx qa/probes/probe-service-process.mts` | 准备超时后保留同一进程、启动错误、退出等待、并发停止、强杀失败重试及真实 Node IPC 关停；不启动真实推理引擎，可追加隔离安装目录 |
+| 中继进程生命周期 | `node qa/probes/probe-inference-lifecycle.mjs` | 生产启动与关停函数、原生子进程异步失败/强杀/退出确认、并发 shutdown、准备竞态、迟到健康响应及真实 IPC 清理延迟；不启动真实推理引擎，可追加隔离安装目录 |
+| 召回例句准备 | `bun qa/probes/probe-recall-preparation.mts` | 分批保留进度、前台取消、总耗时边界、冷服务拒绝及逐条例句暖状态复查 |
+| 关键词检索 | `bun qa/probes/probe-memory-keywords.mts` | 严格 FTS、CJK 回退及派生索引修复 |
+| 评估器回归 | `bun qa/probes/probe-memory-eval.mts` | 真实索引与评估器的路径、标签、版本、缓存和评分边界 |
+| 梦境日记 | `bun qa/probes/probe-dreaming-project-notes.mts` | 平铺与项目子目录、当日内容及失败保留 |
+| 长期整合 | `bun qa/probes/probe-scene-consolidation.mts` | 场景提炼、来源门、并发校验、项目边界和遗忘擦除 |
+| 遗忘与归档副本 | `bun qa/probes/probe-memory-forget.mts` | 32 项：全副本清理、共享内容保留、墓碑防回流、冲突与越界拒绝、失败重试和跨进程互斥 |
+| 记忆期限归档 | `bun qa/probes/probe-memory-archive.mts` | 归档规则与生命周期、真实捕获/快照、恢复/遗忘、HTTP 鉴权、关停时 64 请求突发拒绝与 8 个在途 reindex 排空、非法配置保留原文件 |
+| 上游会话冷存储 | `bun qa/probes/probe-host-cold-storage.mts` | 真实 worker 归档与恢复往返；与记忆期限归档分开验收 |
+| 上游会话 worker | `bun qa/probes/probe-host-session-worker.mts` | 取消、目标发现及缺失会话处理 |
+| 引导注入来源门 | `node qa/probes/probe-bootstrap-gate.mjs` | esbuild 打包入口与来源准入；需 esbuild |
+| 嵌入服务健康接口 | `node qa/probes/probe-runtime-health.mjs` | 直接执行生产 `/health` 处理器，不启动服务 |
+| 引擎版本保留 | `node qa/probes/probe-runtime-retention.mjs` | 临时文件系统、并发锁、版本与失败清理 |
+| 自动引擎准备 | `node qa/probes/probe-runtime-preparation.mjs` | 内置 Vulkan 优先解压、版本查询扩页与临时断网重试、限流及取消、校验解压后发布清单、下载失败及强制退出时保留原清单、本地 HTTP 中断及重定向续传、错误范围与损坏前缀、请求和响应体停滞切换、持续传输、遇锁退出、下载与解压预算、关停取消、锁和暂存清理、真实可控子进程回收；可追加隔离安装目录 |
+| 引擎保留配置 API | `bun qa/probes/probe-runtime-retention-api.mts` | 隔离设置的校验与配置读写 |
+| 安装升级发布 | `node qa/probes/probe-installer-upgrade.mjs` | 新装与增量替换、独立并发读取、输入校验、旧模块清理、用户文件保留、链接边界与 Windows 文件占用；只操作临时夹具 |
+| 卸载与可选数据删除 | `node qa/probes/probe-installer-uninstall.mjs` | 原样编译生产卸载段，真实加载原生库的占用与释放、失败报错和重试、默认保留、显式删除、中文路径与 junction 边界，以及实际向导复选框与返回导航；仅 Windows + NSIS，所有数据与注册表隔离 |
+| 卸载 UI 探针清理 | `pwsh -NoProfile -File qa/probes/probe-uninstall-ui-cleanup.ps1` | 直接执行 UI 驱动的清理代码，真实 Windows 文件锁验证短暂占用后清理、永久占用有界报错；仅操作临时文件 |
+
+`probe-bootstrap-gate.entry.ts` 与 `probe-recall-push.entry.ts` 是配套构建入口。
+宿主冷存储、宿主 worker 和场景整合探针仍包含本机临时路径；其他机器运行前需调整，
+不能把这些入口视作跨平台测试套件。环境探针要求系统临时目录下已有 `opencode/`。
+
+安装副本验证需要显式参数，只能指向专用测试副本和独立测试目录：
+
+```text
+bun qa/probes/probe-installed-capture.mts <installed-package> <isolated-test-root>
+```
+
+此入口会执行插件 setup 和模拟宿主 hooks，验证确认写入失败、进程重启恢复、
+事件捕获与索引、模型查找失败后无新消息定时补采（受控时钟）、已提交回退和取消排队的精确消息排除、重复投递与暂存回退、快照退出等待、占用率读取退出等待、flush 模型退出等待，
+以及向量已启用时启动、重复 reconcile、真实 HTTP 快照恢复零推理请求，
+另以真实事件与延迟定时器验证下一轮未完成回复保持 pending，
+以及死进程遗留文件锁与未过期 KV 锁后的落盘、启动补采，活锁超时后同一轮重试落盘并索引，
+并验证历史缺口显式报因、不阻断有效提示、原文恢复后只采集一次，重复会话删除事件暂停同会话待采集项，以及快照发布遇到文件锁超时后不重读历史、同轮写入一次。另验模型查找失败及连接拒绝后按时唤醒并写入索引，冷模型排队、重载、查询唤醒、向量命中与原文行回读，共十五个场景；
+退出后才关闭 SQLite 宿主状态。
+不能把真实插件安装目录当测试副本。
+
+## 新增边界回归
+
+| 范围 | 入口 | 验证边界 |
+|---|---|---|
+| 会话终止与快照 | `bun qa/probes/probe-session-boundaries.mts` | 同名会话隔离、连续改名和未命名旧路径复用、同时间与入库失败时保留旧索引、历史原文保留、持久历史分页、旧路径所有权、并发快照两种完成顺序、读取或重命名失败恢复、写后登记清理失败时补扫最新回复并核对 FTS 与分块数、未完成回复等待及最终只结算一次 |
+| 编辑接口与目录选择 | `bun qa/probes/probe-web-write-boundaries.mts` | 真实鉴权 HTTP 请求、非法正文拒绝且保留字节、显式空串保存、无 UI 子进程等待时宿主继续响应 |
+| 安装依赖退出码 | `node qa/probes/probe-installer-dependencies.mjs` | 原样提取生产 SecDeps 编译、npm/Bun 成功与失败组合、命令缺失、失败后不继续；仅 Windows + NSIS |
+| 工作区锁恢复 | `bun qa/probes/probe-memory-workspace-lock.mts` | 强制终止遗留锁、PID 复用、四进程接管、活锁与未知所有者保留、恢复中换锁及失败释放；可传隔离安装副本目录 |
+| 记忆浏览器端口接管 | `bun qa/probes/probe-web-takeover.mts` | 可追加隔离安装目录；启动和交接时首次 503、持续失败有界回退、其他服务占用与接管地址更新、停用后不再重绑、两窗口竞争时恰好一个服务、忽略 `web.enabled`、`web.dir` 失效回退随包页面 |
+| 捕获历史缺口 | `bun qa/probes/probe-capture-history.mts` | 原始锚点缺失、接口失败、分页循环分别报因；记录与抽取次数保留；每轮会话单次扫描、局部读失败隔离、连续失败退避、到期恢复、完整快照提前恢复、跨工作区和会话隔离；HTTP 503 跨轮退避，502、503 后宿主找不到指定模型时的恢复、耗尽与错误分类 |
+| 重复分块索引 | `bun qa/probes/probe-index-chunk-conflicts.mts` | 长行重复片段、物理行号与快照投影、FTS 完整性、向量保留及模型隔离、语料隔离、SQL 失败回滚、调用方事务和独立读者可见性 |
+| 来源读取边界 | `bun qa/probes/probe-memory-source-boundaries.mts` | 公开 memory_get 的 promotion 分页归属、章节及闭合边界、fenced/quoted/listed/HTML 示例、CRLF、真实消息 ID 与空页；宿主和存储均隔离 |
+
+## 需要已有向量服务的校准
+
+这两项会请求指定服务生成嵌入，不会自行安装模型。服务地址可作为首参数传入；
+默认 `http://127.0.0.1:4748`。结果受模型、语料和服务状态影响。
+
+```powershell
+node qa/probes/probe-recall-gate.mjs
+pwsh -File qa/probes/build-rpush.ps1
+node qa/probes/probe-recall-push.mjs
+```
+
+`build-rpush.ps1` 的 bundle 写入 `%TEMP%\opencode\rpush-build\`。
+生产导入闭包变化后需重建；探针可用 `RPUSH_BUILD` 指向另一份 bundle。
+
+## 检索质量评估
+
+`bun qa/probes/probe-contextual-recall.mts [隔离包目录]` 对照真实 prompt/context 钩子与三种纯文本候选；实验注入通过测试替身完成，不改变正式推送。以下评估命令加 `--text-only` 时不请求服务、不读写向量缓存，仍需提供独立 `--cache` 路径作冲突检查。
+
+程序：[`eval/eval-memory-retrieval.mts`](eval/eval-memory-retrieval.mts)。
+默认 truth 为 [`docs/benchmarks/companion-truth.json`](../docs/benchmarks/companion-truth.json)，
+已有基线和其他 truth 也留在该目录。
+
+```powershell
+bun qa/eval/eval-memory-retrieval.mts --snapshot "$env:LOCALAPPDATA\Temp\opencode\eval-snapshot.db" --cache "$env:LOCALAPPDATA\Temp\opencode\eval-cache.json" --output "$env:LOCALAPPDATA\Temp\opencode\eval-report.json" --truth docs/benchmarks/companion-truth.json
+```
+
+快照必须存在；只有显式加 `--prepare` 才通过 `VACUUM INTO` 读取线上索引并创建快照。
+评估以只读方式打开快照；缓存缺向量时会请求已就绪的嵌入服务。
+输出和缓存不能覆盖快照、线上索引或 truth。需要可比结果时显式固定 `--now`。
+合成探针证明评估器边界，真实模型质量仍由绑定来源和版本的 truth 评估。
+
+## 维护与安装验证
+
+包审计、依赖测量等入口见 [`scripts/README.md`](../scripts/README.md)。
+安装器冒烟保留在 `installer/nsis/smoke.ps1`，与安装器构建文件共处。
+该入口包含新装、独立进程并发读取入口时的覆盖升级、两个发布 helper 均失败时的
+非零退出与旧载荷保留，以及最后的卸载与状态恢复；所有安装路径均为隔离副本。
+向导驱动 `probes/probe-installer-uninstall-ui.ps1` 只向指定测试进程发送 Win32
+消息，不使用全局鼠标或键盘。完整安装包覆盖目录页返回、稍后重启、卸载默认保留、
+拒绝删除后重新确认。给 `smoke.ps1` 传入 `-ScreenshotDir` 和临时目录绝对路径可保存向导截图。
+涉及安装器时，按项目约定隔离安装路径、注册表与 service 命令。
+验证过程中不得调用 `opencode run/serve/service`，也不改动正在使用的插件安装。

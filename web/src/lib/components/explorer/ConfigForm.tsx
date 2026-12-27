@@ -1,9 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Info, RefreshCw, ShieldCheck, TriangleAlert } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { CircleCheck, Info, RefreshCw, RotateCw, TriangleAlert } from "lucide-react";
 import { fetchAPI } from "$lib/api";
 import { CONFIG_SECTIONS, isAction, isHeading, readPath, writePath, type ConfigAction, type ConfigField, type ConfigItem } from "$lib/config-schema";
-import { ReindexRow } from "$lib/components/explorer/ReindexRow";
-import { ForgetRow } from "$lib/components/explorer/ForgetRow";
 import { Alert, AlertDescription } from "$lib/components/ui/alert";
 import { Badge } from "$lib/components/ui/badge";
 import { Button } from "$lib/components/ui/button";
@@ -47,6 +45,8 @@ export type ModelOption = {
   label: string;
   providerID: string;
   modelID: string;
+  variants: string[];
+  efforts?: Record<string, string>;
   enabled: boolean;
   status: string;
   context?: number;
@@ -64,6 +64,7 @@ export type ConfigResponse = {
   error?: string;
   /** True when a changed save happened this process; restart OpenCode to apply. */
   restartNeeded?: boolean;
+  restart?: { instance: string; local: boolean; state: "idle" | "pending" | "failed" };
 };
 
 /** One entry of `GET /api/model-files`: a GGUF in the resolved models directory. */
@@ -94,15 +95,23 @@ export function useConfigFile() {
   // renders as the create-a-file card and invites a POST nobody should make.
   const [loadFailed, setLoadFailed] = useState(false);
   const [saved, setSaved] = useState<string | null>(null);
+  const [restarting, setRestarting] = useState(false);
+  const [applied, setApplied] = useState(false);
+  const observing = useRef(false);
+  const requestId = useRef(0);
   const [models, setModels] = useState<ModelOption[] | null>(null);
+  const [defaultModel, setDefaultModel] = useState<string | null>(null);
   const [modelsAvailable, setModelsAvailable] = useState(true);
   const [modelFiles, setModelFiles] = useState<ModelFileEntries | null>(null);
   const [resolvedPaths, setResolvedPaths] = useState<{ modelDir: string; webDir: string; wikiDir: string } | null>(null);
 
   const load = useCallback(async () => {
+    const id = ++requestId.current;
     setLoading(true);
     setError(null);
+    setApplied(false);
     const result = await fetchAPI<ConfigResponse>("/api/config");
+    if (id !== requestId.current) return;
     setLoading(false);
     if (!result.success || !result.data) {
       setError(result.error ?? t("toast-update-failed"));
@@ -112,11 +121,46 @@ export function useConfigFile() {
     setLoadFailed(false);
     setConfig(result.data);
     setDraft(result.data.options ?? {});
+    if (result.data.restart?.state === "pending") setRestarting(true);
   }, [t]);
 
   useEffect(() => {
     void load();
+    return () => { requestId.current++; };
   }, [load]);
+
+  // A restart takes this HTTP server down with it. Only a new instance serving
+  // the same saved file can confirm success. A dropped POST is never replayed.
+  useEffect(() => {
+    if (!restarting || !config?.restart) return;
+    const id = requestId.current;
+    const prior = config.restart.instance;
+    const deadline = Date.now() + 60_000;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const check = async () => {
+      const result = await fetchAPI<ConfigResponse>("/api/config", { cache: "no-store", timeout: 2500 });
+      if (stopped || id !== requestId.current) return;
+      const next = result.success ? result.data : undefined;
+      if (next?.restart && next.restart.instance !== prior) {
+        setConfig(next);
+        setDraft(next.options ?? {});
+        if (!next.error && !next.restartNeeded && next.sha256 === config.sha256) setApplied(true);
+        else setError("已重新连接，但配置有变化，请核对当前设置。");
+      } else if (next?.restart?.state === "failed") {
+        setError("重启未完成。设置已保存，可重试或手动重启 OpenCode。");
+      } else if (Date.now() >= deadline) {
+        setError("暂时未能重新连接。请确认 OpenCode 已启动，再刷新页面。");
+      } else {
+        timer = setTimeout(check, 1200);
+        return;
+      }
+      observing.current = false;
+      setRestarting(false);
+    };
+    timer = setTimeout(check, 1200);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [restarting, config]);
 
   // The model list is for the picker, so it is fetched once per mount rather than
   // per refresh: it changes when the user edits providers, and the picker is not
@@ -124,10 +168,11 @@ export function useConfigFile() {
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      const result = await fetchAPI<{ models?: ModelOption[]; available?: boolean }>("/api/models");
+      const result = await fetchAPI<{ models?: ModelOption[]; available?: boolean; default?: string | null }>("/api/models");
       if (cancelled) return;
       if (result.success && result.data) {
         setModels(result.data.models ?? []);
+        setDefaultModel(result.data.default ?? null);
         setModelsAvailable(result.data.available !== false);
       } else {
         // The endpoint is missing or refused: fall back to typing the id, which is
@@ -178,12 +223,14 @@ export function useConfigFile() {
   );
 
   function setField(key: string, value: unknown) {
+    if (observing.current || restarting) return;
     setDraft((previous) => writePath(previous, key, value));
     setSaved(null);
+    setApplied(false);
   }
 
   async function save(create = false) {
-    if (!config) return;
+    if (!config || saving || loading || restarting) return;
     setSaving(true);
     setError(null);
     setSaved(null);
@@ -193,7 +240,7 @@ export function useConfigFile() {
       body: JSON.stringify({ options: draft, sha256: config.sha256, create }),
     });
     setSaving(false);
-    if (!result.success) {
+    if (!result.success || !result.data) {
       setError(result.error ?? t("toast-update-failed"));
       return;
     }
@@ -201,6 +248,25 @@ export function useConfigFile() {
     if (create) setSaved(t("cfg-created"));
     else if (result.data?.unchanged) setSaved(t("cfg-saved-unchanged"));
     else setSaved(null);
+  }
+
+  async function restart() {
+    if (!config?.restartNeeded || !config.restart?.local || dirty || saving || loading || restarting || observing.current) return;
+    observing.current = true;
+    setSaved(null);
+    setError(null);
+    setRestarting(true);
+    const id = requestId.current;
+    const result = await fetchAPI("/api/config/restart", {
+      method: "POST", headers: { "content-type": "application/json" }, timeout: 8000,
+      body: JSON.stringify({ sha256: config.sha256, instance: config.restart.instance }),
+    });
+    if (id !== requestId.current || !observing.current) return;
+    if (!result.success && !result.transportError) {
+      setError(result.error ?? "重启请求失败，设置已保存。");
+      observing.current = false;
+      setRestarting(false);
+    }
   }
 
   function discard() {
@@ -215,7 +281,11 @@ export function useConfigFile() {
     saving,
     error,
     saved,
+    restarting,
+    restart,
+    applied,
     models,
+    defaultModel,
     modelsAvailable,
     modelFiles,
     resolvedPaths,
@@ -234,8 +304,7 @@ export function useConfigFile() {
 export type ConfigFileState = ReturnType<typeof useConfigFile>;
 
 /** The two banners: a failure, and the confirmation that follows a save. */
-export function ConfigAlerts({ error, saved, restartNeeded }: { error: string | null; saved: string | null; restartNeeded?: boolean }) {
-  const { t } = useI18n();
+export function ConfigAlerts({ error, saved }: { error: string | null; saved: string | null }) {
   return (
     <>
       {error ? (
@@ -246,18 +315,12 @@ export function ConfigAlerts({ error, saved, restartNeeded }: { error: string | 
       ) : null}
 
       {saved ? (
-        <Alert className="mb-3 shrink-0 border-[oklch(0.72_0.15_150)]/40 bg-[oklch(0.72_0.15_150)]/10">
-          <Info className="text-[oklch(0.55_0.15_150)]" />
+        <Alert role="status" className="mb-3 shrink-0 border-primary/30 bg-accent">
+          <Info className="text-primary" />
           <AlertDescription>{saved}</AlertDescription>
         </Alert>
       ) : null}
 
-      {restartNeeded ? (
-        <Alert className="mb-3 shrink-0 border-amber-500/40 bg-amber-500/10">
-          <TriangleAlert className="text-amber-600 dark:text-amber-400" />
-          <AlertDescription>{t("cfg-restart-needed")}</AlertDescription>
-        </Alert>
-      ) : null}
     </>
   );
 }
@@ -350,6 +413,11 @@ function groupFields(items: readonly ConfigItem[]): ConfigGroup[] {
   return groups;
 }
 
+const groupOrder = ["记忆生成", "自动带入", "深度召回", "查找与排序", "长期记忆", "保留期限", "参考文档", "向量检索", "向量服务", "硬件与日志", "记忆浏览器"];
+const settingsGroups = CONFIG_SECTIONS.flatMap(section =>
+  groupFields(section.fields).map(group => ({ sectionId: section.id, group }))
+).sort((a, b) => groupOrder.indexOf(a.group.heading ?? "") - groupOrder.indexOf(b.group.heading ?? ""));
+
 /**
  * The form: every field the schema knows, in the order the schema gives, in the
  * groups the schema's headings cut.
@@ -372,6 +440,7 @@ export function ConfigFormFields({
   draft,
   secrets,
   models,
+  defaultModel,
   modelsAvailable,
   modelFiles,
   resolvedPaths,
@@ -381,31 +450,44 @@ export function ConfigFormFields({
   draft: Record<string, unknown>;
   secrets: Record<string, boolean>;
   models: ModelOption[] | null;
+  defaultModel: string | null;
   modelsAvailable: boolean;
   modelFiles: ModelFileEntries | null;
   resolvedPaths: { modelDir: string; webDir: string; wikiDir: string } | null;
   disabled: boolean;
   onChange: (key: string, value: unknown) => void;
 }) {
+  const [active, setActive] = useState(() => Math.max(0, settingsGroups.findIndex(({ group }) =>
+    encodeURIComponent(group.heading ?? "") === window.location.hash.slice(1))));
   return (
-    <div className="space-y-4 pb-2">
-      {CONFIG_SECTIONS.map((section) => (
-        <div key={section.id} className="space-y-4">
-          {groupFields(section.fields).map((group, index) => (
-            <GroupBlock
-              key={`${section.id}:g:${group.heading ?? `lead:${index}`}`}
-              group={group}
-              sectionId={section.id}
-              draft={draft}
-              secrets={secrets}
-              models={models}
-              modelsAvailable={modelsAvailable}
-              modelFiles={modelFiles}
-              resolvedPaths={resolvedPaths}
-              disabled={disabled}
-              onChange={onChange}
-            />
-          ))}
+    <div className="settings-groups">
+      <label className="group-select">
+        设置分类
+        <select name="category" value={active} onChange={event => setActive(Number(event.target.value))}>
+          {settingsGroups.map(({ group }, index) => <option key={group.heading} value={index}>{group.heading}</option>)}
+        </select>
+      </label>
+      <div role="group" aria-label="设置分类" className="group-picker">
+        {settingsGroups.map(({ group }, index) => (
+          <button key={group.heading} type="button" aria-pressed={active === index}
+            onClick={() => setActive(index)}>{group.heading}</button>
+        ))}
+      </div>
+      {settingsGroups.map(({ sectionId, group }, index) => (
+        <div key={group.heading} hidden={active !== index} className="settings-panel">
+          <GroupBlock
+            group={group}
+            sectionId={sectionId}
+            draft={draft}
+            secrets={secrets}
+            models={models}
+            defaultModel={defaultModel}
+            modelsAvailable={modelsAvailable}
+            modelFiles={modelFiles}
+            resolvedPaths={resolvedPaths}
+            disabled={disabled}
+            onChange={onChange}
+          />
         </div>
       ))}
     </div>
@@ -429,6 +511,7 @@ function GroupBlock({
   draft,
   secrets,
   models,
+  defaultModel,
   modelsAvailable,
   modelFiles,
   resolvedPaths,
@@ -440,6 +523,7 @@ function GroupBlock({
   draft: Record<string, unknown>;
   secrets: Record<string, boolean>;
   models: ModelOption[] | null;
+  defaultModel: string | null;
   modelsAvailable: boolean;
   modelFiles: ModelFileEntries | null;
   resolvedPaths: { modelDir: string; webDir: string; wikiDir: string } | null;
@@ -447,22 +531,14 @@ function GroupBlock({
   onChange: (key: string, value: unknown) => void;
 }) {
   const rows = group.rows.map((row) =>
-    isAction(row) ? (
-      row.action === "forgetSessions" ? (
-        <ForgetRow key={`${sectionId}:${row.action}`} />
-      ) : (
-        <ReindexRow
-          key={`${sectionId}:${row.action}`}
-          embedEnabled={readPath(draft, "model.embed") !== false}
-        />
-      )
-    ) : (
+    isAction(row) ? <p key={row.action} className="text-muted-foreground">模型生效后，可在<a className="text-primary underline" href="/manage">数据管理</a>中为已有记忆生成向量。</p> : (
       <FieldRow
         key={`${sectionId}:${row.key}`}
         field={row}
         value={readPath(draft, row.key)}
         secretSet={secrets[row.key] === true}
         models={models}
+        defaultModel={defaultModel}
         modelsAvailable={modelsAvailable}
         modelFiles={modelFiles}
         resolvedPaths={resolvedPaths}
@@ -470,7 +546,8 @@ function GroupBlock({
         onChange={(next) => onChange(row.key, next)}
         // A null default is the absent key, so reset deletes rather than writes
         // `null` into the file.
-        onReset={() => onChange(row.key, row.defaultValue === null ? undefined : row.defaultValue)}
+        // The JSONC writer preserves omitted keys. An explicit null restores the engine's default.
+        onReset={() => onChange(row.key, row.defaultValue)}
       />
     ),
   );
@@ -479,12 +556,12 @@ function GroupBlock({
     return <div className="space-y-3">{rows}</div>;
   }
   return (
-    <section className="rounded-lg border border-border/60 bg-muted/40 px-4 py-3.5">
+    <section className="settings-section">
       {/* The block's title, not a divider: it names the unit the border draws.
           Foreground weight, not muted -- the heading now belongs to a block of
           its own, and muted text inside a quiet box disappears into it. */}
-      <h4 className="text-sm font-medium">{group.heading}</h4>
-      <div className="mt-3 space-y-3">{rows}</div>
+      <h2 className="text-base font-semibold">{group.heading}</h2>
+      <div className="settings-rows">{rows}</div>
     </section>
   );
 }
@@ -501,27 +578,48 @@ export function ConfigActions({
   disabled,
   onSave,
   onDiscard,
+  config,
+  restarting,
+  applied,
+  onRestart,
 }: {
   saving: boolean;
   dirty: boolean;
   disabled: boolean;
   onSave: () => void;
   onDiscard: () => void;
+  config: ConfigResponse;
+  restarting: boolean;
+  applied: boolean;
+  onRestart: () => void;
 }) {
   const { t } = useI18n();
+  const noteId = useId();
+  const pending = !!config.restartNeeded && !dirty;
+  const local = config.restart?.local === true;
+  const port = readPath(config.options, "web.port");
+  const changedPort = typeof port === "number" && String(port) !== location.port;
+  const note = restarting ? changedPort ? `重启后请打开新端口 ${port}。` : "正在等待记忆浏览器重新连接…"
+    : applied ? "已重新连接，设置已生效。" : pending ? !local ? "设置已保存，请在本机重启 OpenCode。"
+    : changedPort ? `已保存。重启后请使用端口 ${port}。` : t("cfg-restart-needed")
+    : dirty ? t("cfg-restart-note") : "没有待保存的更改";
   return (
-    <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border p-3">
-      <Button size="sm" disabled={saving || !dirty || disabled} onClick={onSave}>
-        {saving ? t("btn-refresh") : t("btn-save")}
-      </Button>
+    <div className="settings-actions flex shrink-0 flex-wrap items-center gap-2 border-t border-border" data-pending={pending}>
+      {pending && local ? <Button key="restart" type="button" size="sm" disabled={disabled || restarting}
+        aria-describedby={noteId} onClick={onRestart}>
+        <RotateCw aria-hidden="true" className={restarting ? "animate-spin" : ""} />
+        {restarting ? "重启中…" : "重启 OpenCode"}
+      </Button> : <Button key="save" type="button" size="sm" disabled={saving || !dirty || disabled} onClick={onSave}>
+        {saving ? t("prompt-file-saving") : t("btn-save")}
+      </Button>}
       {dirty ? (
-        <Button size="sm" variant="ghost" onClick={onDiscard}>
+        <Button size="sm" variant="ghost" disabled={disabled} onClick={onDiscard}>
           {t("btn-discard")}
         </Button>
       ) : null}
-      <span className="ms-auto text-sm text-muted-foreground">
-        <ShieldCheck className="me-1 inline size-3 align-[-0.15em]" />
-        {t("cfg-restart-note")}
+      <span id={noteId} role="status" className="ms-auto text-sm text-muted-foreground">
+        {(pending || applied) && !restarting ? <CircleCheck aria-hidden="true" className="me-1 inline size-4 align-[-0.15em] text-primary" /> : null}
+        {note}
       </span>
     </div>
   );
@@ -543,7 +641,7 @@ export function ConfigJsonPreview({ draft, className }: { draft: Record<string, 
   return (
     <section className={cn("flex min-h-0 flex-col rounded-xl border border-border bg-card", className)}>
       <div className="shrink-0 space-y-1 p-4 pb-2">
-        <h4 className="text-sm font-medium text-muted-foreground">{t("cfg-preview-label")}</h4>
+        <h2 className="text-base font-semibold">{t("cfg-preview-label")}</h2>
         <p className="text-sm leading-relaxed text-muted-foreground">{t("cfg-preview-hint")}</p>
         <p className="text-xs leading-relaxed text-muted-foreground/80">{t("cfg-preview-secret")}</p>
       </div>
@@ -566,6 +664,7 @@ function FieldRow({
   value,
   secretSet,
   models,
+  defaultModel,
   modelsAvailable,
   modelFiles,
   resolvedPaths,
@@ -577,6 +676,7 @@ function FieldRow({
   value: unknown;
   secretSet: boolean;
   models: ModelOption[] | null;
+  defaultModel: string | null;
   modelsAvailable: boolean;
   modelFiles: ModelFileEntries | null;
   resolvedPaths: { modelDir: string; webDir: string; wikiDir: string } | null;
@@ -606,14 +706,14 @@ function FieldRow({
   const isModelDir = field.key === "model.dir";
 
   return (
-    <div className="grid gap-1.5 sm:grid-cols-[minmax(0,15rem)_minmax(0,1fr)] sm:items-start sm:gap-4">
+    <div className={cn("grid gap-2", field.kind === "modelRef" && "model-setting")}>
       {/* Label and badge on one line, key underneath. Run inline they collided:
           `model.embedPath` is longer than the label column, so the key
           wrapped mid-identifier and the row read as noise. */}
       <div className={cn("min-w-0", isModelDir && "flex flex-wrap items-center justify-between gap-2")}>
         <div className="min-w-0 space-y-0.5">
           <div className="flex flex-wrap items-center gap-1.5">
-            <label className="text-sm font-medium" htmlFor={`cfg-${field.key}`}>
+            <label id={`cfg-label-${field.key}`} className="text-sm font-medium" htmlFor={`cfg-${field.key}`} title={field.key}>
               {field.label}
             </label>
             {isDefault ? (
@@ -622,19 +722,19 @@ function FieldRow({
               </Badge>
             ) : null}
           </div>
-          <code className="block truncate text-xs text-muted-foreground/70">{field.key}</code>
         </div>
         {isModelDir ? <DirectoryPickerButton disabled={disabled} onChange={onChange} /> : null}
       </div>
 
       <div className="min-w-0 space-y-1.5">
-        <div className="flex items-center gap-2">
+        <div className={cn("flex gap-2", field.kind === "modelRef" ? "items-start" : "items-center")}>
           <Control
             id={`cfg-${field.key}`}
             field={field}
             value={effective}
             secretSet={secretSet}
             models={models}
+            defaultModel={defaultModel}
             modelsAvailable={modelsAvailable}
             modelFiles={modelFiles}
             resolvedPaths={resolvedPaths}
@@ -647,7 +747,7 @@ function FieldRow({
               variant="ghost"
               onClick={onReset}
               disabled={disabled}
-              aria-label={t("btn-reset-default")}
+              aria-label={`${field.label} · ${t("btn-reset-default")}`}
               title={t("btn-reset-default")}
             >
               <RefreshCw className="size-3" />
@@ -717,6 +817,7 @@ function Control({
   value,
   secretSet,
   models,
+  defaultModel,
   modelsAvailable,
   modelFiles,
   resolvedPaths,
@@ -728,6 +829,7 @@ function Control({
   value: unknown;
   secretSet: boolean;
   models: ModelOption[] | null;
+  defaultModel: string | null;
   modelsAvailable: boolean;
   modelFiles: ModelFileEntries | null;
   resolvedPaths: { modelDir: string; webDir: string; wikiDir: string } | null;
@@ -737,46 +839,73 @@ function Control({
   const { t } = useI18n();
 
   if (field.kind === "modelRef") {
-    const current = typeof value === "string" ? value : "";
+    const ref = value && typeof value === "object" ? value as Record<string, unknown> : {};
+    const modelId = ref.modelID ?? ref.id ?? ref.model;
+    const current = typeof value === "string" ? value.trim() : ref.providerID && modelId
+      ? `${ref.providerID}/${modelId}${ref.variant ? `#${ref.variant}` : ""}` : "";
+    const hashAt = current.lastIndexOf("#");
+    const modelValue = hashAt > 0 ? current.slice(0, hashAt) : current;
+    const variant = hashAt > 0 ? current.slice(hashAt + 1) : "";
+    const selectedDefault = models?.find(model => model.value === defaultModel);
+    const selectedModel = modelValue ? models?.find(model => model.value === modelValue) : selectedDefault;
+    const efforts = intensityOptions(selectedModel);
     // Only offer the picker once the list actually arrived and is non-empty; an
     // empty dropdown on a host that cannot list models is worse than a text box,
     // because it looks like there are no models.
     if (models && models.length > 0) {
       return (
-        <Picker
-          id={id}
-          disabled={disabled}
-          value={current}
-          onChange={onChange}
-          searchable
-          // No max-width. A model reference is two names long -- `claude-sonnet-4-5`
-          // and `anthropic/claude-sonnet-4-5` -- and the list is where you read them,
-          // so the popup (which is as wide as this control) has to be as wide as
-          // the column allows. This one used to be capped at 42rem, which was a
-          // *ceiling* dressed up as a size: it sat there looking deliberate while
-          // throwing away the rest of the row.
-          className="w-full"
-          placeholder={t("cfg-model-search")}
-          emptyResult={t("cfg-model-none")}
-          emptyLabel={t("cfg-model-follow-default")}
-          options={models.map((model) => ({
-            value: model.value,
-            label: model.enabled
-              ? model.label
-              : `${t("cfg-model-disabled")} ${model.providerID}/${model.modelID}`,
-            hint: `${model.providerID}/${model.modelID}`,
-            disabled: !model.enabled,
-            group: model.providerID,
-          }))}
-        />
+        <div className="min-w-0 flex-1 space-y-4">
+          <Picker
+            id={id}
+            ariaLabelledBy={`cfg-label-${field.key}`}
+            disabled={disabled}
+            value={modelValue}
+            onChange={(next) => {
+              if (!next) return onChange("");
+              const keep = models.find(model => model.value === next)?.variants?.includes(variant);
+              onChange(`${next}${keep ? `#${variant}` : ""}`);
+            }}
+            searchable
+            className="w-full"
+            placeholder={t("cfg-model-search")}
+            emptyResult={t("cfg-model-none")}
+            emptyLabel={selectedDefault ? `${t("cfg-model-follow-default")} · ${selectedDefault.label}` : t("cfg-model-follow-default")}
+            options={models.map((model) => ({
+              value: model.value,
+              label: model.enabled ? model.label : `${t("cfg-model-disabled")} ${model.providerID}/${model.modelID}`,
+              hint: `${model.providerID}/${model.modelID}`,
+              disabled: !model.enabled,
+              group: model.providerID,
+            }))}
+          />
+          <fieldset className="min-w-0 space-y-2" disabled={disabled}>
+            <legend className="text-sm font-medium">{t("cfg-reasoning-effort")}</legend>
+            {efforts.length > 0 || variant ? (
+              <div className="effort-grid">
+                {[{value: "", label: t("cfg-reasoning-default-short"), hint: t("cfg-reasoning-default-hint")}, ...efforts].map((option, index) => (
+                  <label key={option.value} className="effort-option" htmlFor={`${id}-level-${index}`}>
+                    <input type="radio" id={`${id}-level-${index}`} name={`${id}-level`} value={option.value}
+                      checked={variant === option.value} disabled={!!option.value && !selectedModel?.enabled}
+                      onChange={() => onChange(option.value ? `${selectedModel?.value}#${option.value}` : modelValue)} />
+                    <span>{option.label}{option.value ? <code>{option.value}</code> : null}</span>
+                    <small>{option.hint}</small>
+                  </label>
+                ))}
+              </div>
+            ) : <p className="text-sm text-muted-foreground">{t("cfg-reasoning-unavailable")}</p>}
+            {variant && !selectedModel?.variants?.includes(variant) ? <p role="status">{t("cfg-reasoning-stale", { variant })}</p> : null}
+            {!modelValue && efforts.length > 0 ? <p className="text-sm text-muted-foreground">{t("cfg-reasoning-pins-model", { model: selectedModel?.value ?? "" })}</p> : null}
+          </fieldset>
+        </div>
       );
     }
     return (
       <div className="w-full space-y-1">
         <Input
           id={id}
+          aria-labelledby={`cfg-label-${field.key}`}
           disabled={disabled}
-          placeholder="providerID/modelID"
+          placeholder="providerID/modelID#variant"
           value={current}
           onChange={(event) => onChange(event.target.value)}
         />
@@ -895,8 +1024,7 @@ function Control({
         options={(field.choices ?? []).map((choice) => ({
           // The identifier is the primary text; the Chinese rides along muted.
           value: choice,
-          label: choice,
-          sublabel: field.choiceLabels?.[choice],
+          label: field.choiceLabels?.[choice] ?? choice,
         }))}
       />
     );
@@ -948,7 +1076,8 @@ function Control({
       <Input
         id={id}
         type="number"
-        inputMode="numeric"
+        inputMode={field.decimal ? "decimal" : "numeric"}
+        step={field.decimal ? "any" : 1}
         disabled={disabled}
         className="sm:max-w-40"
         min={field.min}
@@ -957,12 +1086,12 @@ function Control({
         placeholder={field.defaultValue === null ? "" : String(field.defaultValue)}
         onChange={(event) => {
           const raw = event.target.value;
-          if (raw === "") return onChange(field.allowZero ? 0 : undefined);
+          if (raw === "") return onChange(field.allowZero ? 0 : field.defaultValue);
           const parsed = Number(raw);
           if (!Number.isFinite(parsed)) return;
           const clamped = Math.min(
             field.max ?? Infinity,
-            Math.max(field.min ?? -Infinity, Math.trunc(parsed))
+            Math.max(field.min ?? -Infinity, field.decimal ? parsed : Math.trunc(parsed))
           );
           onChange(clamped);
         }}
@@ -984,6 +1113,35 @@ function Control({
       onChange={(event) => onChange(event.target.value)}
     />
   );
+}
+
+const EFFORT_LABELS: Record<string, string> = {
+  none: "关闭",
+  minimal: "最少",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "超高",
+  max: "最高",
+};
+
+const EFFORT_HINTS: Record<string, string> = {
+  low: "适合简单任务",
+  medium: "兼顾速度与分析",
+  high: "适合复杂任务",
+  xhigh: "适合长链路推理",
+  max: "模型支持的最高强度",
+  minimal: "尽量减少推理",
+  none: "关闭推理",
+};
+
+function intensityOptions(model: ModelOption | undefined): { value: string; label: string; hint: string }[] {
+  return (model?.variants ?? []).map(value => {
+    const level = model?.efforts?.[value] ?? value;
+    const label = EFFORT_LABELS[level] ?? value;
+    const hint = EFFORT_HINTS[level] ?? "此模型声明的推理强度";
+    return { value, label, hint: level === value ? hint : `推理强度 ${level}` };
+  });
 }
 
 /** Stable key order, so `dirty` compares content rather than property order. */

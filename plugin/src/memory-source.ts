@@ -5,12 +5,14 @@
 // File references are declarations, not provenance. The independent artifact hash
 // verifies only the latest file write, never authorship of every entry in a daily file.
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import { isPathStrictlyInside } from "../../src/infra/path-guards.js";
 import { truncateUtf16Safe } from "../../packages/normalization-core/src/utf16-slice.js";
 import { readMemoryArtifactProvenance } from "./memory-artifact-provenance.js";
 import { asSessionMessage } from "./opencode.js";
+import { scrubForgottenMemoryContent } from "../../extensions/memory-core/src/memory-forget-guards.js";
 
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_REFERENCES = 4;
@@ -25,8 +27,8 @@ export type SessionSourceReader = (
 ) => Promise<readonly unknown[]>;
 
 export type MemoryFileRead =
-  | { ok: true; content: string; lines: string[] }
-  | { ok: false; reason: "outside" | "missing" | "too-large" };
+  | { ok: true; content: string; lines: string[]; archivedPath?: string }
+  | { ok: false; reason: "outside" | "missing" | "too-large" | "forgotten" };
 
 /** Resolve physical paths too: a reference may not escape through a junction. */
 export function readMemorySourceFile(home: string, relative: string): MemoryFileRead {
@@ -38,8 +40,27 @@ export function readMemorySourceFile(home: string, relative: string): MemoryFile
     if (!isPathStrictlyInside(canonicalHome, canonicalFile)) return { ok: false, reason: "outside" };
     if (statSync(canonicalFile).size > MAX_FILE_BYTES) return { ok: false, reason: "too-large" };
     const content = readFileSync(canonicalFile, "utf8");
+    // Refuse a stale copy whole: scrubbing on read would shift cited line
+    // ranges and could silently attach a surviving sentence to the wrong source.
+    if (scrubForgottenMemoryContent(content, { home: canonicalHome,
+      relativePath: path.relative(canonicalHome, canonicalFile).replaceAll("\\", "/") }) !== content) return { ok: false, reason: "forgotten" };
     return { ok: true, content, lines: content.split(/\r?\n/) };
-  } catch {
+  } catch (error) {
+    // Preserve declared source ranges after eviction. Only an absent hot file
+    // falls back; unreadable, oversized or forgotten sources never do.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" &&
+        /^memory\/[a-z0-9._-]+--[a-f0-9]{6}\/\d{4}-\d{2}-\d{2}[^/\\:]*\.md$/u.test(relative)) {
+      const archivedPath = `archive/${relative}`;
+      try {
+        let ancestor = realpathSync.native(home);
+        for (const segment of archivedPath.split("/")) {
+          ancestor = path.join(ancestor, segment);
+          if (lstatSync(ancestor).isSymbolicLink()) return { ok: false, reason: "outside" };
+        }
+        const archived = readMemorySourceFile(home, archivedPath);
+        return archived.ok ? { ...archived, archivedPath } : archived;
+      } catch { return { ok: false, reason: "missing" }; }
+    }
     return { ok: false, reason: "missing" };
   }
 }
@@ -50,12 +71,15 @@ function sourceReferences(lines: readonly string[], from: number, count: number)
   if (count <= 0) return [];
   const selected = lines.slice(from - 1, from - 1 + count);
   // A chunk may begin just after the promotion marker that owns its citation.
-  for (let i = from - 2; i >= 0; i--) {
-    const line = lines[i]!;
-    if (/<!-- \/openclaw-memory-promotion|^## /u.test(line)) break;
-    if (line.includes("<!-- openclaw-memory-promotion:")) {
-      selected.unshift(line);
-      break;
+  // Starting on an entry or section boundary cannot inherit the previous entry.
+  if (!/<!-- \/?openclaw-memory-promotion(?::|\s)|^## /u.test(selected[0] ?? "")) {
+    for (let i = from - 2; i >= 0; i--) {
+      const line = lines[i]!;
+      if (/<!-- \/openclaw-memory-promotion|^## /u.test(line)) break;
+      if (line.includes("<!-- openclaw-memory-promotion:")) {
+        selected.unshift(line);
+        break;
+      }
     }
   }
   const text = selected.join("\n");
@@ -85,14 +109,21 @@ function snapshotMessages(lines: readonly string[], from: number, count: number)
   if (count <= 0) return [];
   const found: SnapshotMessage[] = [];
   const end = from - 1 + count;
-  for (let i = 0; i < lines.length && i < end; i++) {
-    const heading = /^## (\S+) · (user|assistant)$/u.exec(lines[i]!);
-    if (!heading) continue;
-    let next = i + 1;
-    while (next < lines.length && !/^## \S+ · (?:user|assistant)$/u.test(lines[next]!)) next++;
+  // Match memory-chunking's snapshot adapter: only top-level Markdown headings
+  // delimit messages. Fenced, quoted, listed and HTML examples are still prose.
+  const boundaries = fromMarkdown(lines.join("\n")).children.flatMap(node => {
+    if (node.type !== "heading" || node.depth !== 2 || !node.position) return [];
+    const line = node.position.start.line - 1;
+    const heading = /^## (\S+) · (user|assistant)$/u.exec(lines[line]!);
+    return heading ? [{ line, timestamp: heading[1]!, role: heading[2]! }] : [];
+  });
+  for (let index = 0; index < boundaries.length; index++) {
+    const boundary = boundaries[index]!;
+    if (boundary.line >= end) break;
+    const next = boundaries[index + 1]?.line ?? lines.length;
     if (next <= from - 1) continue;
-    const marker = /^<!-- mem-plus-message:([A-Za-z0-9_-]{1,160}) -->$/u.exec(lines[i + 1] ?? "");
-    found.push({ timestamp: heading[1]!, role: heading[2]!, ...(marker ? { messageID: marker[1]! } : {}) });
+    const marker = /^<!-- mem-plus-message:([A-Za-z0-9_-]{1,160}) -->$/u.exec(lines[boundary.line + 1] ?? "");
+    found.push({ timestamp: boundary.timestamp, role: boundary.role, ...(marker ? { messageID: marker[1]! } : {}) });
     if (found.length >= MAX_MESSAGES) break;
   }
   return found;
@@ -163,10 +194,11 @@ export async function inspectMemorySource(params: {
     const excerpt = source.lines.slice(reference.from - 1, reference.from - 1 + count).join("\n");
     const status = reference.from > source.lines.length ? "range-missing" : "available";
     const truncated = reference.to > source.lines.length || count < reference.to - reference.from + 1 || excerpt.length > MAX_SOURCE_CHARS;
-    body.push(`\nDeclared source: ${reference.path}#L${reference.from}-L${reference.to} (${status}; current file, historical contents unverified).`,
+    body.push(`\nDeclared source: ${reference.path}#L${reference.from}-L${reference.to} (${status}; ${source.archivedPath ? "archived copy" : "current file"}, historical contents unverified).`,
       truncateUtf16Safe(excerpt, MAX_SOURCE_CHARS));
     if (truncated) body.push("[Source excerpt truncated; use memory_get on this path for more.]");
-    return { ...reference, status, relation: "file-declared", truncated };
+    return { ...reference, status, relation: "file-declared", truncated,
+      ...(source.archivedPath ? { archivedPath: source.archivedPath } : {}) };
   });
 
   const session = /^<!-- mem-plus-session:([A-Za-z0-9_-]{1,160}) -->$/u.exec(file.lines[0] ?? "");

@@ -165,6 +165,8 @@ export function searchKeyword(params: {
   sourceFilter: { sql: string; params: readonly SQLInputValue[] };
   boostFallbackRanking?: boolean;
   rankingQuery?: string;
+  /** Standalone text only, after both strict readers miss. */
+  hanOverlap?: "normal" | "empty";
 }): Array<SearchRowResult & { textScore: number; hasBodyMatch: true }> {
   if (params.limit <= 0) {
     return [];
@@ -210,6 +212,33 @@ export function searchKeyword(params: {
       ) as Array<MemorySearchRow & { rank: number }>;
   };
 
+  if (params.hanOverlap) {
+    // Quote each generated literal. Keep Latin identifiers whole and bound the
+    // FTS expression independently of pasted prompt length. A single matching
+    // trigram (or two adjacent ones) is too little evidence to expand recall.
+    const terms = new Set<string>();
+    for (const match of params.query.toLowerCase().matchAll(/[a-z0-9_]{3,}|(?=(\p{Script=Han}{3}))\p{Script=Han}/gu)) {
+      terms.add(match[1] ?? match[0]);
+      if (terms.size === 48) break;
+    }
+    // An identifier and its prefix (e.g. build and buildkit) are one signal.
+    const literals = [...terms].filter((term, _, all) => !all.some(other => other !== term && other.includes(term)));
+    if (literals.length < 3) return [];
+    const phrases = new Set<string>();
+    if (params.hanOverlap === "empty") {
+      for (const match of params.query.matchAll(/(?=(\p{Script=Han}{4}))\p{Script=Han}/gu)) {
+        phrases.add(match[1]!);
+        if (phrases.size === 48) break;
+      }
+    }
+    return loadRows(literals.map(term => `"${term}"`).join(" OR "), []).flatMap(row => {
+      const text = row.text.toLowerCase();
+      if (literals.filter(term => text.includes(term)).length < 3 &&
+          ![...phrases].some(phrase => text.includes(phrase))) return [];
+      const score = bm25RankToScore(row.rank);
+      return [{ ...projectMemorySearchRow(row, params.snippetMaxChars, score), textScore: score, hasBodyMatch: true as const }];
+    });
+  }
   const { rows, usedMatch } = loadKeywordRowsWithFallback(
     plan,
     loadRows,

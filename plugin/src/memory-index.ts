@@ -22,19 +22,23 @@
 //   snippet is not.
 import type { SQLInputValue } from "node:sqlite";
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, renameSync, statSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { bm25RankToScore } from "../../extensions/memory-core/src/memory/keyword-query.js";
 import {
   mergeHybridResults,
   selectHybridSearchResults,
 } from "../../extensions/memory-core/src/memory/hybrid.js";
 import { memoryHomeDir, stateRoot } from "./paths.js";
-import { clearSource, writeSourceChunks } from "./memory-index-write.js";
+import { visibleCuratedEntries } from "./project-key.js";
+import { preferenceCopies, preferenceEntryAllowed } from "./semantic-preference-scope.js";
+import { splitCuratedMarkdownEntries } from "../../packages/memory-host-sdk/src/host/markdown-chunks.js";
+import { clearSource, writeSourceChunks, type PublicationHooks } from "./memory-index-write.js";
 import { CJK_FTS_TABLE, dayOf, ensureMemoryIndexSchema } from "./memory-index-schema.js";
 import { searchKeyword } from "./memory-keyword.js";
-import { sourceOf, WIKI_SOURCE, type IndexRoot, type MemPlusSource } from "./memory-corpus.js";
+import { CURATED_SOURCE, sourceOf, WIKI_SOURCE, type IndexRoot, type MemPlusSource } from "./memory-corpus.js";
 import type { MemoryEntryProvenance, MemorySearchResult } from "../../packages/memory-host-sdk/src/host/types.js";
 import {
   readCuratedMemoryTriggerCandidates,
@@ -42,7 +46,10 @@ import {
   readMemoryRecallMetadata,
 } from "../../packages/memory-host-sdk/src/host/memory-recall-metadata.js";
 import { truncateUtf16Safe } from "../../packages/normalization-core/src/utf16-slice.js";
+import { readLegacyFlushReadFence, scrubForgottenMemoryContent } from "../../extensions/memory-core/src/memory-forget-guards.js";
+import { hasUnresolvedLegacyFlushReference } from "../../extensions/memory-core/src/legacy-flush-identity.js";
 import { extractKeywords } from "../../packages/memory-host-sdk/src/host/query-expansion.js";
+import { createShortTermRecallSourceVersion, type ShortTermRecallSourceVersion } from "../../extensions/memory-core/src/short-term-recall-source.js";
 import {
   cosineSimilarity,
   decodeMemoryEmbedding,
@@ -120,6 +127,14 @@ export type SearchMode = "text" | "vector" | "hybrid";
 export type CorpusFilter = "memory" | "wiki" | "all";
 
 export type SearchFilters = {
+  readonly curatedScope?: {
+    keys: readonly string[];
+    workspaceDir?: string;
+    automatic?: boolean;
+    preferences?: import("./semantic-preference-scope.js").PreferenceAdmission;
+  };
+  /** Browser reading scopes exclude raw session snapshots before ranking. */
+  readonly library?: "daily" | "longTerm";
   readonly corpus?: CorpusFilter;
   readonly project?: string;
   readonly since?: string;
@@ -171,12 +186,16 @@ export type SearchFilters = {
  *     construction: the same function wrote the `day` column they compare against.
  */
 export type SearchHit = MemorySearchResult & {
+  readonly hybridAdmission?: "strict" | "keyword" | "history";
+  readonly snapshotRole?: import("./memory-chunking.js").SnapshotRole;
   /** The chunk row id. Never shown to the model; see the note above. */
   readonly chunkId: string;
   /** Directory slug under `memory/`. Not openclaw's project identity. */
   readonly project: string;
   /** `YYYY-MM-DD` from the basename, or null. Filter/display only. */
   readonly day: string | null;
+  /** Indexed generation bound to the returned projection, never session lineage. */
+  readonly sourceVersion?: ShortTermRecallSourceVersion;
 };
 
 export type IndexStats = {
@@ -229,21 +248,58 @@ export function openIndexAt(
   log?: (message: string) => void,
 ): DatabaseSync | null {
   try {
-    mkdirSync(path.dirname(file), { recursive: true });
-    const db = new DatabaseSync(file);
+    return initializeIndex(file, log);
+  } catch (error) {
+    log?.(`index open failed: ${file}: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
+}
+
+function initializeIndex(file: string, log?: (message: string) => void): DatabaseSync {
+  mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  try {
+    // Do not sleep inside DatabaseSync: the lock owner can need this event loop.
+    db.exec("PRAGMA busy_timeout = 0");
     // WAL keeps a long search from blocking the writes that follow a capture.
     db.exec("PRAGMA journal_mode = WAL");
     // The declared cascades are what keeps orphaned chunk rows out; SQLite ignores them
     // unless asked. `memory_index_chunks_vec` and the FTS tables are virtual and cannot
     // cascade at all, which is why `clearSource` deletes those rows explicitly.
     db.exec("PRAGMA foreign_keys = ON");
+    // Serialize schema inspection with migrations and seed writes, including
+    // the check-then-ALTER of the host-specific day column.
+    db.exec("BEGIN IMMEDIATE");
     ensureMemoryIndexSchema(db, log);
+    db.exec("COMMIT");
     return db;
   } catch (error) {
-    log?.(
-      `index open failed: ${file}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return null;
+    // Closing also rolls back uncommitted schema changes before a retry.
+    db.close();
+    throw error;
+  }
+}
+
+/** Retry only external SQLite writer contention, before registering tools. */
+export async function openStartupIndex(file: string, log: (message: string) => void, budgetMs = 5000): Promise<DatabaseSync | null> {
+  const deadline = performance.now() + budgetMs;
+  let retries = 0;
+  for (;;) {
+    try {
+      const db = initializeIndex(file, log);
+      if (retries) log(`index open recovered after ${retries} busy retries`);
+      return db;
+    } catch (error) {
+      const code = (error as { errcode?: number })?.errcode;
+      const remaining = deadline - performance.now();
+      // SQLite extended result codes retain their primary code in the low byte.
+      if (typeof code !== "number" || (code & 255) !== 5 || remaining <= 0) {
+        log(`index open failed: ${file} (${retries} busy retries): ${error instanceof Error ? error.message : String(error)}`);
+        return null;
+      }
+      const backoff = Math.min(250, 20 * 2 ** retries++);
+      await delay(Math.min(remaining, backoff + Math.random() * 25));
+    }
   }
 }
 
@@ -323,8 +379,13 @@ export function indexDocument(params: {
    * is what a keyword-only install uses.
    */
   model?: string;
+  publication?: PublicationHooks;
 }): DocumentIndex {
-  const { db, file, root, text, bytes, mtime } = params;
+  const { db, file, root, bytes, mtime } = params;
+  // A reindex can finish an asynchronous read begun before forget. Fence the
+  // synchronous publication itself, including restored copies with old keys.
+  const text = root === "home" ? scrubForgottenMemoryContent(params.text,
+    { home: memoryHomeDir(), relativePath: memoryRelativePath(file, root) }) : params.text;
   const hash = contentHash(text);
   const result = writeSourceChunks({
     db,
@@ -335,6 +396,7 @@ export function indexDocument(params: {
     bytes,
     mtime,
     provenance: upstreamProvenance(params.provenance),
+    publication: params.publication,
     ...(params.model ? { model: params.model } : {}),
   });
   return { written: result.written, mirrored: false };
@@ -412,6 +474,26 @@ export function toMatchExpression(query: string): string | null {
 
 type FilterSql = { readonly clause: string; readonly params: readonly SQLInputValue[] };
 
+/** Use indexed evidence too: an old copy can outlive both its file and a failed purge. */
+export function legacyFlushBlockedIndexPaths(db: DatabaseSync): Set<string> {
+  const fence = readLegacyFlushReadFence(memoryHomeDir());
+  const blocked = new Set(fence.paths);
+  // Bound SQL parameters without bounding coverage. Match whole paths before any
+  // candidate limit; the citation can live in a different chunk from the hit.
+  // Prefilter paths by basename so Windows and JSON-escaped separators cannot
+  // exclude a row before the shared full-path reference check below.
+  for (let offset = 0; offset < fence.identities.length; offset += 128) {
+    const identities = fence.identities.slice(offset, offset + 128);
+    const where = identities.map(() => "(instr(text, ?) > 0 OR instr(text, ?) > 0 OR instr(text, ?) > 0)").join(" OR ");
+    const rows = db.prepare(`SELECT path, text FROM memory_index_chunks WHERE source = 'memory' AND (${where})`)
+      .all(...identities.flatMap(identity => [path.posix.basename(identity.canonicalPath), identity.legacyKey, identity.entryID])) as { path: string; text: string }[];
+    for (const row of rows) {
+      if (identities.some(identity => hasUnresolvedLegacyFlushReference(row.text, row.path, identity))) blocked.add(row.path);
+    }
+  }
+  return blocked;
+}
+
 /**
  * The three filters that survive. `corpus` and `project` read columns upstream's
  * chunk tables actually have; `day` reads the one column mem-plus adds to
@@ -454,7 +536,61 @@ type FilterSql = { readonly clause: string; readonly params: readonly SQLInputVa
  * `currentProjectOnly` keeps the old semantics: this project's files plus the global ones
  * at the memory-home root, which are not under `memory/` and so carry no slug.
  */
+function curatedHash(db: DatabaseSync): string | null {
+  const row = db.prepare("SELECT hash FROM memory_index_sources WHERE source = 'memory' AND path = 'MEMORY.md'").get();
+  return typeof row?.hash === "string" ? row.hash : null;
+}
+
+// During a rolling rescan an old transcript has no roles. Its indexed first
+// line identifies the entire source, including chunks far past the heading.
+function legacyTranscript(alias: string) {
+  return `EXISTS (SELECT 1 FROM memory_index_chunks header
+    WHERE header.path = ${alias}.path AND header.source = 'memory' AND header.start_line = 1
+      AND header.text GLOB '<!-- mem-plus-session:* -->*')`;
+}
+
+function indexedRole(alias: string) {
+  return `COALESCE((SELECT role.value FROM memory_index_meta role WHERE role.key = 'mem-plus-role:' || ${alias}.id),
+    CASE WHEN ${alias}.source = 'memory' AND ${alias}.path GLOB 'memory/*/????-??-??-*.md'
+      AND ${legacyTranscript(alias)} THEN 'unclassified' ELSE '' END)`;
+}
+
+function curatedWindow(db: DatabaseSync, scope: NonNullable<SearchFilters["curatedScope"]>) {
+  const rows = db.prepare(`SELECT id, start_line AS startLine, end_line AS endLine
+    FROM memory_index_chunks WHERE source = 'memory' AND path = 'MEMORY.md' ORDER BY start_line`).all() as
+    { id: string; startLine: number; endLine: number }[];
+  const ids = new Set<string>();
+  const closed = { ids, hash: null, excluded: rows.length, copies: [] as string[] };
+  if (!rows.length && !scope.automatic) return closed;
+  let content: string;
+  try {
+    content = readFileSync(path.join(memoryHomeDir(), "MEMORY.md"), "utf8");
+  } catch {
+    return closed;
+  }
+  const hash = contentHash(content);
+  if (scope.automatic) closed.copies = preferenceCopies(content);
+  if (hash !== curatedHash(db)) return closed;
+  // A marker can be several fragments away. Merge adjacent visible entries so
+  // even older chunks spanning entries must fit entirely inside a visible run.
+  const ranges: { startLine: number; endLine: number }[] = [];
+  for (const entry of visibleCuratedEntries(splitCuratedMarkdownEntries(content), scope.keys, scope.workspaceDir)) {
+    if (scope.automatic && !preferenceEntryAllowed(entry, hash, scope.preferences)) continue;
+    const last = ranges.at(-1);
+    if (last && last.endLine + 1 === entry.startLine) last.endLine = entry.endLine;
+    else ranges.push({ startLine: entry.startLine, endLine: entry.endLine });
+  }
+  let index = 0;
+  for (const row of rows) {
+    while (ranges[index] && ranges[index]!.endLine < row.startLine) index++;
+    const range = ranges[index];
+    if (range && row.startLine >= range.startLine && row.endLine >= row.startLine && row.endLine <= range.endLine) ids.add(row.id);
+  }
+  return { ids, hash, excluded: rows.length - ids.size, copies: closed.copies };
+}
+
 function filtersSql(
+  db: DatabaseSync,
   filters: SearchFilters,
   prefix: string,
   currentProject?: string,
@@ -462,13 +598,41 @@ function filtersSql(
   const parts: string[] = [];
   const params: SQLInputValue[] = [];
 
+  for (const blocked of legacyFlushBlockedIndexPaths(db)) {
+    parts.push(`(${prefix}.source != 'memory' OR ${prefix}.path != ?)`);
+    params.push(blocked);
+  }
+
   // Corpus first and unconditionally: it is the one filter that decides which
   // half of the corpus a query may see at all, so it must not be skipped by the
   // project branch below.
   if (filters.corpus === "memory") parts.push(`${prefix}.source = 'memory'`);
   else if (filters.corpus === "wiki") parts.push(`${prefix}.source = '${WIKI_SOURCE}'`);
 
+  if (filters.library === "longTerm") parts.push(`${prefix}.path = 'MEMORY.md'`);
+  if (filters.library === "daily") {
+    // Trigram FTS5 pushes a bare GLOB into the virtual table even for the
+    // UNINDEXED path column. Evaluate the filename pattern as a scalar instead.
+    parts.push(`substr(${prefix}.path, 1) GLOB ?`);
+    params.push(`memory/${filters.project}/????-??-??.md`);
+  }
+
   if (filters.currentProjectOnly) {
+    if (filters.curatedScope) {
+      const visible = curatedWindow(db, filters.curatedScope);
+      // A heading edit can change scope without changing a child's chunk id.
+      parts.push(`(${prefix}.source != 'memory' OR ${prefix}.path != 'MEMORY.md' OR
+        (${prefix}.id IN (SELECT value FROM json_each(?)) AND
+         EXISTS (SELECT 1 FROM memory_index_sources WHERE source = 'memory' AND path = 'MEMORY.md' AND hash = ?)))`);
+      params.push(JSON.stringify([...visible.ids]), visible.hash);
+      if (filters.curatedScope.automatic) {
+        parts.push(`${indexedRole(prefix)} NOT IN ('tool', 'unclassified')`);
+        if (visible.copies?.length) {
+          parts.push(`(${prefix}.path = 'MEMORY.md' OR NOT EXISTS (SELECT 1 FROM json_each(?) copy WHERE instr(${prefix}.text, copy.value) > 0))`);
+          params.push(JSON.stringify(visible.copies));
+        }
+      }
+    }
     if (currentProject) {
       // The global long-term memory lives at the memory-home root (`MEMORY.md`, `USER.md`,
       // wiki pages) and has no `memory/` segment, so it stays reachable from a
@@ -598,7 +762,7 @@ export function searchText(params: {
 }): SearchHit[] {
   const match = toMatchExpression(params.query);
   if (!match) return [];
-  const filter = filtersSql(params.filters, CHUNK_FTS, params.currentProject);
+  const filter = filtersSql(params.db, params.filters, CHUNK_FTS, params.currentProject);
   // Upstream's `liveChunkClause` (`manager-search.ts:332`) is kept: FTS rows are
   // maintained by triggers, and a row whose chunk has been cleared must not be
   // returned as a live hit.
@@ -715,16 +879,16 @@ function hasCjkFallback(db: DatabaseSync, query: string): boolean {
  * query displaced correct results. Non-CJK searches retain the existing reader.
  * No path precedence or worker/lifecycle/admission contract is replaced here.
  */
-function searchTextWithCjkFallback(params: Parameters<typeof searchText>[0]): SearchHit[] {
+function searchTextWithCjkFallback(params: Parameters<typeof searchText>[0], expandHan = false): SearchHit[] {
   if (params.limit <= 0 || !toMatchExpression(params.query)) return [];
   const primary = searchText(params);
   if (primary.length > 0) return primary;
-  const filter = filtersSql(params.filters, CJK_FTS_TABLE, params.currentProject);
-  const run = (query: string, boostFallbackRanking = false) => searchKeyword({
+  const filter = filtersSql(params.db, params.filters, CJK_FTS_TABLE, params.currentProject);
+  const run = (query: string, boostFallbackRanking = false, hanOverlap?: "normal" | "empty") => searchKeyword({
     db: params.db, ftsTable: CJK_FTS_TABLE, query, ftsTokenizer: "trigram",
     limit: params.limit, snippetMaxChars: SNIPPET_MAX_CHARS,
     sourceFilter: { sql: filter.clause, params: filter.params },
-    boostFallbackRanking, rankingQuery: params.query,
+    boostFallbackRanking, rankingQuery: params.query, hanOverlap,
   });
   try {
     const strict = run(params.query);
@@ -737,8 +901,8 @@ function searchTextWithCjkFallback(params: Parameters<typeof searchText>[0]): Se
       // predicate. Bound fan-out and finish all probes before projecting metadata.
       // Do not yield between these reads: the current connection has no leased
       // worker generation, so a host-side forget must not interleave with probes.
-      for (const term of terms) {
-        for (const hit of run(term, true)) {
+      const merge = (hits: ReturnType<typeof run>) => {
+        for (const hit of hits) {
           const existing = seen.get(hit.id);
           if (!existing) seen.set(hit.id, hit);
           else {
@@ -746,6 +910,14 @@ function searchTextWithCjkFallback(params: Parameters<typeof searchText>[0]): Se
             existing.score = Math.max(existing.score, hit.score);
             if (hit.snippet.length > existing.snippet.length) existing.snippet = hit.snippet;
           }
+        }
+      };
+      for (const term of terms) merge(run(term, true));
+      if (expandHan && terms.some(term => /\p{Script=Han}{3}/u.test(term))) {
+        try {
+          merge(run(terms.join(" "), false, seen.size ? "normal" : "empty"));
+        } catch (error) {
+          params.onError?.(`Han overlap search failed: ${describe(error)}`);
         }
       }
     }
@@ -808,7 +980,7 @@ function rowsToHits(db: DatabaseSync, rows: readonly Record<string, unknown>[]):
     };
   });
   const metadata = readMemoryRecallMetadata(db, base.map((hit) => hit.chunkId));
-  return base.map((hit) => {
+  return bindRecallSourceVersions(db, base.map((hit) => {
     const row = metadata.get(hit.chunkId);
     return {
       ...hit,
@@ -819,6 +991,32 @@ function rowsToHits(db: DatabaseSync, rows: readonly Record<string, unknown>[]):
       // Absent for an unclassified chunk, which is the fail-closed direction.
       ...(row?.provenance ? { provenance: row.provenance } : {}),
     };
+  }));
+}
+
+/** Use existing indexed source/chunk hashes; never substitute today's file. */
+function bindRecallSourceVersions(db: DatabaseSync, hits: SearchHit[]): SearchHit[] {
+  const ids = [...new Set(hits.filter(hit => hit.source === "memory").map(hit => hit.chunkId))];
+  const chunks = new Map<string, { path: string; startLine: number; endLine: number; text: string;
+    hash: string; fileHash: string; snapshotRole?: SearchHit["snapshotRole"] | "unclassified" }>();
+  for (let offset = 0; offset < ids.length; offset += 128) {
+    const batch = ids.slice(offset, offset + 128);
+    const rows = db.prepare(`SELECT c.id, c.path, c.start_line AS startLine, c.end_line AS endLine,
+      c.text, c.hash, s.hash AS fileHash, ${indexedRole("c")} AS snapshotRole FROM memory_index_chunks c
+      JOIN memory_index_sources s ON s.path = c.path AND s.source = c.source
+      WHERE c.source = 'memory' AND c.id IN (${batch.map(() => "?").join(",")})`).all(...batch) as
+      { id: string; path: string; startLine: number; endLine: number; text: string; hash: string; fileHash: string }[];
+    for (const row of rows) chunks.set(row.id, row);
+  }
+  return hits.map(hit => {
+    const chunk = chunks.get(hit.chunkId);
+    const role = chunk?.snapshotRole === "unclassified" ? "mixed" : chunk?.snapshotRole;
+    const attributed: SearchHit = role ? { ...hit, snapshotRole: role } : hit;
+    if (!chunk || chunk.path !== hit.path || chunk.startLine !== hit.startLine || chunk.endLine !== hit.endLine ||
+        hit.snippet !== truncateUtf16Safe(chunk.text, SNIPPET_MAX_CHARS) ||
+        createHash("sha256").update(chunk.text).digest("hex") !== chunk.hash) return attributed;
+    const sourceVersion = createShortTermRecallSourceVersion(hit, chunk.fileHash);
+    return sourceVersion ? { ...attributed, sourceVersion } : attributed;
   });
 }
 
@@ -854,6 +1052,7 @@ function rowsToHits(db: DatabaseSync, rows: readonly Record<string, unknown>[]):
  * silently drop trigger phrases from entries the block budget would have admitted.
  */
 export function listTriggerCandidates(params: {
+  curatedScope?: SearchFilters["curatedScope"];
   db: DatabaseSync;
   limit?: number;
   onError?: (message: string) => void;
@@ -872,9 +1071,11 @@ export function listTriggerCandidates(params: {
     // a curated chunk with no classification is not a candidate at all. mem-plus's query
     // selected on `d.root = 'home'`, which admitted unclassified content and relied on the
     // caller to gate it. Upstream puts the gate in the query.
-    return curatedRowsToHits(
+    return readVisibleCuratedCandidates(
       params.db,
-      readCuratedMemoryTriggerCandidates(params.db, limit),
+      limit,
+      readLimit => readCuratedMemoryTriggerCandidates(params.db, readLimit),
+      params.curatedScope,
     );
   } catch (error) {
     params.onError?.(describe(error));
@@ -896,6 +1097,7 @@ export function listTriggerCandidates(params: {
  * this query requires `project_key IS NOT NULL` rather than filtering in the caller.
  */
 export function listCuratedProjectCandidates(params: {
+  workspaceDir?: string;
   db: DatabaseSync;
   limit?: number;
   /**
@@ -919,14 +1121,33 @@ export function listCuratedProjectCandidates(params: {
     // the window. mem-plus's version had no such argument and returned every annotated
     // curated chunk, leaving `buildProjectMemoryBootstrap` to filter in JS -- which it does,
     // but only after the database had already been asked for the wrong rows.
-    return curatedRowsToHits(
+    return readVisibleCuratedCandidates(
       params.db,
-      readCuratedProjectMemoryCandidates(params.db, limit, params.activeProjectKeys),
+      limit,
+      readLimit => readCuratedProjectMemoryCandidates(params.db, readLimit, params.activeProjectKeys),
+      { keys: params.activeProjectKeys, workspaceDir: params.workspaceDir },
     );
   } catch (error) {
     params.onError?.(describe(error));
     return [];
   }
+}
+
+/** Keep the upstream reader and fill its window after excluding fenced curated paths. */
+function readVisibleCuratedCandidates(db: DatabaseSync, limit: number,
+  read: (limit: number) => ReturnType<typeof readCuratedMemoryTriggerCandidates>,
+  scope?: SearchFilters["curatedScope"]): SearchHit[] {
+  const blocked = legacyFlushBlockedIndexPaths(db);
+  const roots = ["MEMORY.md", "USER.md"].filter(relative => blocked.has(relative));
+  // At most every chunk in an excluded root can consume an upstream slot. This
+  // upper bound preserves the caller's window without forking upstream keysets.
+  const hidden = roots.length ? (db.prepare(`SELECT count(*) AS n FROM memory_index_chunks
+    WHERE source = 'memory' AND path IN (${roots.map(() => "?").join(",")})`).get(...roots) as { n: number }).n : 0;
+  const visible = scope && curatedWindow(db, scope);
+  const hits = curatedRowsToHits(db, read(limit + hidden + (visible?.excluded ?? 0)));
+  const current = visible && visible.hash === curatedHash(db);
+  return hits.filter(hit => !blocked.has(hit.path) && (!visible || hit.path !== "MEMORY.md" ||
+    (current && visible.ids.has(hit.chunkId)))).slice(0, limit);
 }
 
 /**
@@ -1031,8 +1252,31 @@ export function chunksMissingVectors(
   model: string,
   limit: number,
   paths?: readonly string[],
+  automatic = false,
+  restoredIds?: ReadonlyMap<string, string>,
 ): { id: string; text: string }[] {
   if (paths && paths.length === 0) return [];
+  if (automatic && paths) {
+    // The scheduler queues least to most recently written. Give each file
+    // one turn before taking a second fragment from a long daily note.
+    // Sort keys only; fetch potentially large text after choosing the batch.
+    const queued = [...new Set(paths)];
+    // A restored ticket covers one chunk only, never older gaps in that file.
+    return db.prepare(`WITH queued(path, recency, restored_id) AS (
+        VALUES ${queued.map((_, i) => `(?, ${i}, ?)`).join(", ")}
+      ), ranked AS (
+        SELECT c.chunk_rowid, q.recency, row_number() OVER (
+          PARTITION BY c.path ORDER BY c.end_line DESC, c.start_line DESC, c.chunk_rowid DESC
+        ) AS turn
+        FROM memory_index_chunks c JOIN queued q ON q.path = c.path
+        WHERE c.source = ? AND c.model = ? AND length(c.embedding) = 0
+          AND (q.restored_id IS NULL OR q.restored_id = c.id)
+      ), chosen AS (
+        SELECT * FROM ranked ORDER BY turn, recency DESC LIMIT ?
+      ) SELECT c.id, c.text FROM chosen JOIN memory_index_chunks c USING (chunk_rowid)
+        ORDER BY chosen.turn, chosen.recency DESC`)
+      .all(...queued.flatMap(path => [path, restoredIds?.get(path) ?? null]), CURATED_SOURCE, model, limit) as { id: string; text: string }[];
+  }
   const pathFilter =
     paths && paths.length > 0
       ? ` AND path IN (${paths.map(() => "?").join(", ")})`
@@ -1075,7 +1319,7 @@ export function vectorCount(db: DatabaseSync): number {
 /**
  * 行上记的、既不是 `embedderId` 也不是 `fts-only` 的 model 串（去重）。
  *
- * 这些行是 **stale 向量**：它们的 embedding 由另一个运行时/模型算出，而
+ * 这些行是 **stale 向量**：它们的 embedding 由另一个推理引擎或模型算出，而
  * 向量 lane 只查 `model = 当前 embedderId`（`searchVector`），所以旧行既
  * 检索不到、也没人会补 —— 只有把它们按当前 embedderId 重写（reindex
  * 的 skip 键含 model，`memory-scan.ts` `unchangedSources`）再嵌入才能回来。
@@ -1163,7 +1407,7 @@ function searchVectorWithCandidates(
   params: SearchVectorParams & { includeChunkIds?: readonly string[] },
 ): { results: SearchHit[]; candidates: SearchHit[] } {
   if (params.query.length === 0) return { results: [], candidates: [] };
-  const filter = filtersSql(params.filters, CHUNKS, params.currentProject);
+  const filter = filtersSql(params.db, params.filters, CHUNKS, params.currentProject);
   // Upstream's `searchChunksByEmbedding` fallback scan, over the same column it reads.
   const sql = `
     SELECT ${hitColumns(CHUNKS)},
@@ -1288,16 +1532,8 @@ type VectorLane = NonNullable<MergeParams["vector"]>[number];
  *   - `mergeHybridResults` keys its lanes on `id` (`hybrid.ts:90`, `:114`) -- the chunk id,
  *     which is exactly what upstream passes. It does NOT key on a range, and an earlier
  *     comment here said it did; that was wrong.
- *   - `mergeHybridResults` drops `id` from its output (`hybrid.ts:190-208` projects
- *     `path`/`startLine`/`endLine`/scores/`snippet`/`source`/annotations and nothing else).
- *   - `selectHybridSearchResults` de-duplicates on `source:path:startLine:endLine`
- *     (`hybrid.ts:297`, `hybridResultRangeKey`).
- *
- * So the mapping back is by that same range key. Which is only correct now that
- * `startLine`/`endLine` are real: this used to overload them with the unit id as a carrier,
- * and look results up by `byId.get(entry.startLine)` -- a number that was a row id wearing a
- * line-number's name. Both lanes now carry upstream's own values, and `hit.chunkId` is the
- * `id` upstream wants.
+ *   - Preserve chunk identity through selection and publication. Oversized lines can
+ *     produce several chunks sharing a citation but carrying different metadata.
  *
  * An earlier version of this file fused by reciprocal rank instead. That was
  * wrong twice over: RRF is not what openclaw does, and by weighting ranks rather
@@ -1305,6 +1541,7 @@ type VectorLane = NonNullable<MergeParams["vector"]>[number];
  * weigh.
  */
 export async function fuseRankings(params: {
+  explicitHistory?: boolean;
   text: readonly SearchHit[];
   vector: readonly SearchHit[];
   /** Actual top-K vector window, excluding keyword candidates scored afterward. */
@@ -1324,20 +1561,12 @@ export async function fuseRankings(params: {
   /** Test hook for the time-dependent decay. */
   nowMs?: number;
 }): Promise<SearchHit[]> {
-  // Upstream's own result identity (`hybrid.ts:297`).
-  const rangeKey = (hit: {
-    readonly source: string;
-    readonly path: string;
-    readonly startLine: number;
-    readonly endLine: number;
-  }): string => `${hit.source}:${hit.path}:${hit.startLine}:${hit.endLine}`;
-
-  const byRange = new Map<string, SearchHit>();
+  const byId = new Map<string, SearchHit>();
   const keyword: KeywordLane[] = [];
   const vector: VectorLane[] = [];
 
   for (const hit of params.text) {
-    byRange.set(rangeKey(hit), hit);
+    byId.set(hit.chunkId, hit);
     keyword.push({
       id: hit.chunkId,
       path: hit.path,
@@ -1364,7 +1593,7 @@ export async function fuseRankings(params: {
     });
   }
   for (const hit of params.vector) {
-    byRange.set(rangeKey(hit), hit);
+    byId.set(hit.chunkId, hit);
     vector.push({
       id: hit.chunkId,
       path: hit.path,
@@ -1379,9 +1608,10 @@ export async function fuseRankings(params: {
       ...(hit.provenance ? { provenance: hit.provenance } : {}),
     });
   }
-  if (byRange.size === 0) return [];
+  if (byId.size === 0) return [];
 
   const merged = await mergeHybridResults({
+    preserveChunkId: true,
     vector,
     keyword,
     vectorWeight: RANKING.vectorWeight,
@@ -1401,25 +1631,35 @@ export async function fuseRankings(params: {
     memorySourceMtimes: params.memorySourceMtimes,
     nowMs: params.nowMs,
   });
+  // Only an explicit search may reserve the last slot for an older result.
+  // Require agreement between the vector leader and the unique pre-decay
+  // relevance leader. Leave ties, weak matches and single-result queries alone.
+  const strict = merged.filter(row => row.eligibilityScore >= RANKING.minScore);
+  const strictIds = new Set(strict.map(row => row.chunkId));
+  let retainedId: string | undefined;
+  if (params.explicitHistory && params.limit > 1 && strict.length > params.limit) {
+    const leader = params.vectorCandidates?.[0];
+    const candidate = leader && strict.slice(params.limit).find(row => row.chunkId === leader.chunkId);
+    if (candidate && candidate.score < candidate.eligibilityScore &&
+        strict.every(row => row === candidate || row.eligibilityScore < candidate.eligibilityScore)) {
+      merged.splice(merged.indexOf(candidate), 1);
+      merged.splice(merged.indexOf(strict[params.limit - 1]!), 0, candidate);
+      retainedId = candidate.chunkId;
+    }
+  }
   const selected = selectHybridSearchResults({
     merged,
-    keyword,
-    vectorCandidates: (params.vectorCandidates ?? params.vector).map(({ source, path, startLine, endLine }) => ({
-      source,
-      path,
-      startLine,
-      endLine,
-    })),
+    keyword: params.text.slice(),
+    vectorCandidates: (params.vectorCandidates ?? params.vector).slice(),
     maxResults: params.limit,
     minScore: RANKING.minScore,
   });
 
   return selected.flatMap((entry) => {
-    const hit = byRange.get(rangeKey(entry));
+    const hit = entry.chunkId === undefined ? undefined : byId.get(entry.chunkId);
     if (!hit) return [];
-    // The generic fusion widens source to string; the range lookup already
-    // matched this exact source. Keep the host's closed MemorySource type.
-    return [{ ...hit, ...entry, source: hit.source }];
+    const hybridAdmission = hit.chunkId === retainedId ? "history" : strictIds.has(hit.chunkId) ? "strict" : "keyword";
+    return [{ ...hit, ...entry, chunkId: hit.chunkId, source: hit.source, hybridAdmission }];
   });
 }
 
@@ -1461,6 +1701,7 @@ function readSearchSourceTimes(db: DatabaseSync, hits: readonly SearchHit[]): {
 }
 
 export function search(params: {
+  explicitHistory?: boolean;
   db: DatabaseSync;
   query: string;
   mode: SearchMode;
@@ -1493,7 +1734,7 @@ export function search(params: {
     // and is not subject to the hybrid floor: the user asked for text matches,
     // not "the best text match".
     return hasCjkFallback(params.db, params.query)
-      ? Promise.resolve(searchTextWithCjkFallback(params))
+      ? Promise.resolve(searchTextWithCjkFallback(params, true))
       : Promise.resolve(searchTextWithFallback({ ...params, db: params.db }));
   }
   if (!params.queryVector) return Promise.resolve([]);
@@ -1518,6 +1759,7 @@ export function search(params: {
     includeChunkIds: text.map((hit) => hit.chunkId),
   });
   return fuseRankings({
+    explicitHistory: params.explicitHistory && !params.filters.curatedScope?.automatic,
     text,
     vector: vectorSearch.results,
     vectorCandidates: vectorSearch.candidates,
@@ -1526,6 +1768,27 @@ export function search(params: {
     ...readSearchSourceTimes(params.db, [...text, ...vectorSearch.results]),
     halfLifeDays: params.halfLifeDays,
     nowMs: params.nowMs,
+  }).then(hits => {
+    // Fusion yields during temporal decay. Forget or a scoped heading edit can
+    // commit while candidates are held outside the database. A heading edit
+    // preserves child chunk IDs, so liveness alone cannot authorize publication.
+    const blocked = legacyFlushBlockedIndexPaths(params.db);
+    const visible = params.filters.currentProjectOnly && params.filters.curatedScope &&
+      (params.filters.curatedScope.automatic || hits.some(hit => hit.source === "memory" && hit.path === "MEMORY.md"))
+      ? curatedWindow(params.db, params.filters.curatedScope) : undefined;
+    const current = visible && visible.hash === curatedHash(params.db);
+    const live = params.db.prepare(`SELECT c.text, m.value AS role FROM memory_index_chunks c
+      LEFT JOIN memory_index_meta m ON m.key = 'mem-plus-role:' || c.id WHERE c.id = ? AND c.path = ? AND c.source = ?`);
+    const stillVisible = (hit: SearchHit) => {
+      const row = live.get(hit.chunkId, hit.path, hit.source);
+      if (!row) return false;
+      if (!params.filters.curatedScope?.automatic || hit.path === "MEMORY.md") return true;
+      return (row.role ?? undefined) === hit.snapshotRole && row.role !== "tool" &&
+        !visible?.copies.some(copy => String(row.text).includes(copy));
+    };
+    return hits.filter(hit => (hit.source !== "memory" || !blocked.has(hit.path)) &&
+      (!visible || hit.source !== "memory" || hit.path !== "MEMORY.md" || (current && visible.ids.has(hit.chunkId))) &&
+      stillVisible(hit));
   });
 }
 
@@ -1567,6 +1830,7 @@ export function pruneIndexRetention(
   db: DatabaseSync,
   maxChunks: number,
   memoryHome: string = memoryHomeDir(),
+  onRefusal?: (relativePath: string, code: string) => void,
 ): number {
   const total = (db.prepare("SELECT COUNT(*) AS n FROM memory_index_chunks").get() as { n: number }).n;
   if (total <= maxChunks) return 0;
@@ -1589,7 +1853,7 @@ export function pruneIndexRetention(
     if (src.path.startsWith("archive/")) return false;
     // Only episodic daily sources are eligible: curated roots and DREAMS are
     // already excluded above; anything not under memory/<slug>/ is global core.
-    if (!/^memory\/[^/]+\/\d{4}-\d{2}-\d{2}/.test(src.path)) return false;
+    if (!/^memory\/[^/\\:]+\/\d{4}-\d{2}-\d{2}[^/\\:]*\.md$/u.test(src.path)) return false;
     return true;
   });
 
@@ -1609,16 +1873,86 @@ export function pruneIndexRetention(
     const archivePath = path.join(memoryHome, "archive", src.path);
     try {
       try {
-        statSync(absolute);
-        mkdirSync(path.dirname(archivePath), { recursive: true });
-        renameSync(absolute, archivePath);
+        if (!lstatSync(absolute).isFile()) continue;
       } catch (error) {
         // Missing source file: index-only cleanup is still correct.
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        removed += clearSource(db, src.path, src.source as MemPlusSource);
+        current -= src.chunks;
+        continue;
       }
-    } catch {
+      const canonicalHome = realpathSync.native(memoryHome);
+      const assertPath = (file: string, allowMissing = false): void => {
+        const relative = path.relative(path.resolve(memoryHome), path.resolve(file));
+        if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+          throw Object.assign(new Error("Unsafe archive path"), { code: "UNSAFE_PATH" });
+        }
+        // Check every managed ancestor, including aliases that stay inside the
+        // home: one project's directory must not redirect into another project.
+        let current = canonicalHome;
+        for (const part of relative.split(path.sep).filter(Boolean)) {
+          current = path.join(current, part);
+          try {
+            if (lstatSync(current).isSymbolicLink()) {
+              throw Object.assign(new Error("Unsafe archive alias"), { code: "UNSAFE_PATH" });
+            }
+          } catch (error) {
+            if (!allowMissing || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+        }
+      };
+      assertPath(absolute);
+      // Validate an existing ancestor BEFORE mkdir: a junction must not even
+      // create directories outside the memory home.
+      assertPath(archivePath, true);
+      const sourceInfo = lstatSync(absolute, { bigint: true });
+      const before = readFileSync(absolute);
+      mkdirSync(path.dirname(archivePath), { recursive: true });
+      assertPath(archivePath, true);
+      // Tencent deletes expired payloads; this capacity lane deliberately keeps
+      // a recoverable copy. Publish a complete, fsynced sibling with an exclusive
+      // hard link; rename could replace another archive on some platforms. A
+      // crash can leave this managed .md staging file, which forget also scans.
+      let staging: string | undefined;
+      try {
+        try {
+          lstatSync(archivePath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          staging = path.join(path.dirname(archivePath), `.${path.basename(archivePath)}.${randomUUID()}.staging.md`);
+          const fd = openSync(staging, "wx", 0o600);
+          try {
+            writeFileSync(fd, before);
+            fsyncSync(fd);
+          } finally { closeSync(fd); }
+          try { linkSync(staging, archivePath); }
+          catch (error) {
+            // A peer may have won publication. Only identical regular content
+            // can complete this retry; never overwrite or remove the winner.
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          }
+        }
+      } finally {
+        if (staging) unlinkSync(staging);
+      }
+      assertPath(absolute);
+      assertPath(archivePath);
+      if (!lstatSync(archivePath).isFile()) throw Object.assign(new Error("Archive is occupied"), { code: "EEXIST" });
+      const hash = (content: Buffer): string => createHash("sha256").update(content).digest("hex");
+      if (hash(before) !== hash(readFileSync(archivePath)) || hash(before) !== hash(readFileSync(absolute))) {
+        throw Object.assign(new Error("Archive conflict or changed source"), { code: "CONTENT_CONFLICT" });
+      }
+      const currentInfo = lstatSync(absolute, { bigint: true });
+      if (sourceInfo.ino !== currentInfo.ino || sourceInfo.dev !== currentInfo.dev ||
+          sourceInfo.mtimeNs !== currentInfo.mtimeNs || sourceInfo.ctimeNs !== currentInfo.ctimeNs) {
+        throw Object.assign(new Error("Memory source changed during archival"), { code: "SOURCE_CHANGED" });
+      }
+      unlinkSync(absolute);
+    } catch (error) {
       // If the file cannot be moved, leave it indexed rather than silently
       // dropping rows that the next reconcile pass would just re-add.
+      const code = (error as NodeJS.ErrnoException).code;
+      onRefusal?.(src.path, code && /^[A-Z_]+$/u.test(code) ? code : "ARCHIVE_FAILED");
       continue;
     }
     removed += clearSource(db, src.path, src.source as MemPlusSource);

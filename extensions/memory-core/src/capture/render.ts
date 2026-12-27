@@ -43,6 +43,7 @@ export function renderCaptureEntry(params: {
    * the entry's joined text, so its position inside the block does not matter.
    */
   projectKey?: string | null;
+  sessionId?: string;
 }): string {
   const { summary, entryKey, nowMs, projectKey } = params;
   const parts: string[] = [
@@ -58,6 +59,9 @@ export function renderCaptureEntry(params: {
   // the last place a malformed key could be written into the daily file.
   const scoped = projectKey && !/[\r\n<>]/u.test(projectKey) ? projectKey.trim() : "";
   if (scoped) parts.push("", `<!-- project: ${scoped} -->`);
+  if (params.sessionId && /^[A-Za-z0-9_-]{1,160}$/u.test(params.sessionId)) {
+    parts.push("", `<!-- mem-plus-capture-session:${params.sessionId} -->`);
+  }
   parts.push("", captureEntryMarker(entryKey), "");
   return `${parts.join("\n")}\n`;
 }

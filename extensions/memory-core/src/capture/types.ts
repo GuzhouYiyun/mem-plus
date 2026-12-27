@@ -15,7 +15,23 @@ export type CapturePromptRecord = {
   content: string;
   createdAt: number;
   captured: 0 | 1 | 2;
+  /** Terminal for extraction; retain for redelivery deduplication until ordinary age pruning. */
+  withdrawn?: "reverted" | "cancelled";
   captureAttempts: number;
+  /** Earliest sweep after service or model lookup failure. */
+  modelRetryAfter?: number;
+  /** Wake an idle workspace after lookup grace or a refused model connection. */
+  wakeForModelLookup?: true;
+  /** Bounded grace for host model resolution, independent of generation failures. */
+  modelLookupDeferrals?: number;
+  /** Source failures are independent of the extraction retry budget. */
+  historyRetry?: {
+    /** Explicit host deletion; only an exact restored turn can resume. */
+    sessionDeleted?: true;
+    failures: number;
+    after: number;
+    missing?: { source: "session" | "message"; consecutive: number };
+  };
   claimedAt: number | null;
   linkedMemoryId: string | null;
   /** First write attempt's clock; retries keep the same daily file across sweeps. */
@@ -71,6 +87,13 @@ export type CaptureCompleteText = (params: {
 }) => Promise<string>;
 
 export type CaptureDependencies = {
+  scheduleModelLookup?: (promptId: string, after: number) => void;
+  /** Exact completed turns from this sweep's successful snapshot read only. */
+  restoredTurn?: (record: CapturePromptRecord) => CaptureTurn | undefined;
+  isHistoryFailure?: (error: unknown) => boolean;
+  missingHistorySource?: (error: unknown) => "session" | "message" | undefined;
+  /** Fresh request-scoped readers; results cannot outlive this sweep's prompts. */
+  forSweep?: (records: readonly CapturePromptRecord[]) => CaptureDependencies;
   /**
    * Resolves the assistant turn for a pending prompt.
    * Returns `null` when the turn is not available yet (the prompt stays pending).
@@ -139,4 +162,5 @@ export type CaptureOutcome = {
   /** Memory path written for `captured`, when one was produced. */
   relativePath?: string;
   error?: string;
+  retryableWorkspaceLock?: true;
 };

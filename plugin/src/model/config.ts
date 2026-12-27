@@ -75,7 +75,7 @@ const LEGACY_GPU: Readonly<Record<string, GpuPreference>> = {
  * can be handed to `ctx.generate.text` without reshaping. Users still write the
  * familiar `"providerID/modelID"` string in `opencode.jsonc`; see `readHostedModel`.
  */
-export type HostedModelRef = { readonly providerID: string; readonly id: string };
+export type HostedModelRef = { readonly providerID: string; readonly id: string; readonly variant?: string };
 
 export type ModelConfig = {
   /**
@@ -164,7 +164,7 @@ export function serverEntryPath(): string {
 }
 
 /**
- * 运行时 manifest（`plugin/serve/runtime.json`）里的 nightly tag，
+ * 推理引擎 manifest（`plugin/serve/runtime.json`）里的 nightly tag，
  * 与 `plugin/serve/server.mjs` 的 `readRuntimeManifest` 读同一份文件——
  * 下载校验与路径拼接只有一个来源，换版本改一处。行身份不走 tag
  * （见 `embedderIdFor`）。
@@ -184,7 +184,7 @@ export function runtimeTag(): string {
 }
 
 /**
- * 运行时落地目录与 zip 的路径，命名与 `plugin/serve/server.mjs` 的
+ * 推理引擎文件目录与压缩包的路径，命名与 `plugin/serve/server.mjs` 的
  * `runtimeDir()` / `runtimeAssetFile()` 一一对应（`llama-<tag>-win-<变体>-x64`
  * 与 `llama-<tag>-bin-win-<变体>-x64.zip`；CUDA 变体的文件名段取
  * runtime.json 的 `assets.cuda.variant`，如 `cuda-13.4`）——网页 Runtime 页用
@@ -217,7 +217,7 @@ function escapeRegExp(text: string): string {
 /**
  * 同变体家族里「装过且还能跑」的最高 tag——LM 的 `localVersion` 维度（机主
  * 2026-11-05 拍板对齐 LM：装了旧版 ≠ 没装，两维要分开报）。钉死 tag 的目录
- * 在位则返回钉死值；否则扫 `llama-b<N>-win-<变体串>-x64` 里带
+ * 在位则返回固定版本；否则扫 `llama-b<N>-win-<变体串>-x64` 里带
  * llama-server.exe 的最高 N；家族什么都没有 → null。与 server.mjs 的
  * `findInstalledVariantDir` 同一算法——那边是运行侧的回退，这里是报装侧的
  * 实况，两边不一致页面就会骗人（同 runtimeDirPath 改名要跟着改的约定）。
@@ -236,13 +236,13 @@ export function installedRuntimeTag(variant: RuntimeVariant = "vulkan"): string 
       if (best === null || n > best) best = n;
     }
   } catch {
-    return null; // runtime/ 还没出生 = 该家族确实没装过
+    return null; // runtime/ 目录还没创建 = 该家族确实没装过
   }
   return best === null ? null : `b${best}`;
 }
 
 /**
- * 服务实际会用的运行时目录：钉死版在位用它，否则回退家族最新——与
+ * 服务实际会用的推理引擎目录：固定版本在位用它，否则回退家族最新——与
  * server.mjs `ensureRuntime` 的正常启动回退一一对应。家族也空时返回钉死
  * 路径原样（调用方自己 existsSync，形状不变）。
  */
@@ -334,7 +334,7 @@ export function listRuntimeFiles(variant: RuntimeVariant): RuntimeFileEntry[] {
   return out;
 }
 
-/** 递归求目录字节数（运行时解压目录只有几十个文件，代价可忽略）；出错返回 null。 */
+/** 递归求目录字节数（推理引擎解压目录只有几十个文件，代价可忽略）；出错返回 null。 */
 function dirSizeBytes(dir: string): number | null {
   let total = 0;
   const stack = [dir];
@@ -484,7 +484,7 @@ export type ServiceConfig = {
    */
   readonly runtimeVariant: RuntimeVariant;
   /**
-   * 运行时 zip 不在盘上时服务启动要不要自动联网补下（Runtime 页开关）。
+    * 推理引擎压缩包不在盘上时，服务启动要不要自动联网补下（推理引擎页开关）。
    * 与 spawn 的其余开关一样 **spawn 时活读 config.jsonc**
    * （`readRuntimeSpawnFlags`），页面改完下次重启服务即生效，不必等插件
    * 重载——它与行身份无耦合。关着时缺 zip = 快速失败并指路网页按钮，
@@ -609,14 +609,19 @@ function readHostedModel(value: unknown): HostedModelRef | undefined {
   if (typeof value === "string") {
     const trimmed = value.trim();
     const slash = trimmed.indexOf("/");
-    if (slash <= 0 || slash === trimmed.length - 1) return undefined;
-    return { providerID: trimmed.slice(0, slash), id: trimmed.slice(slash + 1) };
+    if (slash <= 0 || slash === trimmed.length - 1 || trimmed.slice(0, slash).includes("#")) return undefined;
+    const [id, variant, extra] = trimmed.slice(slash + 1).split("#");
+    if (!id || extra !== undefined || variant === "") return undefined;
+    return { providerID: trimmed.slice(0, slash), id, ...(variant ? { variant } : {}) };
   }
   if (typeof value === "object" && value !== null) {
     const ref = value as Record<string, unknown>;
     const providerID = readString(ref["providerID"]);
-    const id = readString(ref["modelID"]) ?? readString(ref["id"]);
-    if (providerID && id) return { providerID, id };
+    const id = readString(ref["modelID"]) ?? readString(ref["id"]) ?? readString(ref["model"]);
+    const variant = readString(ref.variant);
+    if (providerID && id && !/[#\/]/.test(providerID) && !id.includes("#") && !variant?.includes("#")) {
+      return { providerID, id, ...(variant ? { variant } : {}) };
+    }
   }
   return undefined;
 }

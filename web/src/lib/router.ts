@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import {
   normalizePath,
   pathForView,
@@ -9,9 +9,28 @@ import {
 } from "./routes";
 
 let currentPath = resolveAppPath(
-  typeof window !== "undefined" ? window.location.pathname : ROUTES.promptFiles
+  typeof window !== "undefined" ? window.location.pathname : ROUTES.library
 );
 const listeners = new Set<() => void>();
+let allowNavigation: ((next: string) => boolean) | undefined;
+
+/** One editor is mounted at a time. Switching between settings and its preview keeps the same draft. */
+export function useDraftGuard(dirty: boolean, message: string) {
+  useEffect(() => {
+    if (!dirty) return;
+    const guard = (next: string) => {
+      const settings = (path: string) => path === ROUTES.config || path === ROUTES.configFile;
+      return next === currentPath || (settings(currentPath) && settings(next)) || window.confirm(message);
+    };
+    const beforeUnload = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true; };
+    allowNavigation = guard;
+    window.addEventListener("beforeunload", beforeUnload);
+    return () => {
+      if (allowNavigation === guard) allowNavigation = undefined;
+      window.removeEventListener("beforeunload", beforeUnload);
+    };
+  }, [dirty, message]);
+}
 
 function emit() {
   for (const listener of listeners) listener();
@@ -35,11 +54,12 @@ function getSnapshot() {
 }
 
 function getServerSnapshot() {
-  return ROUTES.promptFiles;
+  return ROUTES.library;
 }
 
 export function navigate(to: string, replace = false) {
   const next = resolveAppPath(to);
+  if (allowNavigation && !allowNavigation(next)) return;
   if (normalizePath(window.location.pathname) === next) {
     setPath(next);
     return;
@@ -62,6 +82,10 @@ export function initRouter(): () => void {
   const sync = () => {
     const current = normalizePath(window.location.pathname);
     const resolved = resolveAppPath(current);
+    if (allowNavigation && !allowNavigation(resolved)) {
+      window.history.pushState({}, "", currentPath);
+      return;
+    }
     if (current !== resolved) {
       window.history.replaceState({}, "", resolved);
     }

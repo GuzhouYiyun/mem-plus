@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { RefreshCw, Save, TriangleAlert, X } from "lucide-react";
+import { FilePlus2, FileText, PencilLine, RefreshCw, Save, TriangleAlert, X } from "lucide-react";
 import { toast } from "sonner";
 import { fetchAPI } from "$lib/api";
 import { Alert, AlertDescription } from "$lib/components/ui/alert";
@@ -9,7 +9,14 @@ import { Textarea } from "$lib/components/ui/textarea";
 import { formatDate } from "$lib/format";
 import { useI18n } from "$lib/i18n";
 import { renderMarkdown } from "$lib/markdown";
+import { useDraftGuard } from "$lib/router";
 import type { PromptFile } from "$lib/types";
+
+const purposes: Record<string, string> = {
+  "USER.md": "我的偏好", "AGENTS.md": "项目规则", "MEMORY.md": "长期记忆",
+  "SOUL.md": "表达风格", "IDENTITY.md": "助手身份", "BOOTSTRAP.md": "会话引导",
+};
+const fileOrder = Object.keys(purposes);
 
 // The prompt-injected files: one browser-style tab each, the selected file's
 // content below, and an action bar pinned to the bottom of the visible page
@@ -35,7 +42,7 @@ export function PromptFilesView() {
     const result = await fetchAPI<{ files: PromptFile[] }>("/api/prompt-files");
     setLoading(false);
     if (result.success && result.data) {
-      const loaded = result.data.files ?? [];
+      const loaded = [...(result.data.files ?? [])].sort((a, b) => fileOrder.indexOf(a.name) - fileOrder.indexOf(b.name));
       setFiles(loaded);
       // Land on something useful: the first file that exists, else the first one.
       setSelected((prev) =>
@@ -58,8 +65,10 @@ export function PromptFilesView() {
   );
   const present = files.filter((file) => file.exists).length;
   const dirty = editing && draft !== (current?.content ?? "");
+  useDraftGuard(dirty, t("prompt-file-discard-confirm"));
 
   function selectTab(name: string) {
+    if (saving || current?.name === name) return;
     // Leaving a dirty editor silently would lose the edit; that is what CANCEL is for.
     if (dirty && !confirm(t("prompt-file-discard-confirm"))) return;
     setSelected(name);
@@ -68,7 +77,7 @@ export function PromptFilesView() {
   }
 
   function startEdit() {
-    if (!current) return;
+    if (!current || current.truncated || current.error) return;
     setDraft(current.content ?? "");
     setEditing(true);
   }
@@ -122,11 +131,22 @@ export function PromptFilesView() {
         </Alert>
       ) : null}
 
-      <div className="flex shrink-0 flex-wrap items-center gap-2 rounded-xl border border-border bg-card/70 p-1.5">
+      <div className="file-workspace" aria-busy={loading}>
+      <div className="file-index">
+        <div className="file-index-title">
+          <span>{t("text-prompt-files-present", { present, total: files.length })}</span>
+          <Button variant="ghost" size="icon" onClick={load} disabled={loading || editing} aria-label={t("btn-refresh")}>
+            <RefreshCw className={`size-4 ${loading ? "animate-spin" : ""}`} />
+          </Button>
+        </div>
+        <select aria-label={t("tab-prompt-files")} value={selected ?? ""} disabled={saving || loading}
+          onChange={event => selectTab(event.target.value)}>
+          {files.map(file => <option key={file.name} value={file.name}>{purposes[file.name]} · {file.name}{file.error ? "（读取失败）" : file.exists ? "" : `（${t("prompt-file-missing")}）`}</option>)}
+        </select>
         <div
-          role="tablist"
+          role="group"
           aria-label={t("tab-prompt-files")}
-          className="flex min-w-0 flex-1 gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          className="file-list"
         >
           {files.map((file) => {
             const active = file.name === current?.name;
@@ -134,46 +154,31 @@ export function PromptFilesView() {
               <button
                 key={file.name}
                 type="button"
-                role="tab"
-                aria-selected={active}
+                aria-pressed={active}
+                disabled={saving || loading}
                 onClick={() => selectTab(file.name)}
                 title={file.path}
-                className={[
-                  "flex shrink-0 items-center gap-2 rounded-lg px-3 py-1.5 text-[12px] font-medium transition-colors",
-                  active
-                    ? "bg-background text-foreground shadow-[inset_0_0_0_1px_var(--border)]"
-                    : "text-muted-foreground hover:bg-muted/70 hover:text-foreground",
-                ].join(" ")}
+                className="file-entry"
               >
-                <span
-                  aria-hidden="true"
-                  className={`size-1.5 shrink-0 rounded-full ${file.exists ? "bg-primary" : "bg-muted-foreground/35"}`}
-                />
-                <span className="whitespace-nowrap">{file.name}</span>
-                <span className="whitespace-nowrap text-[11px] opacity-65">
-                  {file.exists ? formatBytes(file.bytes ?? 0) : null}
-                </span>
+                {file.exists ? <FileText size={18} /> : <FilePlus2 size={18} />}
+                <span>{purposes[file.name]}</span>
+                <small>{file.name}{file.error ? " · 读取失败" : !file.exists ? " · 未创建" : ""}</small>
               </button>
             );
           })}
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5 px-1 text-[12px] text-muted-foreground">
-          <span>{t("text-prompt-files-present", { present, total: files.length })}</span>
-          <Button variant="ghost" size="icon" onClick={load} aria-label={t("btn-refresh")}>
-            <RefreshCw className={`size-4 ${loading ? "animate-spin" : ""}`} />
-          </Button>
         </div>
       </div>
 
       {current ? (
         <section
-          role="tabpanel"
-          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-[0_1px_0_color-mix(in_oklab,var(--border)_55%,transparent)]"
+          aria-labelledby="file-heading"
+          className="file-reader flex min-h-0 min-w-0 flex-1 flex-col"
         >
-          <div className="shrink-0 space-y-2.5 border-b border-border/70 bg-muted/20 px-4 py-4 md:px-5">
+          <div className="reader-header">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[15px] font-semibold tracking-tight">{current.name}</span>
-              {current.exists ? (
+              <h2 id="file-heading" className="font-semibold">{purposes[current.name]}</h2>
+              <Badge variant="outline">{current.name === "MEMORY.md" ? "全局文件" : "当前项目"}</Badge>
+              {current.error ? <Badge variant="outline">读取失败</Badge> : current.exists ? (
                 <Badge variant="secondary">{t("prompt-file-present")}</Badge>
               ) : (
                 <Badge variant="outline" className="text-muted-foreground">
@@ -181,31 +186,30 @@ export function PromptFilesView() {
                 </Badge>
               )}
               {current.exists ? (
-                <span className="ms-auto text-[12px] tabular-nums text-muted-foreground">
+                <span className="reader-meta ms-auto text-xs tabular-nums text-muted-foreground">
                   {formatBytes(current.bytes ?? 0)}
                   {current.modifiedAt ? ` / ${formatDate(current.modifiedAt)}` : ""}
                 </span>
               ) : null}
             </div>
 
-            <p className="text-[12px] break-all text-muted-foreground/90">{current.path}</p>
-
-            <p className="text-[13px] leading-6 text-muted-foreground">
+            <p className="text-sm leading-6 text-muted-foreground">
               {t(`prompt-file-note-${current.name.replace(/\.md$/i, "").toLowerCase()}`)}
             </p>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-4 [scrollbar-gutter:stable] md:px-5">
+          <div key={current.name} className="reader-body">
             {editing ? (
               <Textarea
                 value={draft}
+                disabled={saving}
                 onChange={(e) => setDraft(e.target.value)}
                 spellCheck={false}
                 className="h-full min-h-[20rem] resize-none border-border/80 bg-background/50 font-mono text-[13px] leading-relaxed"
                 aria-label={current.name}
               />
-            ) : current.exists ? (
-              current.truncated ? null : (
+            ) : current.error ? <p role="alert" className="text-destructive">{current.error}</p> : current.exists ? (
+              current.truncated ? <pre className="whitespace-pre-wrap break-all text-sm">{current.content}</pre> : (
                 <div
                   className="markdown-content prose max-w-none text-[14px] leading-7"
                   // The markdown is sanitized in renderMarkdown (DOMPurify).
@@ -213,11 +217,13 @@ export function PromptFilesView() {
                 />
               )
             ) : (
-              <p className="text-[13px] text-muted-foreground">{t("prompt-file-absent")}</p>
+              <div className="file-empty"><h3>尚未创建 {current.name}</h3>
+                <p>{current.name === "MEMORY.md" ? "日常记录经整理后会写入此处，也可以手动补充需要长期保留的内容。" : "这个文件是可选的。点击下方的创建按钮，填写内容并保存到当前项目。"}</p>
+              </div>
             )}
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border/70 bg-muted/10 px-4 py-3 md:px-5">
+          <div className="reader-footer">
             {current.truncated ? (
               <span className="text-xs text-muted-foreground">{t("prompt-file-truncated")}</span>
             ) : editing ? (
@@ -225,7 +231,7 @@ export function PromptFilesView() {
                 {t("prompt-file-draft-bytes", { bytes: new TextEncoder().encode(draft).length })}
               </span>
             ) : (
-              <span />
+              <details className="file-location"><summary>文件位置</summary><code>{current.path}</code></details>
             )}
             {editing ? (
               <>
@@ -239,13 +245,15 @@ export function PromptFilesView() {
                 </Button>
               </>
             ) : (
-              <Button size="sm" variant="secondary" className="ms-auto" onClick={startEdit}>
-                {t("btn-edit")}
+              <Button size="sm" className="ms-auto" disabled={loading || current.truncated || !!current.error} onClick={startEdit}>
+                <PencilLine className="size-4" />
+                {current.exists || current.error ? t("btn-edit") : "创建文件"}
               </Button>
             )}
           </div>
         </section>
       ) : null}
+      </div>
     </div>
   );
 }

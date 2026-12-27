@@ -55,6 +55,7 @@ export type EventView = {
   readonly data?: {
     readonly sessionID?: string;
     readonly inboxID?: string;
+    readonly to?: string;
     /** `session.compaction.started` names the message the compaction will produce. */
     readonly inputID?: string;
     readonly item?: {

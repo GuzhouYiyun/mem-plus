@@ -36,8 +36,42 @@ import { isFreeTierRejection, wireText } from "./wire.js";
 
 export type { HostedModelRef };
 
+// OpenCode V2 generate.text accepts a ModelRef, not request settings. Give a
+// bare OpenAI effort its own variant so ordinary chat selections are untouched.
+export async function registerMemoryVariant(ctx: PluginContext, ref?: HostedModelRef) {
+  const unchanged = { model: ref, dispose: async () => {} };
+  const effort = ref?.variant ? String(ref.variant) : "";
+  if (!ref || !effort || !/^(none|minimal|low|medium|high|xhigh|max)$/.test(effort) || !ctx.model.transform) return unchanged;
+  const alias = `mem-plus-${effort}`;
+  const registration = await ctx.model.transform(editor => {
+    const entry = editor.get(ref.providerID, ref.id);
+    if (!entry) return;
+    const pkg = entry.package ?? editor.provider.get(ref.providerID)?.provider.package;
+    if (!pkg || !["@ai-sdk/openai", "@opencode/ai/providers/openai", "@opencode/ai/providers/openai/responses", "@opencode/ai/providers/openai/chat"].includes(pkg)) return;
+    const selected = entry.variants.find(v => String(v.id) === effort);
+    if (!selected || entry.variants.some(v => String(v.id) === alias) ||
+        [selected.settings, selected.headers, selected.body].some(value => value && Object.keys(value).length)) return;
+    editor.update(ref.providerID, ref.id, model => {
+      model.variants.push({ id: alias as unknown as typeof selected.id, settings: { reasoningEffort: effort } });
+    });
+  });
+  // Transforms may run lazily. Resolve against the resulting catalog, not the
+  // registration callback's timing, and retain any provider-defined mapping.
+  try {
+    const { data } = await ctx.model.list();
+    const variants = data.find(m => m.providerID === ref.providerID && (m.id || m.modelID) === ref.id)?.variants ?? [];
+    const selected = variants.find(v => String(v.id) === effort);
+    const mapped = selected && ![selected.settings, selected.headers, selected.body].some(value => value && Object.keys(value).length)
+      && variants.some(v => String(v.id) === alias && v.settings?.reasoningEffort === effort);
+    return { model: mapped ? { ...ref, variant: alias } : ref, dispose: () => registration.dispose() };
+  } catch (error) {
+    await registration.dispose();
+    throw error;
+  }
+}
+
 /** What a caller gets back: the text, or null when the model could not be reached. */
-export type LlmResult = { readonly text: string } | { readonly text: null; readonly reason: string };
+export type LlmResult = { readonly text: string } | { readonly text: null; readonly reason: string; readonly statusCode?: number; readonly modelNotFound?: true; readonly connectionRefused?: true };
 
 export type LlmRequest = {
   /** Instructions. Folded ahead of `prompt` because the host has no system channel. */
@@ -55,6 +89,23 @@ export type LlmRequest = {
   readonly topP?: number;
   readonly maxTokens?: number;
 };
+
+/** HTTP status takes precedence over transport hints from nested causes. */
+function upstreamFailure(error: unknown): { statusCode?: number; connectionRefused?: true } {
+  let refused = false;
+  for (let depth = 0; depth < 4 && error && typeof error === "object"; depth++) {
+    const value = error as { statusCode?: unknown; status?: unknown; cause?: unknown; code?: unknown; message?: unknown };
+    // OpenCode can flatten Bun's socket error into a plain Error.
+    if (value.code === "ECONNREFUSED" || (value.code == null && typeof value.message === "string" && /^ECONNREFUSED(?:[:]|$)/u.test(value.message))) refused = true;
+    for (const code of [value.statusCode, value.status]) {
+      if (typeof code === "number" && Number.isInteger(code) && code >= 400 && code <= 599) {
+        return { statusCode: code };
+      }
+    }
+    error = value.cause;
+  }
+  return refused ? { connectionRefused: true } : {};
+}
 
 /**
  * One model call through OpenCode. Never throws.
@@ -84,7 +135,7 @@ export async function completeThroughHost(
         data?: { providerID?: string; modelID?: string; id?: string } | null;
       }).data;
       if (data?.providerID) {
-        const id = data.modelID ?? data.id;
+        const id = data.id ?? data.modelID;
         if (id) modelRef = { providerID: data.providerID, id };
       }
     } catch {
@@ -120,7 +171,7 @@ export async function completeThroughHost(
     // The free-tier gate refuses the shape `ctx.generate.text` sends; retry once at the
     // wire level before giving up. When the host path recovers, this branch stops being
     // reached and the log line loses its suffix.
-    if (isFreeTierRejection(error)) {
+    if (!modelRef?.variant && isFreeTierRejection(error)) {
       try {
         const text = await wireText({
           ctx,
@@ -140,10 +191,13 @@ export async function completeThroughHost(
         log(
           `llm ${request.purpose}: failed after ${String(Date.now() - started)}ms -- ${reason} (wire fallback: ${fallbackReason})`,
         );
-        return { text: null, reason };
+        return { text: null, reason, ...upstreamFailure(fallbackError) };
       }
     }
-    log(`llm ${request.purpose}: failed after ${String(Date.now() - started)}ms -- ${reason}`);
-    return { text: null, reason };
+    const failure = upstreamFailure(error);
+    const { statusCode } = failure;
+    const missing = !statusCode && !failure.connectionRefused && modelRef && reason === `Model not found: ${modelRef.providerID}/${modelRef.id}`;
+    log(`llm ${request.purpose}: failed after ${String(Date.now() - started)}ms -- ${reason}${statusCode ? ` [HTTP ${statusCode}]` : ""}`);
+    return { text: null, reason, ...failure, ...(missing ? { modelNotFound: true as const } : {}) };
   }
 }

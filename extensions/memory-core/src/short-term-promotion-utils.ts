@@ -9,6 +9,7 @@ import {
 } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
 import { deriveConceptTags, MAX_CONCEPT_TAGS } from "./concept-vocabulary.js";
+import { createShortTermRecallSourceVersion, readShortTermRecallSourceVersion } from "./short-term-recall-source.js";
 import type {
   PromotionWeights,
   ShortTermRecallEntry,
@@ -450,6 +451,15 @@ export function normalizeShortTermRecallStore(raw: unknown, nowIso: string): Sho
         ...(projectKey ? { projectKey } : {}),
         ...(promotedAt ? { promotedAt } : {}),
       };
+      const sourceVersion = typeof entry.path === "string" && typeof entry.snippet === "string"
+        ? readShortTermRecallSourceVersion(entry.sourceVersion, {
+          path: entry.path, source, startLine, endLine, snippet: entry.snippet,
+        }) : undefined;
+      if (sourceVersion) {
+        entries[normalizedKey].sourceVersion = createShortTermRecallSourceVersion(
+          entries[normalizedKey], sourceVersion.fileHash,
+        );
+      }
     }
   }
 

@@ -73,7 +73,7 @@ export function UpdateCheck() {
 
   if (data.updateAvailable) {
     return (
-      <Alert className="shrink-0 border-[oklch(0.72_0.15_150)]/40 bg-[oklch(0.72_0.15_150)]/10">
+      <Alert role="status" className="shrink-0 border-primary/30 bg-accent">
         <TriangleAlert />
         <AlertDescription className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <span>{t("update-available", { latest: data.latest ?? "?" })}</span>
@@ -90,10 +90,10 @@ export function UpdateCheck() {
   }
 
   return (
-    <div className="flex shrink-0 flex-wrap items-center gap-2 text-sm text-muted-foreground">
+    <div className="version-check">
       <Button size="sm" variant="ghost" onClick={check} disabled={checking}>
         <RefreshCw className={`size-4 ${checking ? "animate-spin" : ""}`} />
-        {t("btn-refresh")}
+        检查插件更新
       </Button>
     </div>
   );

@@ -58,6 +58,7 @@ export type ConfigField = {
   choiceLabels?: Readonly<Record<string, string>>;
   min?: number;
   max?: number;
+  decimal?: boolean;
   /** Numeric fields where the empty string is meaningful (0 = auto). */
   allowZero?: boolean;
 };
@@ -99,7 +100,7 @@ export type ConfigAction = {
    * on the surface mem-plus has; it sits in the promotion group because what it
    * deletes is exactly what that group writes.
    */
-  readonly action: "reindexWithVectors" | "forgetSessions";
+  readonly action: "reindexWithVectors" | "forgetSessions" | "archiveMemory";
 };
 
 /** True for a heading entry, which carries no setting. */
@@ -119,10 +120,10 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
     // then the file the one local model loads from, and only then how the machine runs
     // it. The hardware settings used to sit above the file paths, which reads backwards.
     fields: [
-      { heading: "抽取" },
+      { heading: "记忆生成" },
       {
         key: "model.hostedModel",
-        label: "OpenCode 模型",
+        label: "记忆生成模型",
         // A picker, not a text box: the value is `providerID/modelID`, and there
         // is no way to guess it. OpenCode can list what it has, so the page asks.
         kind: "modelRef",
@@ -130,9 +131,9 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
         // One picker, two consumers: extraction and the pre-compaction flush both
         // run through `captureDeps`, which is built from this key. The flush used
         // to have its own `flush.model`; see plugin/src/flush-config.ts.
-        help: "留空则沿用 OpenCode 默认模型。抽取与压缩前落盘共用此值。",
+        help: "用于提炼对话、压缩前保存要点和整理日记。这里的选择只影响 mem-plus。",
       },
-      { heading: "文件" },
+      { heading: "向量检索" },
       {
         key: "model.dir",
         label: "模型目录",
@@ -142,7 +143,7 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
       },
       {
         key: "model.embedPath",
-        label: "嵌入模型",
+        label: "向量模型文件",
         // A dropdown over the files the resolved models directory actually holds,
         // not a free-text path: the file has to exist for vectors to work, so
         // picking one that is really there beats typing a path from memory.
@@ -157,10 +158,10 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
       },
       {
         key: "model.embed",
-        label: "向量检索",
+        label: "按语义查找记忆",
         kind: "boolean",
         defaultValue: true,
-        help: "关闭后索引不含向量，仅关键词检索。",
+        help: "需要本地向量模型。关闭后仍能用关键词检索，已存的向量不会因此删除。",
       },
       {
         // Not a setting: a control the page draws, placed right after the switch that
@@ -168,10 +169,10 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
         // embedding model lives, and a button about the model belongs next to it.
         action: "reindexWithVectors",
       },
-      { heading: "运行" },
+      { heading: "硬件与日志" },
       {
         key: "model.gpu",
-        label: "GPU 后端",
+        label: "显卡偏好",
         kind: "enum",
         choices: ["auto", "discrete", "integrated"],
         // The values name the class of card, not a backend: "do I have a discrete
@@ -185,7 +186,7 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
           integrated: "核显",
         },
         defaultValue: "auto",
-        help: "无 CPU 回退：独显优先于核显，两者均不可用时服务拒绝启动。独显仅尝试 NVIDIA 与 Apple 后端；AMD/Intel 独显走 vulkan，请选「自动」。",
+        help: "一般选自动。没有可用显卡时，请在「向量引擎」中选择 CPU。",
       },
       {
         key: "model.gpuLayers",
@@ -210,7 +211,8 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
       },
       {
         key: "model.vramPadding",
-        label: "显存预留",
+        decimal: true,
+        label: "预留显存（GB）",
         // `null` is the first defaultValue of its kind: the default here is not a
         // value the file can hold, it is "the key is absent and the engine does
         // what it always does" (llama-server's own --fit target, a 1024 MiB margin;
@@ -223,23 +225,7 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
         defaultValue: null,
         min: 0,
         max: 64,
-        help: "额外预留的显存，单位 GB。显卡同时运行其他程序时调大，防止向量模型占用超出预留。引擎自身的 auto 仅参考打分那一刻的空闲量。",
-      },
-      {
-        key: "model.contextSize",
-        label: "上下文",
-        kind: "number",
-        defaultValue: 16384,
-        min: 512,
-        max: 262144,
-      },
-      {
-        key: "model.maxNewTokens",
-        label: "生成上限",
-        kind: "number",
-        defaultValue: 512,
-        min: 32,
-        max: 8192,
+        help: "留空由引擎决定。显卡还要运行其他程序时，可适当调高。",
       },
       {
         key: "model.threads",
@@ -249,13 +235,14 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
         min: 0,
         max: 128,
         allowZero: true,
-        help: "0 表示由运行时决定。推理在 GPU 上执行，此值仅影响主机侧工作。",
+        help: "填 0 由向量引擎自动分配。",
       },
       {
         key: "model.logLevel",
         label: "日志级别",
         kind: "enum",
         choices: ["silent", "warn", "info", "debug"],
+        choiceLabels: { silent: "静默", warn: "警告", info: "一般信息", debug: "调试" },
         defaultValue: "warn",
       },
       // The other three namespaces, in the same form. They were config-file-only
@@ -265,13 +252,13 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
       // page adds is the same thing it added for `model.*` -- the reader's own
       // default and bounds, an is-default badge, and no way to typo a key name
       // into the file and have it silently mean nothing.
-      { heading: "服务" },
+      { heading: "向量服务" },
       {
         key: "service.url",
         label: "服务地址",
         kind: "text",
         defaultValue: "",
-        help: "留空则自动发现端口上的推理服务，没有就自行启动。填了它表示使用你自己起的服务，插件不再启动。",
+        help: "使用插件自带服务时留空。填写地址后，将连接你自行管理的向量服务。",
       },
       {
         key: "service.host",
@@ -286,18 +273,18 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
         defaultValue: 4748,
         min: 1,
         max: 65535,
-        help: "推理服务的起始端口，被占用时递增。网页占用 4747，两者不会冲突。",
+        help: "默认从 4748 开始查找可用端口。",
       },
       {
         key: "service.autostart",
         label: "自动启动",
         kind: "boolean",
         defaultValue: true,
-        help: "关闭后，没有服务在听时插件不会自行拉起推理进程。",
+        help: "允许在需要向量检索时启动本地服务。",
       },
       {
         key: "service.idleMinutes",
-        label: "空闲退出",
+        label: "空闲退出（分钟）",
         kind: "number",
         defaultValue: 30,
         min: 0,
@@ -306,28 +293,21 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
       },
       {
         key: "service.startTimeoutMs",
-        label: "启动超时",
+        label: "启动超时（毫秒）",
         kind: "number",
         defaultValue: 30000,
         min: 1000,
         max: 300000,
-        help: "等待新启动的服务报健康的最长时间，单位毫秒。超时时日志输出 `service did not become healthy`。",
+        help: "等待本地服务就绪的最长时间。模型加载较慢时可以调高。",
       },
       {
         key: "service.pauseOnBattery",
         label: "电池时暂停",
         kind: "boolean",
         defaultValue: true,
-        help: "用电池时不自动启动推理服务、暂停全部后台向量嵌入（已排队的文档插电后续跑）；已运行服务上的单条查询嵌入不受影响，服务空闲后自行退出。关闭后电池上照常嵌入。仅 Windows 生效。",
+        help: "Windows 使用电池时暂停后台向量任务，也不自动启动引擎。已加载的模型仍可响应查询。",
       },
-      { heading: "网页" },
-      {
-        key: "web.enabled",
-        label: "启用",
-        kind: "boolean",
-        defaultValue: true,
-        help: "关闭后不开启 4747 端口。agent 不需要此页面，仅面向人类用户。",
-      },
+      { heading: "记忆浏览器" },
       {
         key: "web.port",
         label: "端口",
@@ -335,7 +315,7 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
         defaultValue: 4747,
         min: 1,
         max: 65535,
-        help: "被占用时自动向上查找，实际端口见日志 `memory browser at` 一行。",
+        help: "默认 4747。端口被占用时会顺延，实际地址记录在 mem-plus.log 中。",
       },
       {
         key: "web.host",
@@ -351,13 +331,13 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
         defaultValue: "",
         help: "",
       },
-      { heading: "文档语料" },
+      { heading: "参考文档" },
       {
         key: "wiki.enabled",
-        label: "启用语料",
+        label: "索引参考文档",
         kind: "boolean",
         defaultValue: true,
-        help: "关闭后 wiki 目录的文件不进索引，memory_wiki_import 不再注册。",
+        help: "让助手按需检索文档目录里的资料。文档与对话记忆分开存放。",
       },
       {
         key: "wiki.dir",
@@ -376,14 +356,14 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
       { heading: "深度召回" },
       {
         key: "recall.enabled",
-        label: "启用",
+        label: "允许主动查找往事",
         kind: "boolean",
         defaultValue: true,
-        help: "问题中出现召回意图（如「之前怎么做的」「查一下」）时，自动派一轮带工具的检索。",
+        help: "允许助手在回答前额外查找相关记忆，例如你问“上次是怎么解决的？”时。",
       },
       {
         key: "recall.mode",
-        label: "模式",
+        label: "何时查找",
         kind: "enum",
         choices: ["escalate", "always", "off"],
         choiceLabels: {
@@ -392,24 +372,25 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
           off: "关闭",
         },
         defaultValue: "escalate",
-        help: "escalate 仅在提问像是要找记忆时才召回；always 每轮都召回，更准也更费。",
+        help: "按意图只在需要回忆时查找。每轮都查会增加等待时间和模型用量。",
       },
       {
         key: "recall.promptStyle",
         label: "提示风格",
         kind: "enum",
-        choices: ["balanced", "strict", "contextual", "recall-heavy", "precision-heavy"],
+        choices: ["balanced", "strict", "contextual", "recall-heavy", "precision-heavy", "preference-only"],
+        choiceLabels: { balanced: "均衡", strict: "只看当前问题", contextual: "结合上下文", "recall-heavy": "扩大范围", "precision-heavy": "优先准确", "preference-only": "只找偏好" },
         defaultValue: "balanced",
-        help: "balanced 不额外加话术（上游如此）。precision-heavy 更克制，recall-heavy 更主动。",
+        help: "决定哪些历史信息值得带入本轮对话。",
       },
       {
         key: "recall.timeoutMs",
-        label: "超时",
+        label: "查找超时（毫秒）",
         kind: "number",
         defaultValue: 15000,
         min: 250,
         max: 120000,
-        help: "深度召回整体的最长等待，毫秒。超时记一次，连续超时触发熔断。",
+        help: "超过等待时间后，本轮跳过深度召回。",
       },
       {
         key: "recall.maxSummaryChars",
@@ -422,7 +403,7 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
       },
       {
         key: "recall.circuitBreakerMaxTimeouts",
-        label: "熔断阈值",
+        label: "连续超时次数",
         kind: "number",
         defaultValue: 3,
         min: 1,
@@ -431,31 +412,32 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
       },
       {
         key: "recall.circuitBreakerCooldownMs",
-        label: "熔断冷却",
+        label: "暂停时长（毫秒）",
         kind: "number",
         defaultValue: 60000,
         min: 5000,
         max: 600000,
-        help: "熔断后暂停的时间，单位毫秒。按模型计，不按会话。",
+        help: "同一模型连续超时后，暂停使用它查找记忆的时间。",
       },
-      { heading: "相关性推送" },
+      { heading: "自动带入" },
       // `recallPush.*` 读的是配置根的 `recallPush` 对象（plugin/src/recall-push.ts 的
       // readRecallPushConfig 一级合并），不是 `recall.*` 的子键。
       {
         key: "recallPush.enabled",
-        label: "启用",
+        label: "自动补充相关记忆",
         kind: "boolean",
         defaultValue: true,
-        help: "每轮按相关性把已晋升记忆推给模型（不要求提问里有召回意图）。与深度召回、触发召回互不重复：任一通道已发言则不推。",
+        help: "向量模型已加载时，按当前话题补充相关的长期记忆。已有其他召回结果时跳过。",
       },
       {
         key: "recallPush.minScore",
-        label: "最低融合分",
+        label: "最低相关度",
         kind: "number",
+        decimal: true,
         defaultValue: 0.45,
         min: 0,
-        max: 1,
-        help: "0.45 是本机 bge-m3 语料实测的零误报拐点（正例 5/6 推送、反例 0/10；反例最高 0.411、过线正例最低 0.457）。调低增召回但会放行 0.411 一类的噪声，调高更安静。换语料或换嵌入模型后需重新标定。",
+        max: 1 - Number.EPSILON / 2,
+        help: "可填 0 到 1 之间的小数，不含 1。调高会减少无关推送，调低会召回更多记忆。",
       },
       {
         key: "recallPush.maxItems",
@@ -463,21 +445,22 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
         kind: "number",
         defaultValue: 3,
         min: 1,
-        max: 10,
-        help: "单轮最多推几条记忆。",
+        max: 8,
+        help: "每轮最多推送 1 到 8 条记忆。",
       },
-      { heading: "长期记忆晋升" },
+      { heading: "长期记忆" },
       {
         key: "promotion.enabled",
-        label: "启用",
+        label: "自动整理长期记忆",
         kind: "boolean",
         defaultValue: true,
-        help: "每天第一个结束的对话触发一轮晋升，把够格的日常条目写进 MEMORY.md。",
+        help: "每日整理时，将符合条件的日常记录写进全局 MEMORY.md。",
       },
       {
         key: "promotion.minScore",
         label: "最低分",
         kind: "number",
+        decimal: true,
         defaultValue: 0.5,
         min: 0,
         max: 1,
@@ -485,7 +468,7 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
         // MEM_PLUS_PROMOTION_MIN_SCORE (0.5), measured against the live store where 0.75
         // rejected 82/82 entries and no promotion ever ran. The count gates below still
         // carry upstream's 3/3.
-        help: "加权总分下限。默认 0.5：上游 0.75 是按「3 天/3 个不同查询的耐用事实得 0.750-0.756」标定的，本机小语料实测 82 条全被拦下、晋升一次没跑过，故调低；召回次数门槛（3 次/3 个查询）不变。",
+        help: "达到这个分数后，还要满足召回次数和不同查询数的要求，才会写入长期记忆。",
       },
       {
         key: "promotion.minRecallCount",
@@ -517,14 +500,28 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
       },
       {
         key: "promotion.maxAgeDays",
-        label: "最长天数",
+        label: "候选记录最长天数",
         kind: "number",
         defaultValue: -1,
         min: -1,
         max: 3650,
-        help: "超过这么多天的条目不再晋升。-1 = 不限。",
+        help: "早于这个期限的记录不再进入长期记忆。填 -1 不限时间。",
       },
-      { action: "forgetSessions" },
+      { heading: "保留期限" },
+      {
+        key: "archive.retentionDays", label: "保留自然日", kind: "number", defaultValue: 0,
+        min: 0, max: 36500, allowZero: true,
+        help: "填 0 关闭自动归档，启用时至少保留 3 天。每个项目至少保留最近 50 条快照和 20 条提炼记录。归档可在数据管理中恢复。",
+      },
+      {
+        key: "archive.runAt", label: "每日检查时间", kind: "text", defaultValue: "03:00",
+        help: "使用本机的 24 小时制时间，例如 03:00。",
+      },
+      { heading: "查找与排序" },
+      { key: "search.timeExpansion", label: "识别相对日期", kind: "boolean", defaultValue: true,
+        help: "助手搜索时，把“上周”“昨天”等说法换算为日期范围。" },
+      { key: "search.halfLifeDays", label: "时间权重半衰期（天）", kind: "number", min: 1, defaultValue: 30,
+        help: "混合检索中，普通记录每经过这段时间，时间权重减半。调大可让旧记录更容易被找到。" },
     ],
   },
 ];

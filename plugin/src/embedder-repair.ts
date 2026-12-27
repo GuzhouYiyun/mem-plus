@@ -35,6 +35,8 @@ export type EmbedderRepairParams = {
   readonly embedderId: string;
   readonly serviceReady: () => Promise<boolean>;
   readonly log: (message: string, detail?: unknown) => void;
+  /** Cancellation belongs to the caller that starts this process-wide pass. */
+  readonly signal?: AbortSignal;
 };
 
 /**
@@ -65,7 +67,8 @@ export type EmbedderRepairParams = {
  * `startEmbedderRepair`，并发来两次只跑一次。
  */
 async function repairEmbedder(params: EmbedderRepairParams): Promise<RepairOutcome> {
-  const { db, retrieval, embedderId, serviceReady, log } = params;
+  const { db, retrieval, embedderId, serviceReady, log, signal } = params;
+  signal?.throwIfAborted();
   let stale = staleEmbedderModels(db, embedderId);
   let missing = missingVectorCount(db, embedderId);
   if (stale.length === 0 && missing === 0) return { status: "clean", rounds: 0, stale: 0, missing: 0 };
@@ -82,7 +85,9 @@ async function repairEmbedder(params: EmbedderRepairParams): Promise<RepairOutco
       `, ${missing} chunk(s) without vectors -- background re-embed starting`,
   );
 
-  if (!(await serviceReady())) {
+  const ready = await serviceReady();
+  signal?.throwIfAborted();
+  if (!ready) {
     log(
       "embedder repair postponed: embedding service not ready -- stale rows stay " +
         "invisible to vector search until a later start repairs them",
@@ -94,6 +99,7 @@ async function repairEmbedder(params: EmbedderRepairParams): Promise<RepairOutco
   const BUDGET = 500;
   let rounds = 0;
   while (rounds < MAX_ROUNDS && (stale.length > 0 || missing > 0)) {
+    signal?.throwIfAborted();
     const prevStale = stale.length;
     const prevMissing = missing;
     rounds += 1;
@@ -101,17 +107,23 @@ async function repairEmbedder(params: EmbedderRepairParams): Promise<RepairOutco
     // 后台修复没有 agent/session/message/call，branded id 字段给一次 cast，
     // 其余字段照实拼——同 web 端 reindex 包装的取舍（工具将来多读一个字段
     // 会先在编译期在这里报错）。
-    await tool.execute(
-      { embed: true, embedBudget: BUDGET },
-      {
-        agent: "mem-plus-repair" as never,
-        signal: new AbortController().signal,
-        progress: async () => {},
-        sessionID: "repair" as never,
-        messageID: "repair" as never,
-        id: "repair" as never,
-      },
-    );
+    try {
+      await tool.execute(
+        { embed: true, embedBudget: BUDGET },
+        {
+          agent: "mem-plus-repair" as never,
+          signal: signal ?? new AbortController().signal,
+          progress: async () => {},
+          sessionID: "repair" as never,
+          messageID: "repair" as never,
+          id: "repair" as never,
+        },
+      );
+    } catch (error) {
+      signal?.throwIfAborted();
+      throw error;
+    }
+    signal?.throwIfAborted();
     stale = staleEmbedderModels(db, embedderId);
     missing = missingVectorCount(db, embedderId);
     if (stale.length === 0 && missing === 0) break;
@@ -149,8 +161,22 @@ export function startEmbedderRepair(params: EmbedderRepairParams): Promise<Repai
 }
 
 /** Auto-trigger entry: the first window with real work starts it, once. */
-export function startEmbedderRepairOnce(params: EmbedderRepairParams): void {
-  if (embedderRepairStarted) return;
+export function startEmbedderRepairOnce(params: EmbedderRepairParams): Promise<RepairOutcome> | undefined {
+  if (embedderRepairStarted) return embedderRepairInFlight ?? undefined;
+  const ownsPass = embedderRepairInFlight === null;
   embedderRepairStarted = true;
-  void startEmbedderRepair(params).catch((error) => params.log("embedder repair failed", error));
+  const pending = startEmbedderRepair(params);
+  void pending.then(
+    () => {
+      if (ownsPass && params.signal?.aborted) embedderRepairStarted = false;
+    },
+    (error) => {
+      if (params.signal?.aborted && error === params.signal.reason) {
+        if (ownsPass) embedderRepairStarted = false;
+        return;
+      }
+      params.log("embedder repair failed", error);
+    },
+  );
+  return pending;
 }

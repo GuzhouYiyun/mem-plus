@@ -43,7 +43,8 @@ import {
   remapChunkLines,
   type MemoryChunk,
 } from "../../packages/memory-host-sdk/src/host/markdown-chunks.js";
-import { fromMarkdown } from "mdast-util-from-markdown";
+import { parse, preprocess } from "micromark";
+import { subtokenize } from "micromark-util-subtokenize";
 import {
   extractCuratedEntryRecallMetadata,
   stripMemoryAnnotationCarriers,
@@ -52,6 +53,7 @@ import { CURATED_SOURCE, type MemPlusSource } from "./memory-corpus.js";
 
 /** A chunk plus the recall annotations upstream reads from the lines it spans. */
 export type ChunkWithRecall = MemoryChunk & {
+  readonly snapshotRole?: SnapshotRole;
   readonly importance: number | null;
   readonly triggers: string | null;
   readonly projectKey: string | null;
@@ -62,7 +64,62 @@ export const DEFAULT_MEMORY_CHUNKING = { tokens: 400, overlap: 80 } as const;
 
 // Independent of upstream's chunker: changing this Markdown adapter must also
 // refresh sources whose bytes, timestamps and embedding model did not change.
-const SNAPSHOT_PROJECTION_VERSION = 1;
+const SNAPSHOT_PROJECTION_VERSION = 2;
+
+export type SnapshotRole = "user" | "assistant" | "tool" | "mixed";
+
+// CommonMark §3: block structure precedes inline parsing. Expand document
+// chunks into flow tokens once, as in micromark's first postprocess pass.
+// Keep containers opaque: quoted headings must never change speaker. Other
+// blocks still delimit tool suffixes, even when we don't need their contents.
+function snapshotBlocks(content: string) {
+  const events = parse().document().write(preprocess()(content, undefined, true));
+  subtokenize(events);
+  const blocks: { type: string; first: number; last: number }[] = [];
+  let depth = 0;
+  for (const [kind, token] of events) {
+    if (kind === "exit") { depth--; continue; }
+    if (depth++ !== 0) continue;
+    const type = token.type;
+    if (type === "lineEnding" || type === "lineEndingBlank" || type === "linePrefix" || type === "lineSuffix") continue;
+    blocks.push({ type, first: token.start.line, last: token.end.line });
+  }
+  return blocks;
+}
+
+// A role describes the rendered transcript, never authority to update a user
+// profile. Keep physical line numbers even when a tool spans many FTS chunks.
+export function snapshotRoles(content: string) {
+  if (!/^<!-- mem-plus-session:[A-Za-z0-9_-]{1,160} -->\r?\n/u.test(content)) return undefined;
+  return blockRoles(content.split(/\r?\n/u), snapshotBlocks(content));
+}
+
+function blockRoles(lines: string[], nodes: ReturnType<typeof snapshotBlocks>) {
+  const roles: SnapshotRole[] = [];
+  let start = 1;
+  let role: SnapshotRole = "mixed";
+  for (const node of nodes) {
+    if (node.type !== "atxHeading") continue;
+    const line = node.first;
+    const raw = lines[line - 1]!;
+    const message = /^## (?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z|unknown) · (user|assistant)$/u.exec(raw);
+    const tool: boolean = role !== "user" && /^### tool `[^`\r\n]+`$/u.test(raw);
+    if (!message && !tool) continue;
+    while (start < line) roles[start++] = role;
+    role = tool ? "tool" : message![1] === "user" ? "user" : "assistant";
+  }
+  while (start <= lines.length) roles[start++] = role;
+  return roles;
+}
+
+export function snapshotRangeRole(roles: SnapshotRole[], from: number, to: number): SnapshotRole {
+  let role = roles[from] ?? "mixed";
+  for (let line = from; line <= to; line++) {
+    if (roles[line] === "tool") return "tool";
+    if (roles[line] !== role) role = "mixed";
+  }
+  return role;
+}
 
 /** Per-source completion marker; a partial scan must not mark other files current. */
 export function chunkingMetadataKey(source: MemPlusSource, relativePath: string): string {
@@ -87,17 +144,18 @@ export function chunkingIdentity(chunking: { readonly tokens: number; readonly o
  * Raw snapshot bytes, source hashes and provenance are untouched. Snapshot header and
  * attachment text remain: this adapter does not reproduce the whole JSONL export.
  */
-function projectSnapshotTools(content: string): { content: string; lineMap?: number[] } {
+function projectSnapshotTools(content: string): { content: string; lineMap?: number[]; roles?: SnapshotRole[] } {
   const lines = content.replace(/\r\n/gu, "\n").split("\n");
   if (!/^<!-- mem-plus-session:[A-Za-z0-9_-]{1,160} -->$/u.test(lines[0] ?? "")) {
     return { content };
   }
-  const nodes = fromMarkdown(content).children;
-  const rawLine = (index: number) => lines[(nodes[index]?.position?.start.line ?? 0) - 1] ?? "";
-  const messageRole = (index: number) => nodes[index]?.type === "heading"
+  const nodes = snapshotBlocks(content);
+  const roles = blockRoles(lines, nodes);
+  const rawLine = (index: number) => lines[(nodes[index]?.first ?? 0) - 1] ?? "";
+  const messageRole = (index: number) => nodes[index]?.type === "atxHeading"
     ? /^## (?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z|unknown) · (user|assistant)$/u.exec(rawLine(index))?.[1]
     : undefined;
-  const isTool = (index: number) => nodes[index]?.type === "heading" &&
+  const isTool = (index: number) => nodes[index]?.type === "atxHeading" &&
     /^### tool `[^`\r\n]+`$/u.test(rawLine(index));
   const removed = new Set<number>();
   for (let start = 0; start < nodes.length; start++) {
@@ -118,33 +176,34 @@ function projectSnapshotTools(content: string): { content: string; lineMap?: num
       // renderToolPart emits optional JSON input and optional plain output.
       for (const lang of ["json", null]) {
         const node = nodes[cursor];
-        if (node?.type !== "code" || (node.lang ?? null) !== lang || node.meta) continue;
-        const first = node.position!.start.line - 1;
-        const last = node.position!.end.line - 1;
-        if (lines[first] !== (lang ? "```json" : "```") || lines[last] !== "```" || first === last) break;
+        if (node?.type !== "codeFenced") continue;
+        const first = node.first - 1;
+        const last = node.last - 1;
+        if (lines[first] !== (lang ? "```json" : "```")) continue;
+        if (lines[last] !== "```" || first === last) break;
         cursor++;
       }
       if (cursor < suffixEnd && !isTool(cursor)) break;
     }
     if (cursor !== suffixEnd) continue;
-    let firstLine = nodes[toolStart]!.position!.start.line - 1;
-    const headerLine = nodes[start]!.position!.start.line - 1;
+    let firstLine = nodes[toolStart]!.first - 1;
+    const headerLine = nodes[start]!.first - 1;
     // collectRawSessionText returns null for tool-only messages upstream. Their
     // renderer headers must not become empty vector candidates in this adapter.
     const hasBody = lines.slice(headerLine + 1, firstLine).some((line, index) =>
       line.trim().length > 0 && !(index === 0 && /^<!-- mem-plus-message:[A-Za-z0-9_-]{1,160} -->$/u.test(line)));
     if (!hasBody) firstLine = headerLine;
-    const lastLine = end < nodes.length ? nodes[end]!.position!.start.line - 1 : lines.length;
+    const lastLine = end < nodes.length ? nodes[end]!.first - 1 : lines.length;
     for (let line = firstLine; line < lastLine; line++) removed.add(line);
   }
-  if (removed.size === 0) return { content };
+  if (removed.size === 0) return { content, roles };
   const lineMap: number[] = [];
   const kept = lines.filter((_line, index) => {
     if (removed.has(index)) return false;
     lineMap.push(index + 1);
     return true;
   });
-  return { content: kept.join("\n"), lineMap };
+  return { content: kept.join("\n"), lineMap, roles };
 }
 
 /**
@@ -157,13 +216,18 @@ function chunkProjectedMarkdown(
   content: string,
   chunking: { tokens: number; overlap: number; perEntry: boolean },
   lineMap: number[] | undefined,
+  roles?: SnapshotRole[],
 ): MemoryChunk[] {
-  if (!lineMap) return chunkMarkdown(content, chunking);
+  if (!lineMap && !roles) return chunkMarkdown(content, chunking);
   const lines = content.split("\n");
   const chunks: MemoryChunk[] = [];
   let start = 0;
   for (let end = 1; end <= lines.length; end++) {
-    if (end < lines.length && lineMap[end] === lineMap[end - 1]! + 1) continue;
+    const prev = lineMap?.[end - 1] ?? end;
+    const next = lineMap?.[end] ?? end + 1;
+    // Never let overlap copy a tool into the following user message, or
+    // an assistant paraphrase into a chunk labelled as user speech.
+    if (end < lines.length && next === prev + 1 && roles?.[next] === roles?.[prev]) continue;
     for (const chunk of chunkMarkdown(lines.slice(start, end).join("\n"), chunking)) {
       chunk.startLine += start;
       chunk.endLine += start;
@@ -230,7 +294,7 @@ export function chunkMemorySource(params: {
   const baseChunks = chunkProjectedMarkdown(indexingContent, {
     ...(params.chunking ?? DEFAULT_MEMORY_CHUNKING),
     perEntry,
-  }, projected.lineMap).filter((chunk) => chunk.text.trim().length > 0);
+  }, projected.lineMap, projected.roles).filter((chunk) => chunk.text.trim().length > 0);
   const sourceLines =
     params.source === CURATED_SOURCE ? projected.content.replace(/\r\n/gu, "\n").split("\n") : [];
   const bySpan = new Map<string, ReturnType<typeof extractCuratedEntryRecallMetadata>>();
@@ -251,6 +315,9 @@ export function chunkMemorySource(params: {
     return Object.assign(chunk, metadata);
   });
   remapChunkLines(chunks, projected.lineMap);
+  if (projected.roles) for (const chunk of chunks) {
+    Object.assign(chunk, { snapshotRole: snapshotRangeRole(projected.roles, chunk.startLine, chunk.endLine) });
+  }
   return chunks;
 }
 

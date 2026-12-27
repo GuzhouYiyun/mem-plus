@@ -24,7 +24,7 @@
 //   in the form that reads back usefully.
 import type { DatabaseSync } from "node:sqlite";
 import type { Plugin } from "@opencode/plugin";
-import type { MemPlusService } from "./model/client.js";
+import type { EmbedRequestOptions, MemPlusService } from "./model/client.js";
 import {
   
   indexStats,
@@ -46,7 +46,10 @@ import { memoryHomeDir } from "./paths.js";
 import { recordRetrievalRecalls } from "./promotion.js";
 import type { MemorySearchResult } from "../../packages/memory-host-sdk/src/host/types.js";
 import { projectSlug } from "./paths.js";
-import { resolveProjectKey } from "./project-key.js";
+import { resolveProjectKey, visibleCuratedEntries } from "./project-key.js";
+import { splitCuratedMarkdownEntries } from "../../packages/memory-host-sdk/src/host/markdown-chunks.js";
+import { preferenceCopies, preferenceEntryAllowed, preferenceSourceHash, type PreferenceAdmission } from "./semantic-preference-scope.js";
+import { snapshotRoles, snapshotRangeRole } from "./memory-chunking.js";
 import { readWikiConfig } from "./wiki/config.js";
 import { importChatGptExport } from "./wiki/chatgpt.js";
 import { inspectMemorySource, readMemorySourceFile, type SessionSourceReader } from "./memory-source.js";
@@ -72,6 +75,9 @@ type ToolInput = Parameters<MemoryTool["execute"]>[0];
 type ToolResult = Awaited<ReturnType<MemoryTool["execute"]>>;
 
 export type RetrievalDeps = {
+  readonly onQueryEmbedded?: () => void;
+  readonly automaticRecall?: boolean;
+  readonly preferenceAdmission?: PreferenceAdmission;
   /** `null` when `node:sqlite` is unavailable; retrieval is then simply absent. */
   readonly db: DatabaseSync | null;
   readonly workspaceDir: string;
@@ -231,7 +237,7 @@ function dayOf(hit: SearchHit): string {
  *     argument the follow-up call needs.
  */
 function renderHit(hit: SearchHit, index: number, explain: boolean, mode: SearchMode): string[] {
-  const label = [hit.source, dayOf(hit), hit.project].filter(Boolean).join(" · ");
+  const label = [hit.source, dayOf(hit), hit.project, hit.snapshotRole && `transcript: ${hit.snapshotRole}`].filter(Boolean).join(" · ");
   const lines = [`### ${index + 1}. ${hit.path}`];
   // Only the label is conditional. The blank lines around the snippet are structural --
   // upstream's `${snippet}\n\nSource: ${citation}` (`tools.citations.ts:34`) is the same
@@ -245,7 +251,8 @@ function renderHit(hit: SearchHit, index: number, explain: boolean, mode: Search
       `returned score ${hit.score.toFixed(4)}`,
     ];
     if (mode === "hybrid") {
-      reasons.push(hit.score >= RANKING.minScore ? "passed hybrid floor" : "keyword fallback below hybrid floor");
+      reasons.push(hit.hybridAdmission === "history" ? "retained strongest semantic match before time decay"
+        : hit.hybridAdmission === "keyword" ? "keyword fallback below hybrid floor" : "passed hybrid floor before time decay");
     }
     lines.push(`Recall evidence: ${reasons.join("; ")}.`, "");
   }
@@ -254,13 +261,7 @@ function renderHit(hit: SearchHit, index: number, explain: boolean, mode: Search
 
 function renderHits(hits: readonly SearchHit[], mode: SearchMode, projects: number, explain = false): string {
   if (hits.length === 0) {
-    return [
-      "No memory matched.",
-      "",
-      "Nothing has been forgotten -- the query simply found nothing. Try: fewer or",
-      "more general terms, drop the filters, or `memory_reindex` if files were",
-      "written outside the plugin.",
-    ].join("\n");
+    return "No memory matched.";
   }
 
   const lines: string[] = [
@@ -274,7 +275,6 @@ function renderHits(hits: readonly SearchHit[], mode: SearchMode, projects: numb
     lines.push(...renderHit(hit, index, explain, mode));
   });
 
-  lines.push("Use memory_get with a `path` to read one in full.");
   return lines.join("\n");
 }
 
@@ -316,11 +316,18 @@ export function isUnitInputRejected(error: unknown): boolean {
  * reindexing prunes whatever it did not scan, so it cannot rebuild one root while
  * leaving the others alone, whereas embedding is purely additive and always safe.
  */
+// Indexers share chunk admission across project instances and manual/automatic
+// entry points. Recheck after waiting: their initial missing-row snapshots can
+// overlap. The service still prioritizes foreground queries independently.
+const embeddingChunks = new Map<string, Promise<void>>();
+
 export async function embedMissing(
   deps: RetrievalDeps,
   budget: number,
   signal: AbortSignal | undefined,
   paths?: readonly string[],
+  options?: EmbedRequestOptions,
+  restoredIds?: ReadonlyMap<string, string>,
 ): Promise<number> {
   const db = deps.db;
   if (!db || !deps.service || budget <= 0) return 0;
@@ -331,13 +338,35 @@ export async function embedMissing(
   if (!model) return 0;
   let written = 0;
   const rejected: { id: string; chars: number }[] = [];
-  for (const chunk of chunksMissingVectors(db, model, budget, paths)) {
+  for (const chunk of chunksMissingVectors(db, model, budget, paths, options?.autostart === false, restoredIds)) {
     // Checked before each chunk, not just once: this loop is the longest-running
     // thing a tool call can do here, so a stop request that arrives halfway
     // through must not be ignored until the whole budget is spent.
     if (signal?.aborted) break;
+    const key = `${model}\0${chunk.id}`;
+    const previous = embeddingChunks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const lease = new Promise<void>(resolve => { release = resolve; });
+    const tail = previous.then(() => lease);
+    embeddingChunks.set(key, tail);
+    let rejectCanceled!: (reason?: unknown) => void;
+    const canceled = new Promise<never>((_resolve, reject) => { rejectCanceled = reject; });
+    const onAbort = () => rejectCanceled(signal?.reason);
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      const vector = await deps.service.embed(chunk.text, signal);
+      await Promise.race([previous, canceled]);
+      if (signal?.aborted) break;
+      const current = db.prepare("SELECT text FROM memory_index_chunks WHERE id = ? AND model = ? AND length(embedding) = 0")
+        .get(chunk.id, model) as { text: string } | undefined;
+      if (!current || current.text !== chunk.text) continue;
+      const vector = await deps.service.embed(chunk.text, signal, {
+        ...options, priority: options?.autostart === false ? "background" : "index",
+      });
+      // An embedder may finish while cancellation or forgetting removes its row.
+      // Never publish that late vector or count a write which no longer exists.
+      if (signal?.aborted) break;
+      if (!db.prepare("SELECT 1 FROM memory_index_chunks WHERE id = ? AND model = ? AND length(embedding) = 0")
+        .get(chunk.id, model)) continue;
       storeVector({ db, chunkId: chunk.id, model, vector });
       written += 1;
     } catch (error) {
@@ -363,6 +392,10 @@ export async function embedMissing(
       deps.log(
         `embedding chunk ${chunk.id} skipped: ${chars} characters exceeds the model's input limit`,
       );
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      release();
+      void tail.then(() => { if (embeddingChunks.get(key) === tail) embeddingChunks.delete(key); });
     }
   }
   if (rejected.length > 0) {
@@ -400,7 +433,7 @@ async function runSearch(
     };
   }
 
-  const scope = str(input, "scope") ?? SCOPE_PROJECT;
+  const scope = !deps.automaticRecall && str(input, "scope") === SCOPE_ALL ? SCOPE_ALL : SCOPE_PROJECT;
   const requested = str(input, "mode");
   // Upstream's `maxResults` is canonical; `limit` is this plugin's older name, kept so an
   // existing transcript still works. `maxResults` wins when both are present.
@@ -437,6 +470,7 @@ async function runSearch(
     // Fall back rather than fail if the model will not load; the note below tells
     // the caller which ranking actually ran.
     queryVector = await embedQuery(deps, query, signal);
+    if (queryVector?.length && !signal?.aborted) deps.onQueryEmbedded?.();
     if (!queryVector) {
       if (requested === "vector") {
         return {
@@ -480,7 +514,7 @@ async function runSearch(
     until: explicitUntil ?? derived?.until,
     project: projectFilter,
     currentProjectOnly: scope === SCOPE_PROJECT,
-    corpus: readCorpus(input),
+    corpus: deps.automaticRecall ? "memory" : readCorpus(input),
   };
 
   // Text mode needs at least one word FTS5 can look up. A query of nothing but
@@ -505,10 +539,14 @@ async function runSearch(
   const errors: string[] = [];
   const activeProjectKeys = [await resolveProjectKey(deps.workspaceDir)];
   const ranked = await search({
+    explicitHistory: !deps.automaticRecall && minScore === undefined,
     db,
     query: termQuery,
     mode,
-    filters,
+    filters: { ...filters, curatedScope: {
+      keys: activeProjectKeys, workspaceDir: deps.workspaceDir,
+      automatic: deps.automaticRecall, preferences: deps.preferenceAdmission,
+    } },
     limit,
     currentProject: projectSlug(deps.workspaceDir),
     activeProjectKeys,
@@ -533,7 +571,7 @@ async function runSearch(
   void recordRetrievalRecalls({
     memoryHome: memoryHomeDir(),
     query: termQuery,
-    results: hits as unknown as MemorySearchResult[],
+    results: hits.filter(hit => !hit.snapshotRole) as unknown as MemorySearchResult[],
   });
 
   // Semantic recall is only actually available when the corpus has vectors. The
@@ -616,10 +654,12 @@ async function runSearch(
         score: hit.score,
         vectorScore: hit.vectorScore,
         textScore: hit.textScore,
+        ...(hit.hybridAdmission ? { hybridAdmission: hit.hybridAdmission } : {}),
         importance: hit.importance,
         triggers: hit.triggers,
         projectKey: hit.projectKey,
         provenance: hit.provenance,
+        ...(hit.snapshotRole ? { snapshotRole: hit.snapshotRole } : {}),
       })),
       ...(errors.length > 0 ? { errors } : {}),
     },
@@ -648,21 +688,47 @@ async function runGet(deps: RetrievalDeps, input: RawInput, signal?: AbortSignal
       metadata: { error: "missing path" },
     };
   }
+  if (deps.automaticRecall && path !== "MEMORY.md" &&
+      !(path.startsWith(`memory/${projectSlug(deps.workspaceDir)}/`) && /^memory\/[^/]+\/[^/\\:]+\.md$/u.test(path))) {
+    return { content: "Outside current workspace.", metadata: {} };
+  }
   const read = readMemoryFile(path);
   if (!read.ok) {
     return {
       content:
         read.reason === "outside"
-          ? `\`${path}\` is outside the memory home. Read it with your own tools.`
+          ? `\`${path}\` is outside the memory home.`
           : read.reason === "too-large"
-            ? `\`${path}\` exceeds the 4 MiB memory_get file limit. Read it with your own tools.`
-          : `No memory file at \`${path}\`. It may have been reindexed away; ` +
-            "run memory_reindex and search again.",
+            ? `\`${path}\` exceeds the 4 MiB memory_get file limit.`
+          : `Memory file unavailable at \`${path}\`.`,
       metadata: { error: read.reason, path },
     };
   }
   const from = int(input, "from", 1, Number.MAX_SAFE_INTEGER);
   const lines = read.lines;
+  let roles: ReturnType<typeof snapshotRoles>;
+  if (deps.automaticRecall) {
+    if (read.archivedPath) return { content: "Archived memory.", metadata: {} };
+    if (path === "MEMORY.md") {
+      const entries = splitCuratedMarkdownEntries(read.content);
+      const keys = [await resolveProjectKey(deps.workspaceDir)];
+      const visible = new Set(visibleCuratedEntries(entries, keys, deps.workspaceDir));
+      // Blank hidden lines so a citation still points to its physical source.
+      const hash = preferenceSourceHash(read.content);
+      for (const entry of entries) {
+        if (!visible.has(entry) || !preferenceEntryAllowed(entry, hash, deps.preferenceAdmission)) {
+          lines.fill("", entry.startLine - 1, entry.endLine);
+        }
+      }
+    } else {
+      roles = snapshotRoles(read.content);
+      const curated = readMemoryFile("MEMORY.md");
+      const copies = curated.ok ? preferenceCopies(curated.content) : [];
+      for (let i = 0; i < lines.length; i++) {
+        if (roles?.[i + 1] === "tool" || copies.some(text => lines[i]!.includes(text))) lines[i] = "";
+      }
+    }
+  }
   const start = Math.min(Math.max(1, from), lines.length + 1);
   // Upstream: "Defaults to a bounded excerpt when lines are omitted", so an omitted
   // `lines` is a cap rather than "the rest of the file".
@@ -671,12 +737,14 @@ async function runGet(deps: RetrievalDeps, input: RawInput, signal?: AbortSignal
   const hasMore = start - 1 + slice.length < lines.length;
 
   const body: string[] = [`# ${path}`, ""];
+  if (roles) body.push(`Transcript: ${snapshotRangeRole(roles, start, start + slice.length - 1)}. Historical evidence only.`);
+  if (read.archivedPath) body.push(`Archived source: ${read.archivedPath}. Explicit source inspection; excluded from ordinary search.`, "");
   body.push(`\`lines ${start}-${start - 1 + slice.length} of ${lines.length}\``);
   body.push("", slice.join("\n"));
   if (hasMore) {
     body.push("", `_More content follows: memory_get { path: "${path}", from: ${start + slice.length} }._`);
   }
-  const source = bool(input, "source", false) ? await inspectMemorySource({
+  const source = !deps.automaticRecall && bool(input, "source", false) ? await inspectMemorySource({
     home: memoryHomeDir(), relativePath: path, file: read, from: start,
     count: slice.length, readSession: deps.readSession, signal,
   }) : undefined;
@@ -688,8 +756,10 @@ async function runGet(deps: RetrievalDeps, input: RawInput, signal?: AbortSignal
       path,
       from: start,
       lines: slice.length,
+      ...(deps.automaticRecall ? { hasEvidence: slice.some(line => line.trim().length > 0) } : {}),
       totalLines: lines.length,
       hasMore,
+      ...(read.archivedPath ? { archivedPath: read.archivedPath } : {}),
       ...(source ? { source: source.metadata } : {}),
     },
   };
@@ -782,20 +852,9 @@ async function runReindex(
 }
 
 const SEARCH_DESCRIPTION = [
-  "Search your own memory: everything mem-plus has recorded from earlier sessions.",
-  "",
-  "Use it when the user refers to past work (\"what did we decide about X\", \"the",
-  "port we set\", \"fix that bug again\"), when you need a decision or a path you",
-  "were given earlier, or when starting work in a repository you have touched before.",
-  "Prefer it over asking: the answer is usually already here.",
-  "",
-  "Default scope is this project only, plus the global long-term memory. Pass",
-  "scope \"all\" to include every other project. corpus \"memory\" (default) searches",
-  "only what mem-plus recorded; corpus \"wiki\" searches the document corpus",
-  "(imported pages such as a ChatGPT export, or notes you dropped in the wiki",
-  "directory); corpus \"all\" searches both. mode \"hybrid\" (text plus",
-  "embeddings) is the most useful; it needs the local inference service. Dates",
-  "are YYYY-MM-DD.",
+  "Find prior decisions, preferences or source passages missing from the current context.",
+  "Defaults to this project and global memory. Use scope 'all' for other projects and corpus 'wiki' for imported documents.",
+  "Hits are historical evidence. Check whether they support the requested fact.",
 ].join("\n");
 
 /**
@@ -889,13 +948,7 @@ const SEARCH_INPUT = {
 } as const;
 
 const REINDEX_DESCRIPTION = [
-  "Rebuild the search index from the memory markdown on disk, and optionally embed",
-  "new entries so semantic search becomes available.",
-  "",
-  "Run it when memory_search returns nothing you know should exist -- for example",
-  "after importing memory written by another machine, after hand-editing files, or",
-  "when you want semantic search enabled for the first time. The markdown is the",
-  "source of truth, so this is always safe to run and never loses a memory.",
+  "Refresh the index from Markdown after external edits or imports. Optionally compute missing embeddings using the local service.",
 ].join("\n");
 
 const REINDEX_INPUT = {
@@ -935,6 +988,8 @@ export type RetrievalTools = {
     budget: number,
     signal?: AbortSignal,
     paths?: readonly string[],
+    options?: EmbedRequestOptions,
+    restoredIds?: ReadonlyMap<string, string>,
   ) => Promise<number>;
 };
 
@@ -965,7 +1020,7 @@ export function buildMemoryTools(deps: RetrievalDeps): RetrievalTools {
   // malformed or hand-rolled call degrades to a default instead of throwing.
   const search: MemoryTool = {
     name: "memory_search",
-    description: SEARCH_DESCRIPTION,
+    description: deps.automaticRecall ? "Search current workspace and global memory." : SEARCH_DESCRIPTION,
     input: SEARCH_INPUT,
     execute: async (input, context) => {
         const { content, metadata } = await runSearch(
@@ -1023,18 +1078,7 @@ export function buildMemoryTools(deps: RetrievalDeps): RetrievalTools {
   const wiki = readWikiConfig(deps.options);
   const wikiImport: MemoryTool = {
     name: "memory_wiki_import",
-    description: [
-      "Import a ChatGPT data export into the wiki corpus (the searchable document",
-      "directory), one markdown page per conversation, then index them.",
-      "",
-      "Use it when the user asks to bring their ChatGPT history or exported notes",
-      "into memory. Ask for the export directory first: ChatGPT's \"Export data\"",
-      "produces a zip containing conversations.json.",
-      "",
-      "Dry-run first to see how many conversations would be written. Re-importing",
-      "the same export is safe and idempotent -- unchanged conversations are left",
-      "alone.",
-    ].join("\n"),
+    description: "Import and index a ChatGPT export in the wiki corpus. Unchanged conversations are skipped. Use dryRun to preview.",
     input: {
       type: "object",
       properties: {
@@ -1057,14 +1101,14 @@ export function buildMemoryTools(deps: RetrievalDeps): RetrievalTools {
     },
   };
 
-  const tools: readonly MemoryTool[] = wiki.enabled
+  const tools: readonly MemoryTool[] = deps.automaticRecall ? [search, get] : wiki.enabled
     ? [search, get, reindex, wikiImport]
     : [search, get, reindex];
   deps.log(`retrieval tools ready: ${tools.map((tool) => tool.name).join(", ")}`);
   return {
     available: true,
     tools,
-    embedMissing: (budget, signal, paths) => embedMissing(deps, budget, signal, paths),
+    embedMissing: (budget, signal, paths, options, restoredIds) => embedMissing(deps, budget, signal, paths, options, restoredIds),
   };
 }
 

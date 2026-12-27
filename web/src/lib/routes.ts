@@ -1,5 +1,7 @@
 export const ROUTES = {
   home: "/",
+  library: "/library",
+  manage: "/manage",
   promptFiles: "/prompt-files",
   dreams: "/dreams",
   config: "/config",
@@ -7,7 +9,7 @@ export const ROUTES = {
   runtime: "/runtime",
 } as const;
 
-export type AppView = "promptFiles" | "dreams" | "config" | "configFile" | "runtime";
+export type AppView = Exclude<keyof typeof ROUTES, "home">;
 
 /** The path the read-only status page used to live at, kept so old links resolve. */
 const REMOVED_SETTINGS = "/settings";
@@ -19,6 +21,13 @@ export function normalizePath(pathname: string): string {
 
 export function viewFromPath(pathname: string): AppView {
   switch (normalizePath(pathname)) {
+    case ROUTES.home:
+    case ROUTES.library:
+      return "library";
+    case ROUTES.manage:
+      return "manage";
+    case REMOVED_SETTINGS:
+      return "config";
     case ROUTES.dreams:
       return "dreams";
     case ROUTES.config:
@@ -33,23 +42,12 @@ export function viewFromPath(pathname: string): AppView {
 }
 
 export function pathForView(view: AppView): string {
-  if (view === "dreams") return ROUTES.dreams;
-  if (view === "config") return ROUTES.config;
-  if (view === "configFile") return ROUTES.configFile;
-  if (view === "runtime") return ROUTES.runtime;
-  return ROUTES.promptFiles;
+  return ROUTES[view];
 }
 
 export function isAppPath(pathname: string): boolean {
   const path = normalizePath(pathname);
-  return (
-    path === ROUTES.home ||
-    path === ROUTES.promptFiles ||
-    path === ROUTES.dreams ||
-    path === ROUTES.config ||
-    path === ROUTES.configFile ||
-    path === ROUTES.runtime
-  );
+  return Object.values(ROUTES).some(route => path === route);
 }
 
 /**
@@ -65,7 +63,8 @@ export function isAppPath(pathname: string): boolean {
  */
 export function resolveAppPath(pathname: string): string {
   const path = normalizePath(pathname);
-  if (path === ROUTES.home) return ROUTES.promptFiles;
+  // The library is now the home page. Preserve the historical file bookmarks below.
+  if (path === ROUTES.home) return ROUTES.library;
   if (path === REMOVED_SETTINGS) return ROUTES.config;
   if (isAppPath(path)) return path;
   return ROUTES.promptFiles;

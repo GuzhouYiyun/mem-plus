@@ -5,11 +5,13 @@
 // else (claiming, retrying, rendering, appending) stays in the ported module.
 import fs from "node:fs/promises";
 import path from "node:path";
-import { OpenCode } from "@opencode/client";
+import { isSessionNotFoundError, OpenCode } from "@opencode/client";
 import { Service } from "@opencode/client/service";
 import { CAPTURE_LATEST_MEMORY_CHARS, CAPTURE_MAX_TOOL_INPUT_LENGTH } from "../../extensions/memory-core/src/capture/constants.js";
 import { appendCaptureEntry, readCaptureTargetText } from "../../extensions/memory-core/src/capture/write.js";
 import { captureEntryMarker } from "../../extensions/memory-core/src/capture/render.js";
+import { isMemoryWorkspaceLockContention, withMemoryWorkspaceLock } from "../../extensions/memory-core/src/memory-workspace-lock.js";
+import { isMemorySessionForgotten } from "../../extensions/memory-core/src/memory-forget-guards.js";
 import { dailyMemoryFile, homeProjectMemoryDir, memoryFile, memoryHomeDir } from "./paths.js";
 import { resolveProjectKey } from "./project-key.js";
 import { withMemoryFileLock } from "./memory-file-lock.js";
@@ -67,29 +69,98 @@ export const readDurableMessagePage: DurableMessagePageReader = async (sessionID
   }
 };
 
-async function readDurableTurnMessages(
-  record: CapturePromptRecord,
-  readPage: DurableMessagePageReader,
-): Promise<readonly unknown[] | null> {
-  let cursor: string | undefined;
-  const seen = new Set<string>();
-  let window: unknown[] = [];
-  for (;;) {
-    const page = await readPage(record.sessionId, cursor);
-    for (const raw of page.data) {
-      const message = asSessionMessage(raw);
-      if (message.type === "user") {
-        if (message.id === record.messageId) return [raw, ...window.reverse()];
-        window = [];
-      } else {
-        window.push(raw);
-      }
-    }
-    const next = page.cursor?.next;
-    if (!next || seen.has(next)) return null;
-    seen.add(next);
-    cursor = next;
+type CaptureHistoryErrorCode =
+  | "CAPTURE_SESSION_NOT_FOUND"
+  | "CAPTURE_PROMPT_NOT_FOUND"
+  | "CAPTURE_HISTORY_UNAVAILABLE"
+  | "CAPTURE_HISTORY_CURSOR_CYCLE";
+
+class CaptureHistoryError extends Error {
+  constructor(readonly code: CaptureHistoryErrorCode, sessionId: string, messageId?: string, cause?: unknown) {
+    const detail = code === "CAPTURE_SESSION_NOT_FOUND"
+      ? "Host reported missing session; record retained"
+      : code === "CAPTURE_PROMPT_NOT_FOUND"
+      ? "Prompt anchor absent from the completed durable-history read; record retained"
+      : code === "CAPTURE_HISTORY_CURSOR_CYCLE"
+        ? "Durable history repeated a pagination cursor; record retained"
+        : "Durable history could not be read; record retained";
+    super(`[${code}] ${detail} (session=${sessionId}${messageId ? ` message=${messageId}` : ""})`, { cause });
   }
+}
+
+type DurableTurn = { messages: readonly unknown[]; terminal: boolean };
+type DurableTurnResult = DurableTurn | { error: CaptureHistoryError };
+type DurableTurnReader = (record: CapturePromptRecord) => Promise<DurableTurn>;
+
+/** One lazy pass per session and sweep; retain only the requested response slices. */
+function createDurableTurnReader(
+  records: readonly CapturePromptRecord[],
+  readPage: DurableMessagePageReader,
+): DurableTurnReader {
+  const targets = new Map<string, Set<string>>();
+  for (const record of records) {
+    let ids = targets.get(record.sessionId);
+    if (!ids) targets.set(record.sessionId, ids = new Set());
+    ids.add(record.messageId);
+  }
+  const scans = new Map<string, Promise<Map<string, DurableTurnResult>>>();
+  const scan = async (sessionId: string): Promise<Map<string, DurableTurnResult>> => {
+    const remaining = new Set(targets.get(sessionId));
+    const results = new Map<string, DurableTurnResult>();
+    let cursor: string | undefined;
+    const seen = new Set<string>();
+    let window: unknown[] = [];
+    let terminal = false;
+    try {
+      for (;;) {
+        const page = await readPage(sessionId, cursor);
+        for (const raw of page.data) {
+          const message = asSessionMessage(raw);
+          if (message.type === "idle") {
+            terminal = true;
+            // The first chronological idle ends this response slice. Discard
+            // newer content, which cannot belong to the next older user prompt.
+            window = [raw];
+          } else if (message.type === "user") {
+            if (message.id && remaining.delete(message.id)) {
+              results.set(message.id, { messages: [raw, ...window.toReversed()], terminal });
+              if (remaining.size === 0) return results;
+            }
+            window = [];
+          } else {
+            window.push(raw);
+          }
+        }
+        const next = page.cursor?.next;
+        if (!next) break;
+        if (seen.has(next)) throw new CaptureHistoryError("CAPTURE_HISTORY_CURSOR_CYCLE", sessionId);
+        seen.add(next);
+        cursor = next;
+      }
+      for (const id of remaining) {
+        results.set(id, { error: new CaptureHistoryError("CAPTURE_PROMPT_NOT_FOUND", sessionId, id) });
+      }
+    } catch (cause) {
+      const code = isSessionNotFoundError(cause) && cause.sessionID === sessionId
+        ? "CAPTURE_SESSION_NOT_FOUND" : "CAPTURE_HISTORY_UNAVAILABLE";
+      const error = cause instanceof CaptureHistoryError
+        ? cause : new CaptureHistoryError(code, sessionId, undefined, cause);
+      // An older unreadable page must not discard complete targets already read.
+      for (const id of remaining) results.set(id, { error });
+    }
+    return results;
+  };
+  return async (record) => {
+    let pending = scans.get(record.sessionId);
+    if (!pending) {
+      pending = scan(record.sessionId);
+      scans.set(record.sessionId, pending);
+    }
+    const result = (await pending).get(record.messageId);
+    if (!result) throw new CaptureHistoryError("CAPTURE_PROMPT_NOT_FOUND", record.sessionId, record.messageId);
+    if ("error" in result) throw result.error;
+    return result;
+  };
 }
 
 function sliceToolCall(part: SessionContentPart): CaptureToolCall | null {
@@ -129,6 +200,14 @@ export async function loadAssistantTurn(
   record: CapturePromptRecord,
   readDurablePage?: DurableMessagePageReader,
 ): Promise<CaptureTurn | null> {
+  return resolveAssistantTurn(ctx, record, readDurablePage ? createDurableTurnReader([record], readDurablePage) : undefined);
+}
+
+async function resolveAssistantTurn(
+  ctx: PluginContext,
+  record: CapturePromptRecord,
+  readDurableTurn?: DurableTurnReader,
+): Promise<CaptureTurn | null> {
   let messages: readonly unknown[];
   try {
     messages = await readMessages(ctx, record.sessionId);
@@ -141,25 +220,57 @@ export async function loadAssistantTurn(
     const message = asSessionMessage(raw);
     return message.type === "user" && message.id === record.messageId;
   });
-  if (promptIndex < 0 && readDurablePage) {
-    try {
-      const durableTurn = await readDurableTurnMessages(record, readDurablePage);
-      if (durableTurn) {
-        messages = durableTurn;
-        promptIndex = 0;
-      }
-    } catch {
-      // Keep this prompt pending; unavailable history is not an extraction failure.
-      return null;
-    }
+  let durableTerminal: boolean | undefined;
+  const hasTerminalBoundary = (): boolean => promptIndex >= 0 && (durableTerminal ?? messages
+    .slice(promptIndex + 1).some((raw) => asSessionMessage(raw).type === "idle"));
+  if ((promptIndex < 0 || !hasTerminalBoundary()) && readDurableTurn) {
+    // Keep this prompt and its extraction retries on source failure. The pipeline
+    // now reports that failure instead of hiding it as an ordinary pending turn.
+    const durableTurn = await readDurableTurn(record);
+    messages = durableTurn.messages;
+    promptIndex = 0;
+    // Keep terminal markers even when another user steers the active turn.
+    // OpenCode V2 ends an execution with an `idle` message, not a user input.
+    // opencode-mem's user-to-user text slicing remains below; admission still
+    // needs the durable terminal boundary (schema/session-message.Idle).
+    durableTerminal = durableTurn.terminal;
   }
-  if (promptIndex < 0) return null;
+  // A previous execution's delayed sweep can see the next execution streaming.
+  // Missing completion is not a skip or failed extraction: leave the prompt
+  // unclaimed for its own terminal sweep, including startup backlog recovery.
+  if (promptIndex < 0 || !hasTerminalBoundary()) return null;
 
+  return sliceCompletedTurn(messages, promptIndex + 1);
+}
+
+/** Only the successful, unrendered timeline carries both user IDs and idle events. */
+export function snapshotTurnReader(workspaceDir: string, sessionId: string, messages: readonly unknown[],
+  pending: ReadonlySet<string>): NonNullable<CaptureDependencies["restoredTurn"]> {
+  // Detach the reply slices before indexing. The returned reader must not keep
+  // the raw transcript and its potentially large tool outputs reachable.
+  const turns = new Map<string, CaptureTurn>();
+  let terminal = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = asSessionMessage(messages[i]);
+    if (message.type === "idle") terminal = true;
+    if (!terminal || message.type !== "user" || !message.id || !pending.has(message.id)) continue;
+    const turn = sliceCompletedTurn(messages, i + 1);
+    if (turn) turns.set(message.id, turn);
+    if (turns.size === pending.size) break;
+  }
+  return record => {
+    if (record.workspaceDir !== workspaceDir || record.sessionId !== sessionId) return undefined;
+    return turns.get(record.messageId);
+  };
+}
+
+function sliceCompletedTurn(messages: readonly unknown[], start: number): CaptureTurn | null {
   const textResponses: string[] = [];
   const toolCalls: CaptureToolCall[] = [];
-  for (const raw of messages.slice(promptIndex + 1)) {
+  for (let i = start; i < messages.length; i++) {
+    const raw = messages[i];
     const message: SessionMessageView = asSessionMessage(raw);
-    if (message.type === "user") break;
+    if (message.type === "user" || message.type === "idle") break;
     if (message.type !== "assistant") continue;
     for (const part of message.content ?? []) {
       if (part?.type === "text" && typeof part.text === "string" && part.text.trim().length > 0) {
@@ -219,7 +330,9 @@ export function hostedComplete(
       { purpose: "capture extract", prompt, systemPrompt, ...(model ? { model } : {}) },
       log,
     );
-    if (result.text === null) throw new Error(result.reason);
+    if (result.text === null) throw Object.assign(new Error(result.reason), {
+      statusCode: result.statusCode, modelNotFound: result.modelNotFound, connectionRefused: result.connectionRefused,
+    });
     return result.text;
   };
 }
@@ -228,9 +341,9 @@ export function hostedComplete(
 export function logCaptureOutcomes(
   outcomes: readonly CaptureOutcome[],
   log: (message: string, detail?: unknown) => void,
-  source: "startup" | "settle",
+  source: "startup" | "settle" | "lookup",
 ): void {
-  const label = source === "startup" ? "startup sweep" : "sweep";
+  const label = source === "startup" ? "startup sweep" : source === "lookup" ? "model lookup sweep" : "sweep";
   if (outcomes.length === 0) {
     // performCapture waits for earlier sweeps, then reads eligible prompts.
     // This does not claim the entire landing zone is empty: other sessions,
@@ -254,6 +367,39 @@ export function logCaptureOutcomes(
   log(`${label}: processed ${outcomes.length} prompt(s) (${summary})`);
 }
 
+export async function waitForLockRetry(signal: AbortSignal, delayMs = 1_000 + Math.floor(Math.random() * 1_000)): Promise<boolean> {
+  const { setTimeout } = await import("node:timers/promises");
+  try {
+    await setTimeout(delayMs, undefined, { signal, ref: false });
+  } catch (error) {
+    if (!signal.aborted) throw error;
+  }
+  return !signal.aborted;
+}
+
+/** A landing has no durable sweep record yet. Retry only a known lock timeout. */
+export async function landCapturePrompt(land: (retry: boolean) => Promise<unknown>, signal: AbortSignal, delayMs?: number): Promise<void> {
+  try {
+    await land(false);
+  } catch (error) {
+    if (!isMemoryWorkspaceLockContention(error) || signal.aborted || !(await waitForLockRetry(signal, delayMs))) throw error;
+    await land(true);
+  }
+}
+
+/** Retry once after contention, outside sweep admission. Other failures keep their own policy. */
+export async function retryStartupCaptureLocks<T>(params: {
+  outcomes: readonly CaptureOutcome[];
+  signal: AbortSignal;
+  sweep: (promptIds: ReadonlySet<string>) => Promise<T>;
+  delayMs?: number;
+}): Promise<T | undefined> {
+  const ids = new Set(params.outcomes.filter(outcome => outcome.retryableWorkspaceLock).map(outcome => outcome.promptId));
+  if (!ids.size || params.signal.aborted) return;
+  if (await waitForLockRetry(params.signal, params.delayMs)) return params.sweep(ids);
+  return undefined;
+}
+
 /**
  * Build the host half of the capture pipeline.
  *
@@ -268,8 +414,15 @@ export function createCaptureDependencies(
   complete: CaptureCompleteOverride,
   readDurablePage?: DurableMessagePageReader,
 ): CaptureDependencies {
-  return {
+  const deps: CaptureDependencies = {
     workspaceDir: ctx.location.directory,
+    isHistoryFailure: error => error instanceof CaptureHistoryError,
+    missingHistorySource(error) {
+      if (!(error instanceof CaptureHistoryError)) return;
+      if (error.code === "CAPTURE_SESSION_NOT_FOUND") return "session";
+      if (error.code === "CAPTURE_PROMPT_NOT_FOUND") return "message";
+      return undefined;
+    },
 
     /**
      * openclaw's project identity, resolved once per root and cached process-wide by
@@ -304,7 +457,9 @@ export function createCaptureDependencies(
       // same race in the promotion path (`short-term-promotion-apply.ts:398`) is a
       // lock plus a conflict-checked commit. The marker alone cannot close it because
       // the marker check happens before either write lands.
-      await withWriteProvenance({
+      await withMemoryWorkspaceLock(memoryHomeDir(), async () => {
+        if (isMemorySessionForgotten(record.sessionId)) throw new Error("Cannot capture a forgotten session");
+        await withWriteProvenance({
         memoryHome: memoryHomeDir(),
         absolutePath: target,
         sessionId: record.sessionId || undefined,
@@ -317,6 +472,7 @@ export function createCaptureDependencies(
             await appendCaptureEntry({ absolutePath: target, rendered, entryKey });
           });
         },
+        });
       });
       return target;
     },
@@ -335,4 +491,11 @@ export function createCaptureDependencies(
       return await readTail(memoryFile(base), CAPTURE_LATEST_MEMORY_CHARS);
     },
   };
+  if (readDurablePage) {
+    deps.forSweep = (records) => {
+      const readTurn = createDurableTurnReader(records, readDurablePage);
+      return { ...deps, loadTurn: record => resolveAssistantTurn(ctx, record, readTurn) };
+    };
+  }
+  return deps;
 }

@@ -19,7 +19,7 @@ export const CAPTURE_SUMMARY_REQUEST_OVERHEAD_BYTES = 1_024;
 export const CAPTURE_SUMMARY_OUTPUT_RESERVE_BYTES = 16_384;
 
 export const CAPTURE_SUMMARY_ANALYSIS_SUFFIX =
-  'Analyze this conversation. If it contains technical work (code, bugs, features, decisions), create a concise summary and relevant tags. If it\'s non-technical (greetings, casual chat, incomplete requests), return type="skip" with empty summary.';
+  'Return one JSON object without prose or code fences.';
 
 /** Prior memory context feeding the extractor is capped at this many characters. */
 export const CAPTURE_LATEST_MEMORY_CHARS = 500;

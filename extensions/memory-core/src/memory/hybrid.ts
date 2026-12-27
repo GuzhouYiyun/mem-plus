@@ -17,6 +17,8 @@ type HybridSource = string;
 type ExactPathSpecificity = 0 | 1 | 2 | 3;
 
 export type HybridSearchResult<TSource extends HybridSource = HybridSource> = {
+  /** Optional host identity for multiple fragments of the same source line. */
+  chunkId?: string;
   path: string;
   startLine: number;
   endLine: number;
@@ -79,6 +81,7 @@ function createKeywordScoreScale(keywordScores: number[], bestVectorScore: numbe
 }
 
 export async function mergeHybridResults<TSource extends HybridSource>(params: {
+  preserveChunkId?: boolean;
   vector: HybridVectorResult<TSource>[];
   keyword: HybridKeywordResult<TSource>[];
   vectorWeight: number;
@@ -220,6 +223,7 @@ export async function mergeHybridResults<TSource extends HybridSource>(params: {
           : contentScore;
     return Object.assign(
       {
+        ...(params.preserveChunkId ? { chunkId: entry.id } : {}),
         path: entry.path,
         startLine: entry.startLine,
         endLine: entry.endLine,
@@ -329,10 +333,11 @@ export async function mergeHybridResults<TSource extends HybridSource>(params: {
 
 type HybridResultRange<TSource extends HybridSource = HybridSource> = Pick<
   HybridSearchResult<TSource>,
-  "source" | "path" | "startLine" | "endLine"
+  "source" | "path" | "startLine" | "endLine" | "chunkId"
 >;
 
 function hybridResultRangeKey(entry: HybridResultRange): string {
+  if (entry.chunkId !== undefined) return JSON.stringify([entry.source, entry.path, entry.chunkId]);
   return `${entry.source}:${entry.path}:${entry.startLine}:${entry.endLine}`;
 }
 

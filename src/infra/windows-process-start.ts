@@ -11,6 +11,31 @@ declare const SEALED_RUNTIME_BUILD: boolean;
 let nativeProcessStartTime: ((pid: number) => number | null) | undefined;
 
 function loadNativeProcessStartTime(): (pid: number) => number | null {
+  // OpenCode runs Bun. Keep the same FILETIME identity even when the optional
+  // native addon is unavailable, without blocking first lock admission on PowerShell.
+  if (process.versions.bun && process.arch === "x64") {
+    try {
+      const require = createRequire(import.meta.url);
+      const { dlopen, ptr } = require("bun:ffi");
+      const kernel = dlopen("kernel32.dll", {
+        OpenProcess: { args: ["u32", "i32", "u32"], returns: "ptr" },
+        GetProcessTimes: { args: ["ptr", "ptr", "ptr", "ptr", "ptr"], returns: "i32" },
+        CloseHandle: { args: ["ptr"], returns: "i32" },
+      });
+      return (pid) => {
+        const handle = kernel.symbols.OpenProcess(0x1000, 0, pid);
+        if (!handle) return null;
+        try {
+          const times = Buffer.alloc(32);
+          if (!kernel.symbols.GetProcessTimes(handle, ptr(times), ptr(times, 8), ptr(times, 16), ptr(times, 24))) return null;
+          const ticks = times.readBigUInt64LE();
+          return ticks === 0n ? null : Number(ticks / 10000n - 11644473600000n);
+        } finally { kernel.symbols.CloseHandle(handle); }
+      };
+    } catch {
+      // Hosts without Bun FFI retain the upstream native and command paths.
+    }
+  }
   const koffi: typeof import("koffi").default = createRequire(import.meta.url)("koffi");
   const kernel32 = koffi.load("kernel32.dll");
   const openProcess = kernel32.func(

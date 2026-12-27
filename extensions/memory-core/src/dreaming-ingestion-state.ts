@@ -53,6 +53,8 @@ export const SESSION_INGESTION_MAX_TRACKED_MESSAGES_PER_SESSION = 4096;
 export type DailyIngestionFileState = {
   mtimeMs: number;
   size: number;
+  /** Exact generation accepted without the per-file or sweep result cap. */
+  contentHash?: string;
   lastDreamingDayIngested?: string;
 };
 
@@ -107,6 +109,8 @@ export function normalizeDailyIngestionState(raw: unknown): DailyIngestionState 
     files[key] = {
       mtimeMs: Math.floor(mtimeMs),
       size: Math.floor(size),
+      ...(typeof file.contentHash === "string" && /^[a-f0-9]{64}$/u.test(file.contentHash)
+        ? { contentHash: file.contentHash } : {}),
       ...(lastDreamingDayIngested ? { lastDreamingDayIngested } : {}),
     };
   }

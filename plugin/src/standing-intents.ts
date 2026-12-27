@@ -37,6 +37,7 @@ import { matchStandingIntents } from "../../extensions/memory-core/src/standing-
 import { buildStandingIntentContext } from "../../extensions/memory-core/src/standing-intents-model.js";
 import type { MemoryTool } from "./memory-tools.js";
 import { projectSlug } from "./paths.js";
+import { resolveProjectKey } from "./project-key.js";
 import { search, toMatchExpression } from "./memory-index.js";
 
 /** openclaw keys intents by agent; OpenCode runs one agent per plugin instance. */
@@ -170,9 +171,11 @@ async function findRelatedMemories(
   db: DatabaseSync,
   intents: readonly { description: string; triggerKeywords: string[] }[],
   workspaceDir: string,
+  preferences?: import("./semantic-preference-scope.js").PreferenceAdmission,
 ): Promise<string> {
   const seen = new Set<string>();
   const lines: string[] = [];
+  const curatedScope = { keys: [await resolveProjectKey(workspaceDir)], workspaceDir, automatic: true, preferences };
   for (const intent of intents) {
     if (lines.length >= RELATED_TOTAL_MAX) break;
     const query = [intent.description, ...(intent.triggerKeywords ?? []).slice(0, 3)]
@@ -183,7 +186,7 @@ async function findRelatedMemories(
       db,
       query,
       mode: "text",
-      filters: { corpus: "memory" },
+      filters: { corpus: "memory", currentProjectOnly: true, curatedScope },
       limit: RELATED_PER_INTENT,
       currentProject: projectSlug(workspaceDir),
       model: "fts-only",
@@ -196,7 +199,7 @@ async function findRelatedMemories(
       seen.add(key);
       const snippet = hit.snippet.replace(/\s+/g, " ").trim().slice(0, RELATED_SNIPPET_CHARS);
       if (snippet.length === 0) continue;
-      lines.push(`- ${snippet} (${hit.path})`);
+      lines.push(`- ${hit.snapshotRole ? `[transcript: ${hit.snapshotRole}] ` : ""}${snippet} (${hit.path})`);
     }
   }
   if (lines.length === 0) return "";
@@ -204,6 +207,7 @@ async function findRelatedMemories(
 }
 
 export async function matchStandingIntentsForPrompt(params: {
+  preferences?: import("./semantic-preference-scope.js").PreferenceAdmission;
   workspaceDir: string;
   prompt: string;
   log: (message: string, detail?: unknown) => void;
@@ -222,7 +226,7 @@ export async function matchStandingIntentsForPrompt(params: {
     if (fired.length === 0 || !params.db) return context;
     let related = "";
     try {
-      related = await findRelatedMemories(params.db, fired, params.workspaceDir);
+      related = await findRelatedMemories(params.db, fired, params.workspaceDir, params.preferences);
     } catch (error) {
       // The link is an enrichment; a failed lookup costs it, never the reminder.
       params.log("intent memory link failed", error);

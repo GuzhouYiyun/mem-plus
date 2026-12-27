@@ -34,8 +34,16 @@ if (!existsSync(WEB)) {
   process.exit(0);
 }
 
-if (existsSync(BUNDLE)) {
-  process.stdout.write("[build-web] web/dist/index.html already present, skipping build\n");
+function newerThanBundle(file, built) {
+  const stat = statSync(file);
+  return stat.mtimeMs > built || (stat.isDirectory() &&
+    readdirSync(file).some(name => newerThanBundle(path.join(file, name), built)));
+}
+
+const inputs = ["src", "public", "vite.config.ts", "index.html", "package.json", "package-lock.json", "../package.json"]
+  .map(name => path.resolve(WEB, name)).filter(file => existsSync(file));
+if (existsSync(BUNDLE) && !inputs.some(file => newerThanBundle(file, statSync(BUNDLE).mtimeMs))) {
+  process.stdout.write("[build-web] web/dist is current, skipping build\n");
   process.exit(0);
 }
 

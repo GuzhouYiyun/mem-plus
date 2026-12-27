@@ -28,9 +28,10 @@ export class RuntimeRetention {
     this.lockFile = path.join(this.meta, `${family.startsWith("cuda-") ? "cuda" : family}.lock`);
   }
 
-  async locked(action) {
+  async locked(action, { wait = true, signal } = {}) {
     const deadline = Date.now() + 600_000;
     for (;;) {
+      signal?.throwIfAborted();
       try {
         const fd = fs.openSync(this.lockFile, "wx");
         try { fs.writeFileSync(fd, String(process.pid)); }
@@ -58,11 +59,18 @@ export class RuntimeRetention {
             continue;
           }
         } catch (readError) { if (readError.code === "ENOENT") continue; }
-        if (Date.now() >= deadline) throw new Error(`Runtime preparation busy: ${this.family}`);
-        await delay(100);
+        if (!wait || Date.now() >= deadline) {
+          const busy = new Error(`Runtime preparation busy: ${this.family}`);
+          busy.code = "RUNTIME_PREPARATION_BUSY";
+          throw busy;
+        }
+        await delay(100, undefined, { signal }).catch(() => signal.throwIfAborted());
       }
     }
-    try { return await action(); }
+    try {
+      signal?.throwIfAborted();
+      return await action(signal);
+    }
     finally { fs.rmSync(this.lockFile, { force: true }); }
   }
 

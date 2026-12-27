@@ -32,7 +32,10 @@ export type IndexWritesParams = {
 };
 
 export function createIndexWrites(params: IndexWritesParams): {
-  indexReplaced: (files: readonly string[], options?: { readonly autoEmbed?: boolean }) => Promise<void>;
+  indexReplaced: (files: readonly string[], options?: {
+    readonly autoEmbed?: boolean;
+    readonly snapshots?: ReadonlyMap<string, { readonly contentHash: string; readonly stamp: string }>;
+  }) => Promise<void>;
   indexAppended: (file: string) => Promise<void>;
   indexCapturedOutcomes: (outcomes: readonly CaptureOutcome[]) => Promise<void>;
 } {
@@ -47,17 +50,18 @@ export function createIndexWrites(params: IndexWritesParams): {
    * failed update is repaired by `memory_reindex` without the user needing to
    * know it happened.
    *
-   * `autoEmbed` queues the file for the background pass. It is safe on every
-   * full-file write, snapshots included: `embedMissing` only fills chunks
-   * whose vector is zero-length (auto-embed.ts says so), so an unchanged
-   * settle costs one indexed query and no embed call — the old fear that
-   * auto-embedding would re-embed the same transcript every turn was wrong,
-   * and skipping it let changed snapshots accumulate missing vectors until
-   * the next startup's repair (641 chunks, 11 min, 2026-11-05).
+    * `autoEmbed` opts a derived memory file into one bounded background pass.
+    * Unchanged chunks keep their vectors, but a newly indexed old transcript
+    * can still contain thousands of missing chunks. Snapshot callers therefore
+    * leave this off; explicit repair owns their backlog. Startup and recovery
+    * do not turn that backlog into automatic inference (embedding-scheduling.md).
    */
   const indexReplaced = async (
     files: readonly string[],
-    options?: { readonly autoEmbed?: boolean },
+    options?: {
+      readonly autoEmbed?: boolean;
+      readonly snapshots?: ReadonlyMap<string, { readonly contentHash: string; readonly stamp: string }>;
+    },
   ): Promise<void> => {
     if (!index) return;
     for (const file of files) {
@@ -74,16 +78,14 @@ export function createIndexWrites(params: IndexWritesParams): {
         // is stored with a NULL provenance class and the trigger-injection gate
         // (`isPromotedTrustedMemoryEntry`) rejects all of them.
         memoryHome: memoryHomeDir(),
+        snapshot: options?.snapshots?.get(file),
         // The chunks are only eligible for vectors if they carry the same model
         // string the embed/search passes use; `indexWrittenFile` defaults to
         // fts-only when this is omitted.
         model: embedderId,
         log,
       });
-      if (written > 0) {
-        log(`indexed ${written} unit(s) from ${file}`);
-        if (options?.autoEmbed) queueEmbed(file);
-      }
+      if (written > 0 && options?.autoEmbed) queueEmbed(file);
     }
   };
 
@@ -120,7 +122,6 @@ export function createIndexWrites(params: IndexWritesParams): {
       log,
     });
     if (written > 0) {
-      log(`indexed ${written} new unit(s) from ${file}`);
       // The capture is searchable by keyword immediately; let the background
       // pass make the same chunks searchable by meaning too.
       queueEmbed(file);

@@ -62,6 +62,7 @@ const CONFIG_TEMPLATE = `{
     // 抽取、整合、dreaming 全部用你在 OpenCode 里配好的模型（ctx.generate.text）。
     // 这里可以指定哪一个，格式 "providerID/modelID"；删掉这一行 = OpenCode 当前的默认模型。
     // "hostedModel": "anthropic/claude-sonnet-4-5",
+    // 在「设置」的「记忆生成」里选择推理强度，或在模型名后加目录中已有的 #variant。
 
     // 本地只剩向量模型。删掉 = 用模型目录下的默认文件名。
     // "dir": "C:/Users/你的用户名/models",
@@ -112,6 +113,13 @@ const CONFIG_TEMPLATE = `{
     // "minUniqueQueries": 3,
     // "limit": 10,
     // "maxAgeDays": 90
+  },
+
+  // 按来源时间归档；0 = 关闭。启用只能填至少 3 的整数天。
+  // 本地自然日，每天一次；不永久删除，网页中可以查看和恢复。
+  "archive": {
+    "retentionDays": 0,
+    "runAt": "03:00"
   },
 
   // 检索（Phase 3）：排序的时间衰减半衰期与查询时间窗推导。

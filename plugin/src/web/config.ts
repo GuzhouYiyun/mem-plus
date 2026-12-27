@@ -21,8 +21,6 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 export type WebConfig = {
-  /** `web.enabled: false` keeps the port closed. The page is never needed by the agent. */
-  readonly enabled: boolean;
   readonly port: number;
   readonly host: string;
   /** Bundle directory override; empty string = auto-detect. */
@@ -44,14 +42,17 @@ export function readWebConfig(options: unknown): WebConfig {
       ? (root["web"] as Record<string, unknown>)
       : {};
   const port = typeof nested["port"] === "number" && Number.isInteger(nested["port"])
-    ? (nested["port"] as number)
+    ? Math.min(65_535, Math.max(0, nested["port"] as number))
     : DEFAULT_WEB_PORT;
   const host = typeof nested["host"] === "string" && nested["host"].trim().length > 0
     ? nested["host"].trim()
     : "127.0.0.1";
   const dir = typeof nested["dir"] === "string" ? nested["dir"].trim() : "";
+  // The page is the only settings surface, so it has no off switch: a settings
+  // file that cannot be reached through the page is not a supported state. The old
+  // `web.enabled` key is accepted and ignored rather than honoured, so upgrading
+  // from a config that disabled it restores the page instead of locking the user out.
   return {
-    enabled: nested["enabled"] !== false,
     port,
     host,
     dir,

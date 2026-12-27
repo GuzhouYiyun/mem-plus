@@ -22,6 +22,7 @@ Unicode true
 !include "runtime-zip.nsh"
 !include "nsis-paths.nsh"
 !include "LogicLib.nsh"
+!include "nsDialogs.nsh"
 
 Name        "mem-plus"
 OutFile     "dist/mem-plus-installer-${MEMPLUS_VERSION}.exe"
@@ -49,6 +50,29 @@ VIAddVersionKey /LANG=2052 "CompanyName"     "mem-plus"
 VIAddVersionKey /LANG=2052 "LegalCopyright"  "MIT"
 
 !define MUI_ABORTWARNING
+ManifestDPIAware true
+SetFont "Microsoft YaHei UI" 9
+BrandingText "mem-plus  ${MEMPLUS_VERSION}"
+Caption "mem-plus  ·  安装与更新"
+UninstallCaption "mem-plus  ·  卸载"
+!define MUI_ICON "dist\art\setup.ico"
+!define MUI_UNICON "dist\art\remove.ico"
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_RIGHT
+!define MUI_HEADERIMAGE_BITMAP "dist\art\setup-banner.bmp"
+!define MUI_HEADERIMAGE_UNBITMAP "dist\art\remove-banner.bmp"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "dist\art\setup-panel.bmp"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "dist\art\remove-panel.bmp"
+!define MUI_BGCOLOR "102C45"
+!define MUI_TEXTCOLOR "FFFFFF"
+Var SetupAction
+Var RestartChoice
+Var RestartBox
+Var ChangeFolder
+Var FolderBox
+Var ResultText
+Var DataNotice
+Var SetupFailure
 
 ; Component page layout -- KEPT AS A RECORD ONLY. There is no component page (see the
 ; page list); this define and the layout measurements below survive because a page
@@ -94,7 +118,7 @@ VIAddVersionKey /LANG=2052 "LegalCopyright"  "MIT"
 ;
 ; Recorded so this is not re-attempted from scratch: the blocker is MUI2's, not NSIS's, and
 ; the first thing to try next time is a self-contained NSIS page with no MUI2 in it at all.
-!define MUI_FINISHPAGE_TITLE "安装完成"
+!define MUI_FINISHPAGE_TITLE "$SetupAction完成"
 ; Two things only, because that is all a user can act on at this point: it
 ; finished, and one file is still theirs to fetch. The earlier version of this
 ; also listed the install path, how to verify the memory browser, how to uninstall,
@@ -119,31 +143,47 @@ VIAddVersionKey /LANG=2052 "LegalCopyright"  "MIT"
 ; root -- so the path shown is both the user's own choice and a branch that is
 ; guaranteed to be picked up. Expansion of $INSTDIR in page text is the same
 ; runtime mechanism the welcome and uninstall-confirm pages already rely on.
-!define MUI_FINISHPAGE_TEXT "安装成功。$\r$\n$\r$\n向量模型未随本安装包分发。请另行下载 bge-m3（约 635 MB），放入安装目录下的 models 文件夹（没有就新建）：$\r$\n$INSTDIR\models\"
+!define MUI_FINISHPAGE_TEXT "mem-plus ${MEMPLUS_VERSION} 已就绪。$\r$\n$\r$\n$ResultText$\r$\n$\r$\n全文检索无需模型。需要语义检索时，请在记忆浏览器的设置中配置 bge-m3 模型。"
+!define MUI_FINISHPAGE_LINK "打开插件文件夹"
+!define MUI_FINISHPAGE_LINK_LOCATION "$INSTDIR"
+!define MUI_FINISHPAGE_LINK_COLOR "83E9D1"
 
 ; Not an instruction any more. The installer stops OpenCode itself with
 ; `opencode service stop` before writing and starts it again afterwards, so the
 ; only thing worth saying here is that an in-progress session will be
 ; interrupted -- which the user should know before clicking through, not after.
-!define MUI_WELCOMEPAGE_TITLE "安装 mem-plus"
-!define MUI_WELCOMEPAGE_TEXT "本安装程序将覆盖以下目录：$\r$\n$\r$\n$INSTDIR$\r$\n$\r$\n安装期间，若 OpenCode 正在运行，其日志中可能出现少量加载失败记录，属正常现象。$\r$\n$\r$\n安装结束后将自动重启 OpenCode 一次。进行中的对话不会因此中断。$\r$\n$\r$\n记忆数据保存在其他目录，不受影响。"
+Page custom SetupOverview SetupLeave
+!define MUI_PAGE_CUSTOMFUNCTION_PRE DirectoryPre
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE DetectSetupAction
+!define MUI_PAGE_HEADER_TEXT "选择插件位置"
+!define MUI_PAGE_HEADER_SUBTEXT "请使用 OpenCode 扫描的插件目录。"
+!define MUI_DIRECTORYPAGE_TEXT_TOP "此处只更改插件位置。已有记忆、设置和模型不会随插件迁移。"
+!define MUI_DIRECTORYPAGE_TEXT_DESTINATION "插件文件夹"
 
 ; The uninstaller is a normal MUI2 wizard, not a bare "are you sure" box. It says
-; what it is about to delete, because the line it runs is RMDir /r and the user
-; is entitled to know the exact directory before it happens.
+; which plugin directory it will remove and offers a separate, explicit choice
+; for memory data; the default leaves that data intact.
 ; $INSTDIR is used rather than a literal profile path, because with
 ; OPENCODE_CONFIG_DIR or XDG_CONFIG_HOME set the plugin is not under the profile
 ; and a literal here would name a directory that is not the one being touched.
-!define MUI_UNCONFIRMPAGE_TEXT_TOP "将删除 mem-plus 插件文件：$\r$\n$\r$\n$INSTDIR$\r$\n$\r$\n你的记忆数据保存在另一个目录（与上面这个不同名），不会被删除。"
-!define MUI_UNFINISHPAGE_TEXT_TOP "mem-plus 已卸载。$\r$\n$\r$\n$\r$\n记忆数据仍保存在原位置，未被删除。$\r$\n$\r$\n若 OpenCode 此前正在运行，现已完成重启。$\r$\n$\r$\n如需重新启用，重新运行安装程序即可，已有记忆将一并恢复。"
-
-!insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
+!define MUI_PAGE_HEADER_TEXT "正在$SetupAction mem-plus"
+!define MUI_PAGE_HEADER_SUBTEXT "正在校验文件并安装依赖。可展开详情查看进度。"
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 
+!define MUI_PAGE_HEADER_TEXT "卸载 mem-plus"
+!define MUI_PAGE_HEADER_SUBTEXT "从当前 Windows 账户移除 OpenCode 记忆插件。"
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "卸载会移除插件和依赖。记忆、设置和模型默认保留，下一页可以更改。$\r$\n$\r$\n如果 OpenCode 正在运行，卸载时会重启它。请先完成正在执行的任务。"
+!define MUI_UNCONFIRMPAGE_TEXT_LOCATION "插件位置"
 !insertmacro MUI_UNPAGE_CONFIRM
+UninstPage custom un.MemoryOptionsCreate un.MemoryOptionsLeave
+!define MUI_PAGE_HEADER_TEXT "正在卸载 mem-plus"
+!define MUI_PAGE_HEADER_SUBTEXT "正在移除插件并检查文件占用。"
 !insertmacro MUI_UNPAGE_INSTFILES
+!define MUI_FINISHPAGE_TITLE "卸载完成"
+!define MUI_FINISHPAGE_TEXT "已从 Windows 应用列表移除 mem-plus。$\r$\n$\r$\n$ResultText"
+!insertmacro MUI_UNPAGE_FINISH
 
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
@@ -153,18 +193,20 @@ Var Vectors
 ; fallback that could answer it differently.
 Var InstallFlags
 
-; Payload files this install removed because the previous one had written them and this
-; one no longer ships them. Counted so the install log says how many, which is the only
-; place it can be said: MUI2 offers no way to add a line to the finish page (see the
-; MUI_FINISHPAGE_RUN note above), so it goes to the instfiles progress pane instead.
-Var RemovedPayloadFiles
-
 ; State root (<config>\mem-plus), resolved at install time for the pre-downloaded
 ; runtime zip. Deliberately separate from ResolveInstallDir: that function returns
 ; early when /D= or the registry already supplied $INSTDIR, while this one must
 ; always ask OpenCode -- a /D= test install has to redirect the runtime copy too,
 ; or it writes 36 MB into the live state root. See ResolveStateDir.
 Var StateRoot
+Var PurgeMemoryData
+Var MemoryDataCheckbox
+Var UninstallError
+Var UninstallReleaseError
+Var UninstallIdentity
+
+!include "uninstall-support.nsh"
+!include "setup-wizard.nsh"
 
 ; ------------------------------------------------------------------- where --
 ; OpenCode discovers plugins by scanning <config>/plugins/*, and "config" is not
@@ -188,73 +230,9 @@ Var StateRoot
 ; An env var is read at install time, not compile time, so this has to be runtime
 ; code: `!ifenv` would test the build machine, which is the wrong machine.
 ; ---------------------------------------------------------------- upgrade --
-; Fallback upgrade path: delete every path the PREVIOUS install recorded, then
-; let the payload rewrite what is still current. The normal path is
-; sync-payload.mjs + SetOverwrite off (see SecMain); this function runs only
-; when Node and bun are both unavailable, or the helper fails, and is kept as
-; the no-helper contract that does not depend on either runtime.
-;
-; NSIS *does* have loops and string functions -- the older comment in build.ps1 said
-; otherwise and was wrong -- so this is a plain FileOpen/FileRead loop with no plugin,
-; which matters because the uninstaller has to keep working with nothing but makensis.
-;
-; The three guards are the whole safety argument:
-;   1. no manifest -> first install, nothing to do, and $INSTDIR may not exist yet;
-;   2. every path is a RELATIVE one from the manifest, so no ".." can appear and the
-;      delete cannot climb out of $INSTDIR. The lists are generated from the staged
-;      payload tree, so a traversal is not expressible.
-;   3. directories use RMDir with no /r, so a directory that still holds anything --
-;      the user's models/ if it ever ends up on that list, a file this release did not
-;      record -- survives rather than being taken with it.
-Function RemoveStalePayload
-  StrCpy $RemovedPayloadFiles 0
-  ClearErrors
-  FileOpen $0 "$INSTDIR\.mem-plus-payload-files.txt" r
-  IfErrors no_previous_install 0
-  DetailPrint "清理上一版本的插件文件……"
-  read_files:
-    FileRead $0 $1
-    IfErrors files_done
-    ; FileRead returns the line WITH its terminator still attached. Verified against this
-    ; NSIS 3.13 build with an instrumented copy of this loop: a manifest whose first line is
-    ; `bootstrap.ts` yields those 11 characters plus an LF, so `Delete "$INSTDIR\$1"` names
-    ; a path ending in a newline, matches nothing, and fails silently -- the install reports
-    ; success and the stale file is still there. That is the whole reason this line exists,
-    ; and it is invisible from the installer's own output: the loop counts its iterations,
-    ; so a run that deleted nothing looks exactly like a run that worked.
-    ;
-    ; `StrCpy v v -1` drops the last character, which is exactly the terminator and nothing
-    ; else. build.ps1 writes both lists LF-only and fails the build if a CR reaches them, so
-    ; there is never a second character to drop.
-    StrCpy $1 "$1" -1
-    ${If} $1 != ""
-      Delete "$INSTDIR\$1"
-      IntOp $RemovedPayloadFiles $RemovedPayloadFiles + 1
-    ${EndIf}
-    Goto read_files
-  files_done:
-    FileClose $0
-  ClearErrors
-  FileOpen $0 "$INSTDIR\.mem-plus-payload-dirs.txt" r
-  IfErrors no_previous_install
-  read_dirs:
-    FileRead $0 $1
-    IfErrors dirs_done
-    StrCpy $1 "$1" -1
-    ${If} $1 != ""
-      RMDir "$INSTDIR\$1"
-    ${EndIf}
-    Goto read_dirs
-  dirs_done:
-    FileClose $0
-  ; The count, because the progress pane is the only surface MUI2 leaves open (see the
-  ; Var comment). A user whose install removed 300 files should be able to see that it
-  ; did, rather than infer it later from a plugin that finally stopped loading a stale
-  ; module.
-  DetailPrint "已清理上一版本的 $RemovedPayloadFiles 个文件。"
-  ; The lists themselves are this install's to replace, and File /oname below does.
-  no_previous_install:
-FunctionEnd
+; sync-payload.mjs is the sole upgrade publisher. It validates incoming hashes
+; before changing $INSTDIR; if both Node and bun fail, installation stops.
+; No delete-all/write fallback may expose a missing or mixed plugin generation.
 
 Function ResolveInstallDir
   ; The compile-time default, spelled out again so the comparison below has
@@ -311,9 +289,8 @@ Function ResolveInstallDir
   ${EndIf}
   FileRead $1 $2
   FileClose $1
-  ; FileRead hands back the line WITH its terminator attached -- the same NSIS 3.13
-  ; behaviour that made the upgrade manifest delete nothing (see RemoveStalePayload).
-  ; `StrCpy v v -1` drops exactly that one character.
+  ; FileRead hands back the line WITH its terminator attached. NSIS 3.13 showed the
+  ; same behavior in the superseded upgrade-manifest reader; `StrCpy -1` removes it.
   StrCpy $2 "$2" -1
 
   ${If} $2 == ""
@@ -355,50 +332,48 @@ done:
   Delete "$TEMP\mp-oc-config.txt"
 FunctionEnd
 
-; The state root for the pre-downloaded runtime zip: <config>\mem-plus -- exactly
-; where paths.ts stateRoot() and server.mjs stateRoot() resolve, because both ask
-; the same question (XDG_CONFIG_HOME else ~/.config) and `opencode debug paths
-; config` already answers it with OpenCode's own rules.
+; Historical: the prior state-root resolver asked OpenCode's CLI for its config
+; directory and used that value for the pre-downloaded runtime zip.
 ;
-; A deliberate SECOND copy of the ask-and-validate inside ResolveInstallDir rather
-; than a shared function: that one's first act is to return when $INSTDIR is not
-; the compile-time default, which is precisely the /D= test-install case this one
-; exists to serve. Re-opening the measured-working parse (2026-10-15, wrong twice
-; before it was right -- see its comment) to share 40 lines is the worse trade.
-; If `debug paths config` output ever changes, BOTH copies change together.
+; The current resolver follows paths.ts directly: XDG_CONFIG_HOME, otherwise
+; ~/.config. OPENCODE_CONFIG_DIR selects plugin discovery, not plugin state.
+; Resolve it separately from ResolveInstallDir, which follows plugin discovery.
 ;
 ; Failure is not fatal and must not guess: an empty $StateRoot means "skip the
 ; runtime copy", the plugin then downloads on first run (the pre-feature
 ; behaviour), and nothing writes 36 MB to a path no reader will ever check.
 Function ResolveStateDir
+  ; The preceding notes describe the old OpenCode CLI lookup. The plugin and
+  ; server actually use paths.ts/configHome: XDG_CONFIG_HOME, else ~/.config.
+  ; OPENCODE_CONFIG_DIR affects plugin discovery, not this plugin's state. Keep
+  ; the installed runtime and persisted uninstall data root on that same rule.
   StrCpy $StateRoot ""
-  nsExec::ExecToStack 'cmd /c opencode debug paths config > "$TEMP\mp-oc-config.txt" 2>&1'
-  Pop $0
-  Pop $9      ; the path also lands on stdout; the file is what gets read
-  FileOpen $1 "$TEMP\mp-oc-config.txt" r
-  ${If} $1 == ""
-    Return
-  ${EndIf}
-  FileRead $1 $2
-  FileClose $1
-  Delete "$TEMP\mp-oc-config.txt"
-  ; FileRead keeps the terminator; StrCpy -1 drops exactly that one byte (the
-  ; NSIS 3.13 behaviour behind the no-op upgrade delete -- see RemoveStalePayload).
-  StrCpy $2 "$2" -1
+  ReadEnvStr $2 "XDG_CONFIG_HOME"
   ${If} $2 == ""
-    Return
+    StrCpy $2 "$PROFILE\.config"
   ${EndIf}
-  ; Rooted check by value, never by wildcard: LogicLib ${If} string equality has
-  ; no `?` (measured 2026-10-15 -- the wildcard form rejected every real path).
-  StrCpy $3 "$2" 1 1
-  StrCpy $4 "$2" 1 0
-  StrCpy $5 "\\"
-  ${If} $3 == ":"
-    StrCpy $StateRoot "$2\mem-plus"
-    Return
+  ; Accept only drive-rooted and UNC paths. Reject drive-relative values such as
+  ; C:folder: GetFullPathNameW would otherwise resolve them against process state.
+  ; Compare literal prefixes; LogicLib string equality has no wildcard semantics.
+  StrCpy $3 "$2" 2 1
+  StrCpy $4 "$2" 2 0
+  StrCpy $5 ":\"
+  StrCpy $6 "\\"
+  ${If} $3 == $5
+    Goto state_root_absolute
   ${EndIf}
-  ${If} $4 == $5
-    StrCpy $StateRoot "$2\mem-plus"
+  ${If} $4 == $6
+    Goto state_root_absolute
+  ${EndIf}
+  Return
+  state_root_absolute:
+  ; NSIS GetFullPathName returns an empty string when the final directory does
+  ; not exist on this build. Win32 canonicalizes before creation, which is needed
+  ; on a clean install and must also match the persisted uninstall root.
+  System::Call 'kernel32::GetFullPathNameW(w "$2\opencode\mem-plus", i ${NSIS_MAX_STRLEN}, w .r0, p 0)i.r1'
+  ${If} $1 > 0
+  ${AndIf} $1 < ${NSIS_MAX_STRLEN}
+    StrCpy $StateRoot "$0"
     Return
   ${EndIf}
   StrCpy $StateRoot ""
@@ -435,8 +410,8 @@ SectionIn RO
   ; KB of the pinned zip (generated from runtime.json by build.ps1), rounded up
   ; so the "所需空间" line never understates -- same rule as SecDeps' 189500.
   AddSize ${RUNTIME_ZIP_SIZE_KB}
-  ; Hash-aware update into $INSTDIR: the helper removes only changed and extra
-  ; files, and the SetOverwrite-off pass below writes only what is missing.
+  ; Stage the embedded payload outside $INSTDIR. sync-payload.mjs validates all
+  ; incoming hashes before changing the installation and publishes verified files.
   ;
   ; `opencode service stop` was tried here first and is worse than useless: measured
   ; on 2026-10-11, `service stop` returned and 0.1 s later a new `opencode serve
@@ -459,27 +434,26 @@ SectionIn RO
   File "sync-payload.mjs"
   File "payload-hashes.txt"
   File "payload-dirs.txt"
+  ; File extraction stays private: no watcher sees a truncated live source file.
+  SetOutPath "$PLUGINSDIR\payload"
+  SetOverwrite on
+  File /r "payload\*"
 
-  ; sync-payload.mjs only DELETES. Identical files stay on disk; changed files are
-  ; removed so the File pass below rewrites them; paths the previous install owned
-  ; but this payload no longer ships are deleted. It runs before the payload because
-  ; the old manifests in $INSTDIR are still readable at that point.
-  ;
-  ; Node is the hash implementation because NSIS 3.13 has no SHA-256 primitive and
-  ; spawning certutil once per file would cost about 2,500 processes. Node (or bun)
-  ; is already a prerequisite for the dependency section below; if neither is
-  ; available, the fallback is the previous delete-all-then-write update, which
-  ; needs no helper at all.
-  DetailPrint "对比已安装文件与本次 payload 的哈希……"
-  nsExec::ExecToLog 'cmd /c node "$PLUGINSDIR\sync-payload.mjs" --target "$INSTDIR" --hashes "$PLUGINSDIR\payload-hashes.txt" --new-dirs "$PLUGINSDIR\payload-dirs.txt"'
+  ; The helper compares the old ownership manifests and staged hashes, then publishes
+  ; complete verified files and removes stale owned paths. Node or bun must succeed;
+  ; no delete-all/write fallback is permitted.
+  DetailPrint "正在校验插件文件，只替换有变化的内容……"
+  nsExec::ExecToLog 'cmd /c node "$PLUGINSDIR\sync-payload.mjs" --target "$INSTDIR" --source "$PLUGINSDIR\payload" --hashes "$PLUGINSDIR\payload-hashes.txt" --new-dirs "$PLUGINSDIR\payload-dirs.txt"'
   Pop $0
   ${If} $0 != 0
     DetailPrint "node 不可用或对比失败，尝试 bun……"
-    nsExec::ExecToLog 'cmd /c bun "$PLUGINSDIR\sync-payload.mjs" --target "$INSTDIR" --hashes "$PLUGINSDIR\payload-hashes.txt" --new-dirs "$PLUGINSDIR\payload-dirs.txt"'
+    nsExec::ExecToLog 'cmd /c bun "$PLUGINSDIR\sync-payload.mjs" --target "$INSTDIR" --source "$PLUGINSDIR\payload" --hashes "$PLUGINSDIR\payload-hashes.txt" --new-dirs "$PLUGINSDIR\payload-dirs.txt"'
     Pop $0
   ${EndIf}
 
   ${If} $0 == 0
+    ; These comments describe the superseded NSIS overwrite pass. The helper has
+    ; already published complete files; nothing below writes the live payload.
     ; The helper removed every file whose hash differs and left every identical
     ; file in place. SetOverwrite off makes File leave those identical files
     ; untouched (including their timestamps) while still writing the missing and
@@ -487,21 +461,16 @@ SectionIn RO
     ; `plugin/src/memory-parse.js` from a release that deleted `memory-parse.ts`
     ; exactly as if it were current -- which is why extras are deleted by the
     ; helper rather than merely left behind.
-    DetailPrint "增量更新：保留未变文件，只覆盖有变化的文件。"
-    SetOverwrite off
-    SetOutPath "$INSTDIR"
+    DetailPrint "增量更新完成：未变文件已保留，变化文件已校验并完整替换。"
     ; Recursive: the package is ~2550 files (the vendored openclaw tree) and every
     ; one of them is loaded at runtime.
-    File /r "payload\*"
-    SetOverwrite on
   ${Else}
-    ; Same failure contract as the old installer: a helper that cannot run means
-    ; a complete replacement, not a half-updated tree.
-    DetailPrint "增量更新不可用，回退到完整覆盖……"
-    Call RemoveStalePayload
-    SetOutPath "$INSTDIR"
-    SetOverwrite on
-    File /r "payload\*"
+    ; Failure may leave complete verified old/new files mixed, but never run npm or
+    ; restart OpenCode on that tree. Rerunning the installer completes publication.
+    DetailPrint "文件校验或替换失败，安装已停止。请查看上方错误并重试。"
+    StrCpy $SetupFailure "无法校验或替换插件文件。请关闭占用插件的程序，检查目录写入权限后重新安装。"
+    SetErrorLevel 1
+    Abort
   ${EndIf}
 
   ; Record what THIS install wrote, so the next one can do the same. Written after the
@@ -549,7 +518,7 @@ SectionIn RO
   CreateShortCut "$SMPROGRAMS\mem-plus\打开插件文件夹.lnk" "$INSTDIR"
   CreateShortCut "$SMPROGRAMS\mem-plus\卸载 mem-plus.lnk" "$INSTDIR\Uninstall.exe"
 
-  ; 轴二（2026-11-04）：把钉死的运行时 zip 放进 state root，首跑 server.mjs
+  ; 轴二（2026-11-04）：把固定版本的推理引擎压缩包放进 state root，首跑 server.mjs
   ; ensureRuntime 走"zip 在位 → sha256 校验 → tar.exe 本地解压"分支，免网络。
   ; 只写一个文件、不加新代码路径：解压与校验本来就是 ensureRuntime 的活，
   ; 安装器不复刻（NSIS 没有内置 unzip，引 helper 违背本文件的取舍）。
@@ -561,13 +530,23 @@ SectionIn RO
   ; 跳过已存在而非覆盖：SHA-256 由首跑的 ensureRuntime 把关，半截 zip 会被它
   ; 删掉重下，自愈；安装器在这里省一次 36 MB 的写盘。
   Call ResolveStateDir
+  ; Persist the actual install-time data root; an uninstall launched from Windows
+  ; Settings must not resolve it using a different shell environment.
+  ; Create a UTF-16 INI before WriteINIStr; Windows otherwise creates an ANSI file
+  ; and paths containing characters outside the active code page are lost.
+  FileOpen $0 "$INSTDIR\.mem-plus-uninstall.ini" w
+  FileWriteWord $0 0xFEFF
+  FileClose $0
+  WriteINIStr "$INSTDIR\.mem-plus-uninstall.ini" "mem-plus" "Product" "mem-plus"
+  WriteINIStr "$INSTDIR\.mem-plus-uninstall.ini" "mem-plus" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "Software\mem-plus" "StateRoot" "$StateRoot"
   ${If} $StateRoot == ""
-    DetailPrint "未能向 OpenCode 解析 state root，跳过运行时预下载（插件首跑会自行下载）。"
+    DetailPrint "未能向 OpenCode 解析 state root，跳过推理引擎预下载（插件首跑会自行下载）。"
   ${Else}
     ${If} ${FileExists} "$StateRoot\runtime\${RUNTIME_ZIP}"
-      DetailPrint "运行时已存在，跳过：$StateRoot\runtime\${RUNTIME_ZIP}"
+      DetailPrint "推理引擎压缩包已存在，跳过：$StateRoot\runtime\${RUNTIME_ZIP}"
     ${Else}
-      DetailPrint "预下载运行时到 $StateRoot\runtime……"
+      DetailPrint "预下载推理引擎到 $StateRoot\runtime……"
       CreateDirectory "$StateRoot\runtime"
       SetOutPath "$StateRoot\runtime"
       File /oname=${RUNTIME_ZIP} "runtime\${RUNTIME_ZIP}"
@@ -671,24 +650,24 @@ SectionIn RO
 
   ClearErrors
   nsExec::ExecToLog 'cmd /c npm install --prefix "$INSTDIR" $InstallFlags --no-audit --no-fund'
-  ${If} ${Errors}
+  ; nsExec pushes the process exit code (or error/timeout); it does not turn a
+  ; child's nonzero exit into the NSIS Errors flag. Always consume its result.
+  Pop $0
+  ${If} $0 != "0"
     ; npm can be missing from this process's PATH even when `where` found it --
     ; common when OpenCode was launched from a shortcut. bun is the documented
     ; fallback and produces an equivalent tree.
-    DetailPrint "npm 不可用，改用 bun……"
+    DetailPrint "npm 安装失败（$0），改用 bun……"
     ClearErrors
     nsExec::ExecToLog 'cmd /c bun install $InstallFlags --cwd "$INSTDIR"'
-    ${If} ${Errors}
+    Pop $0
+    ${If} $0 != "0"
       ; A silent install must never raise a modal dialog: nothing can dismiss it
       ; and the installer hangs until it is killed. ${Silent} is LogicLib's own
       ; answer to that question and is already included for ${If}.
       DetailPrint "依赖安装失败。"
-      ${IfNot} ${Silent}
-        MessageBox MB_OK|MB_ICONEXCLAMATION \
-          "依赖安装失败：既没有可用的 npm，也没有可用的 bun。$\r$\n$\r$\n\
-           $INSTDIR 已经有文件了，但还不能运行。$\r$\n\
-           请安装 Node.js 或 bun 后，在该目录里手动执行 npm install。"
-      ${EndIf}
+      StrCpy $SetupFailure "插件文件已写入，但依赖安装失败。请检查网络和 Node.js 或 Bun，随后重新运行安装程序。"
+      SetErrorLevel 1
       Abort
     ${EndIf}
   ${EndIf}
@@ -721,24 +700,29 @@ SectionEnd
 ; closed OpenCode before installing would be a surprise, so the status check comes first
 ; and the no-op branch only reports.
 Function RestartOpenCode
-  nsExec::ExecToStack 'cmd /c opencode service status'
+  ${If} $RestartChoice == 0
+    StrCpy $ResultText "已选择稍后重启。请在任务结束后手动重启 OpenCode，使插件生效。"
+    DetailPrint "$ResultText"
+    Return
+  ${EndIf}
+  nsExec::ExecToStack /TIMEOUT=15000 'cmd /c opencode service status'
   Pop $0
   Pop $1
   ${If} $0 == 0
     DetailPrint "正在重启 OpenCode……"
-    nsExec::ExecToLog 'cmd /c opencode service restart'
+    nsExec::ExecToLog /TIMEOUT=30000 'cmd /c opencode service restart'
     Pop $0
-    Pop $1
     ${If} $0 == 0
-      DetailPrint "OpenCode 已重启，记忆功能现在可用。"
+      StrCpy $ResultText "OpenCode 已重启。打开项目后即可使用记忆功能。"
     ${Else}
-      DetailPrint "OpenCode 没能自动重启，请手动启动它（安装已完成）。"
+      StrCpy $ResultText "OpenCode 自动重启失败。请手动重启 OpenCode，使插件生效。"
     ${EndIf}
   ${Else}
     ; Not running, so there is nothing to restart. The install is complete either
     ; way; the finish page says what to do.
-    DetailPrint "OpenCode 之前没有在运行，请手动启动它（安装已完成）。"
+    StrCpy $ResultText "未检测到运行中的 OpenCode。下次启动 OpenCode 时将加载插件。"
   ${EndIf}
+  DetailPrint "$ResultText"
 FunctionEnd
 
 
@@ -751,13 +735,26 @@ Section "Uninstall"
   ; point RMDir /r at an arbitrary directory. package.json ships in the payload
   ; and is unique enough to be a real check -- no other mem-plus file is, since
   ; the tree is the upstream one.
-  IfFileExists "$INSTDIR\package.json" 0 not_mem_plus
+  ${If} $UninstallIdentity != "mem-plus"
+    Goto not_mem_plus
+  ${EndIf}
+  ${If} $UninstallError != ""
+    Goto uninstall_failed
+  ${EndIf}
+  Push "$INSTDIR"
+  Call un.CheckPathAncestors
+  ${If} $PurgeMemoryData == 1
+    Call un.ValidateDataRoot
+  ${EndIf}
+  ${If} $UninstallError != ""
+    Goto uninstall_failed
+  ${EndIf}
+  SetOutPath "$TEMP"
   DetailPrint "删除插件文件……"
 
-  ; $INSTDIR is %USERPROFILE%\.config\opencode\plugins\mem-plus -- the *plugin*.
-  ; The user's memory lives one level up, at %USERPROFILE%\.config\opencode\mem-plus\
-  ; (diaries, SQLite index, DREAMS.md), and nothing below reaches it: $INSTDIR is
-  ; never a parent of it and nothing walks up.
+  ; $INSTDIR is the plugin directory. Memory usually lives alongside its config at
+  ; <config>\mem-plus (memory, SQLite index, DREAMS.md). Default uninstall never
+  ; enters it; the separate purge option uses the install-time registry path.
   ;
   ; Every file and directory below is deleted by name, from a manifest generated by
   ; build.ps1 while it was staging this very payload -- not `RMDir /r $INSTDIR`.
@@ -769,21 +766,19 @@ Section "Uninstall"
   ; That is not hypothetical here. `defaultModelDir()`
   ; (plugin/src/model/config.ts:121) resolves `<plugin root>/models` before falling
   ; back to the state root, so bge-m3 (~635 MB) can legitimately sit inside the
-  ; directory being uninstalled. The payload ships no models/ at all, so anything
-  ; named that is the user's, and deleting by name leaves it untouched -- in place,
-  ; not moved.
+  ; directory being uninstalled. The payload ships no models/ at all, so the ordinary
+  ; payload manifest leaves it untouched. Only explicit purge removes recognized data.
   ;
   ; Directories go afterwards, deepest first, and with RMDir's default (no /r) so
   ; one can only be removed when it is empty. Anything that survives is therefore
   ; the user's, and the check below says so instead of leaving a silent leftover.
-  Delete "$INSTDIR\Uninstall.exe"
+  ; Final self-removal is deferred until payload and optional data checks pass.
   ; The two upgrade lists, by name. They are not in payload-manifest.nsh because they
   ; are not payload -- build.ps1 writes them into $INSTDIR at install time, not into
   ; payload\ -- and leaving them would mean the next install after an uninstall reads a
   ; record of a tree that is no longer there.
-  Delete "$INSTDIR\.mem-plus-payload-files.txt"
-  Delete "$INSTDIR\.mem-plus-payload-dirs.txt"
   !include "payload-manifest.nsh"
+  !insertmacro MemPlusRemovePayload
 
   ; The manifest covers the payload only. These two are created by `npm install` in
   ; SecDeps, so build.ps1 never sees them and they cannot appear in the manifest --
@@ -793,14 +788,7 @@ Section "Uninstall"
   ; is ours by definition. It is also the only place /r is defensible, because the
   ; alternative would mean enumerating a dependency tree at build time and guessing
   ; at what the user's npm resolves.
-  Delete "$INSTDIR\package-lock.json"
-  RMDir /r "$INSTDIR\node_modules"
-
-  RMDir "$INSTDIR"
-  IfFileExists "$INSTDIR\*" 0 plugin_dir_gone
-    DetailPrint "插件目录里还留有你自己的文件（models 等），没有删除。"
-    DetailPrint "它们仍在：$INSTDIR"
-  plugin_dir_gone:
+  Call un.RemoveDependencies
 
   ; The staging and previous-install trees live one level above plugins/. SecMain
   ; clears both before every install; this is the other guaranteed cleanup point,
@@ -809,12 +797,6 @@ Section "Uninstall"
   ; script, and neither can hold anything a user put there.
   RMDir /r "$INSTDIR\..\..\mem-plus.__stage"
   RMDir /r "$INSTDIR\..\..\mem-plus.__old"
-
-  Delete "$SMPROGRAMS\mem-plus\打开插件文件夹.lnk"
-  Delete "$SMPROGRAMS\mem-plus\卸载 mem-plus.lnk"
-  RMDir "$SMPROGRAMS\mem-plus"
-  DeleteRegKey HKCU "Software\mem-plus"
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\mem-plus"
 
   ; Restart OpenCode, and this one is not cosmetic. Two things survive the file
   ; delete inside the running process:
@@ -832,25 +814,74 @@ Section "Uninstall"
   ; Same shape as SecReload: restart only if something is actually running, since
   ; starting a server nobody asked for is a surprise. `restart`, never `stop` --
   ; `service stop` alone does not hold on this machine.
-  nsExec::ExecToStack 'cmd /c opencode service status'
-  Pop $0
-  Pop $1
-  ${If} $0 == 0
-    DetailPrint "正在重启 OpenCode……"
-    nsExec::ExecToLog 'cmd /c opencode service restart'
-    Pop $0
-    Pop $1
-    ${If} $0 != 0
-      DetailPrint "OpenCode 没能自动重启，请手动重启它。"
+  Call un.ReleaseHost
+  StrCpy $UninstallError ""
+  ; A loaded .node library can survive the first pass. Give host shutdown a
+  ; bounded drain interval, then check paths rather than trusting RMDir's exit.
+  StrCpy $R9 0
+  uninstall_retry:
+    !insertmacro MemPlusRemovePayload
+    Call un.RemoveDependencies
+    StrCpy $UninstallError ""
+    !insertmacro MemPlusCheckPayload
+    IfFileExists "$INSTDIR\node_modules" 0 +2
+      StrCpy $UninstallError "依赖文件仍被占用：$INSTDIR\node_modules"
+    IfFileExists "$INSTDIR\package-lock.json" 0 +2
+      StrCpy $UninstallError "依赖清单未能删除：$INSTDIR\package-lock.json"
+    ${If} $UninstallError == ""
+      Goto uninstall_payload_done
     ${EndIf}
+    IntOp $R9 $R9 + 1
+    ${If} $R9 < 10
+      Sleep 200
+      Goto uninstall_retry
+    ${EndIf}
+    Goto uninstall_failed
+  uninstall_payload_done:
+  ${If} $UninstallReleaseError != ""
+    StrCpy $UninstallError "$UninstallReleaseError"
+    Goto uninstall_failed
+  ${EndIf}
+  ${If} $PurgeMemoryData == 1
+    Call un.RemoveMemoryData
+    ${If} $UninstallError != ""
+      Goto uninstall_failed
+    ${EndIf}
+    DetailPrint "所选记忆数据已删除。"
+    StrCpy $ResultText "已删除所选目录中的记忆数据和模型。其他位置的个人文件仍保留。$\r$\n$\r$\n$ResultText"
+  ${Else}
+    DetailPrint "记忆数据和模型已保留。"
+    StrCpy $ResultText "记忆、设置和模型已保留。以后在原位置重新安装，即可继续使用。$\r$\n$\r$\n$ResultText"
   ${EndIf}
 
+  Delete "$INSTDIR\.mem-plus-payload-files.txt"
+  Delete "$INSTDIR\.mem-plus-payload-dirs.txt"
+  Delete "$INSTDIR\.mem-plus-uninstall.ini"
+  Delete "$INSTDIR\Uninstall.exe"
+  Delete "$SMPROGRAMS\mem-plus\打开插件文件夹.lnk"
+  Delete "$SMPROGRAMS\mem-plus\卸载 mem-plus.lnk"
+  RMDir "$SMPROGRAMS\mem-plus"
+  DeleteRegKey HKCU "Software\mem-plus"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\mem-plus"
+  RMDir "$INSTDIR"
+  IfFileExists "$INSTDIR\*" 0 +2
+    DetailPrint "保留的用户文件仍在：$INSTDIR"
   DetailPrint "已从 Windows 应用列表中移除。"
   Goto done
+
+uninstall_failed:
+  DetailPrint "卸载未完成：$UninstallError"
+  DetailPrint "卸载入口已保留。关闭占用文件的程序后，请重新运行卸载。"
+  SetErrorLevel 1
+  IfSilent +2
+    MessageBox MB_OK|MB_ICONEXCLAMATION "卸载未完成：$\r$\n$UninstallError$\r$\n$\r$\n卸载入口已保留，请关闭占用文件的程序后重试。"
+  Abort
 
 not_mem_plus:
   ; Say why, and stop. A silent no-op here would look like a successful
   ; uninstall while leaving a stray folder behind.
+  SetErrorLevel 1
+  IfSilent +2
   MessageBox MB_OK|MB_ICONEXCLAMATION \
     "这个路径下没有找到 mem-plus：$\r$\n$\r$\n$INSTDIR$\r$\n$\r$\n\
      已经停止，没有删除任何东西。$\r$\n$\r$\n\
@@ -945,6 +976,10 @@ Function .onInit
   ;   $INSTDIR is something else -> either /D= or InstallDirRegKey already
   ;                                 supplied it, and both mean "use this"
   Call ResolveInstallDir
+  StrCpy $RestartChoice 1
+  StrCpy $ChangeFolder 0
+  StrCpy $SetupFailure "安装未完成。请展开详情检查错误，处理后重新运行安装程序。"
+  Call DetectSetupAction
   ; No SectionSetFlags here any more, and there is no section left to set flags on:
   ; every one is `SectionIn RO` and there is no component page, so /S runs all four.
   ; $Vectors below is not carried over from a flag -- it is simply assigned.
@@ -964,7 +999,9 @@ FunctionEnd
 Function .onInstFailed
   ; Fires when a File/WriteRegKey step failed. Say plainly that $INSTDIR may be
   ; partial, rather than letting the user find out later.
+  SetErrorLevel 1
+  ${IfNot} ${Silent}
   MessageBox MB_OK|MB_ICONEXCLAMATION \
-    "安装过程中出错。$\r$\n$\r$\n$INSTDIR 可能是不完整的。请重新运行本安装程序覆盖它。$\r$\n\
-     你的记忆数据保存在另一个目录，不受影响。"
+    "$SetupFailure$\r$\n$\r$\n插件位置$\r$\n$INSTDIR"
+  ${EndIf}
 FunctionEnd

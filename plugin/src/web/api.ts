@@ -17,12 +17,14 @@
 //   raw capture snapshots, which openclaw never intends to expose.
 import type { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { indexDocument, indexStats, missingVectorCount, staleEmbedderModels } from "../memory-index.js";
+import { withMemoryWorkspaceLock } from "../../../extensions/memory-core/src/memory-workspace-lock.js";
+import { scrubForgottenMemoryContent } from "../../../extensions/memory-core/src/memory-forget-guards.js";
 import { listRuntimeFiles, readModelConfig, readRuntimeManifest, readServiceConfig, resolveRuntimeFile, runtimeTag, runtimeZipPath, installedRuntimeTag, effectiveRuntimeDirPath } from "../model/config.js";
 import type { RuntimeVariant } from "../model/config.js";
 import type { ServiceHealth } from "../model/client.js";
@@ -31,6 +33,8 @@ import { readWebConfig } from "./config.js";
 import { readWikiConfig } from "../wiki/config.js";
 import { DREAMS_FILE_NAME, MEMORY_FILE_NAME, memoryHomeDir, projectSlug } from "../paths.js";
 import { checkForUpdate } from "../update-check.js";
+import type { ArchiveApiOptions } from "./archive-api.js";
+import { archiveConfigError } from "../archive-config.js";
 
 export type MemoryApiDeps = {
   /** The plugin's open index, or null when this OpenCode build has no node:sqlite. */
@@ -38,6 +42,7 @@ export type MemoryApiDeps = {
   workspaceDir: string;
   /** Whether `web.authPassword` is set; reported by the health probe. */
   authEnabled?: boolean;
+  archive?: ArchiveApiOptions;
   /**
    * `ctx.model.list()`, for the config form's model picker. Optional: a plugin
    * context without a model directory is an older host, and the form then falls
@@ -48,9 +53,9 @@ export type MemoryApiDeps = {
    * Runs the same code path as the `memory_reindex` tool, for the page's
    * "rebuild with vectors" button. Optional: absent when the retrieval tools were
    * not registered (no `node:sqlite`), and the endpoint then says so rather than
-   * pretending the rebuild happened.
+   * pretending the rebuild happened. The signal is aborted when the web server closes.
    */
-  reindex?: (input: { embed: boolean; embedBudget?: number }) => Promise<ReindexOutcome>;
+  reindex?: (input: { embed: boolean; embedBudget?: number; signal?: AbortSignal }) => Promise<ReindexOutcome>;
   /**
    * Whether embedding is possible at all, resolved once at startup by
    * `resolveEmbedAvailability`. The page needs it because the alternative is
@@ -129,16 +134,16 @@ export type RuntimeApi = {
    */
   activeVariant: RuntimeVariant;
   /**
-   * 装载期的运行时 tag（runtimeTag() 的装载值）。页面用它与盘上 manifest 的
+    * 装载期的推理引擎版本标识（runtimeTag() 的装载值）。页面用它与盘上 manifest 的
    * 现值比对：自动对齐把 runtime.json 写新后，status 立刻报 tagPending——
-   * 「重启 OpenCode 生效」语义（spawn 换新 tag 的运行时；行身份不随 tag 变，
+    * 「重启 OpenCode 生效」语义（spawn 换新引擎版本；行身份不随 tag 变，
    * 见 embedderIdFor）。
    */
   activeTag: string;
   /** 正在后台准备（--ensure 下载/解压中）的变体；状态页行内显示「准备中」。 */
   preparing(): readonly RuntimeVariant[];
   /**
-   * 后台准备一个引擎的运行时文件（server.mjs `--variant X --ensure`：下载→
+    * 后台准备一个引擎文件（server.mjs `--variant X --ensure`：下载→
    * 校验→解压即退，不起服务）。`force` 先删现有文件再取（行内「重新下载」）。
    * CUDA 在无 NVIDIA 驱动的机器上由服务端的门拒绝——页面侧也先拦一次。
    */
@@ -186,7 +191,7 @@ export async function forgetMemory(params: {
   const { forget, log, body } = params;
   if (!forget) {
     return fail(
-      "忘记功能不可用：本次运行未注册检索运行时。",
+      "忘记功能不可用：本次未注册检索组件。",
       503,
     );
   }
@@ -308,6 +313,7 @@ export type PromptFile = {
   name: string;
   path: string;
   exists: boolean;
+  error?: string;
   bytes?: number;
   content?: string;
   truncated?: boolean;
@@ -323,7 +329,7 @@ async function readPromptFile(name: string, file: string): Promise<PromptFile> {
     // Named `info`, not `stat`: shadowing the import would make the call below a
     // call on a Stats object, and the catch would report every file as missing.
     const info = await stat(file);
-    if (!info.isFile()) return { name, path: file, exists: false };
+    if (!info.isFile()) return { name, path: file, exists: false, error: "该路径不是普通文件。" };
     const handle = await open(file, "r");
     try {
       const buffer = Buffer.alloc(Math.min(info.size, MAX_PROMPT_FILE_BYTES));
@@ -342,7 +348,10 @@ async function readPromptFile(name: string, file: string): Promise<PromptFile> {
     } finally {
       await handle.close();
     }
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      return { name, path: file, exists: false, error: "文件读取失败，请检查文件权限后刷新。" };
+    }
     return { name, path: file, exists: false, sha256: "" };
   }
 }
@@ -401,7 +410,7 @@ export async function handlePromptFiles(workspaceDir: string): Promise<Response>
  * one.
  */
 export async function handleModelList(
-  listModels?: () => Promise<{ data?: unknown[] } | unknown[]>
+  listModels?: () => Promise<unknown>
 ): Promise<Response> {
   if (!listModels) {
     // This OpenCode build's plugin context has no model directory. Say so rather
@@ -418,13 +427,25 @@ export async function handleModelList(
 
   // The HTTP surface wraps the array in `{ location, data }`; a direct call may
   // hand back the array itself.
-  const list = Array.isArray(raw) ? raw : Array.isArray((raw as { data?: unknown[] })?.data) ? (raw as { data: unknown[] }).data : [];
+  const envelope = typeof raw === "object" && raw !== null ? raw as Record<string, unknown> : {};
+  const list = Array.isArray(raw) ? raw : Array.isArray(envelope.data) ? envelope.data : [];
+  const defaultRef = envelope.default && typeof envelope.default === "object"
+    ? envelope.default as Record<string, unknown>
+    : null;
+  const defaultModelID = typeof defaultRef?.id === "string"
+    ? defaultRef.id
+    : typeof defaultRef?.modelID === "string" ? defaultRef.modelID : "";
+  const defaultValue = defaultRef && typeof defaultRef.providerID === "string" && defaultModelID
+    ? `${defaultRef.providerID}/${defaultModelID}`
+    : null;
 
   const models: {
     value: string;
     label: string;
     providerID: string;
     modelID: string;
+    variants: string[];
+    efforts: Record<string, string>;
     enabled: boolean;
     status: string;
     context?: number;
@@ -435,6 +456,7 @@ export async function handleModelList(
     const info = entry as {
       providerID?: unknown;
       modelID?: unknown;
+      variants?: unknown;
       id?: unknown;
       name?: unknown;
       enabled?: unknown;
@@ -442,18 +464,40 @@ export async function handleModelList(
       limit?: { context?: unknown };
     };
     const providerID = typeof info.providerID === "string" ? info.providerID.trim() : "";
-    const modelID = typeof info.modelID === "string" ? info.modelID.trim() : "";
+    // OpenCode resolves a catalog alias by id, not the upstream API modelID.
+    const modelID = typeof info.id === "string" && info.id.trim() ? info.id.trim()
+      : typeof info.modelID === "string" ? info.modelID.trim() : "";
     if (!providerID || !modelID) continue;
     const value = `${providerID}/${modelID}`;
     // The same model can arrive twice (a provider and a template both listing
     // it); a picker with duplicates is a picker nobody trusts.
     if (seen.has(value)) continue;
     seen.add(value);
+    const variants = new Map<string, string>();
+    for (const item of Array.isArray(info.variants) ? info.variants : []) {
+      if (!item || typeof item !== "object") continue;
+      const variant = item as { id?: unknown; settings?: unknown; headers?: unknown; body?: unknown };
+      const id = typeof variant.id === "string" ? variant.id.trim() : "";
+      if (!id || id.includes("#") || id.startsWith("mem-plus-")) continue;
+      const settings = variant.settings && typeof variant.settings === "object"
+        ? variant.settings as Record<string, unknown>
+        : {};
+      const reasoningEffort = settings.reasoningEffort;
+      const hasOverlay = [variant.settings, variant.headers, variant.body].some(value =>
+        value && typeof value === "object" && Object.keys(value).length > 0);
+      const level = typeof reasoningEffort === "string" && /^(none|minimal|low|medium|high|xhigh|max)$/.test(reasoningEffort)
+        ? reasoningEffort
+        : !hasOverlay && /^(none|minimal|low|medium|high|xhigh|max)$/.test(id) ? id : undefined;
+      if (level) variants.set(id, level);
+    }
     models.push({
       value,
       label: typeof info.name === "string" && info.name.trim() ? info.name.trim() : modelID,
       providerID,
       modelID,
+      // The UI only needs identifiers. Provider headers and bodies stay in the host.
+      variants: [...variants.keys()],
+      efforts: Object.fromEntries(variants),
       enabled: info.enabled !== false,
       status: typeof info.status === "string" ? info.status : "active",
       context:
@@ -463,7 +507,7 @@ export async function handleModelList(
     });
   }
   models.sort((a, b) => a.providerID.localeCompare(b.providerID) || a.modelID.localeCompare(b.modelID));
-  return ok({ models, default: null, available: true });
+  return ok({ models, default: defaultValue, available: true });
 }
 
 /**
@@ -472,8 +516,8 @@ export async function handleModelList(
  * `options` comes back with secrets removed; `secrets` says which secret paths
  * are set so the form can show "已设置" without ever holding the value.
  */
-export async function handlePluginConfig(): Promise<Response> {
-  return ok(readPluginConfig());
+export async function handlePluginConfig(restart?: { instance: string; state: string; local: boolean }): Promise<Response> {
+  return Response.json({ success: true, data: { ...readPluginConfig(), restart } }, { headers: { "cache-control": "no-store" } });
 }
 
 /**
@@ -520,12 +564,16 @@ export async function handlePickDirectory(): Promise<Response> {
     "$f.Description = '选择目录'; " +
     "$f.ShowNewFolderButton = $true; " +
     "if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $f.SelectedPath }";
-  const result = spawnSync("pwsh", ["-STA", "-NoProfile", "-Command", script], {
-    encoding: "utf8",
-    timeout: 300000,
-    windowsHide: false,
+  const selected = await new Promise<string>((resolve, reject) => {
+    execFile("pwsh", ["-STA", "-NoProfile", "-Command", script], {
+      encoding: "utf8",
+      timeout: 300000,
+      windowsHide: false,
+    }, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(stdout.trim());
+    });
   });
-  const selected = (result.stdout ?? "").trim();
   return ok({ path: selected });
 }
 
@@ -575,6 +623,8 @@ export async function saveSettings(params: {
   log: (message: string, detail?: unknown) => void;
 }): Promise<Response> {
   const { options, sha256, create, log } = params;
+  const archiveError = archiveConfigError(options);
+  if (archiveError) return fail(archiveError, 400);
   const result = savePluginConfig({
     options,
     sha256: typeof sha256 === "string" ? sha256 : "",
@@ -602,9 +652,10 @@ export async function reindexMemory(params: {
   embedReady?: EmbedReadiness;
   embed: boolean;
   embedBudget?: number;
+  signal?: AbortSignal;
   log: (message: string, detail?: unknown) => void;
 }): Promise<Response> {
-  const { reindex, embedReady, embed, embedBudget, log } = params;
+  const { reindex, embedReady, embed, embedBudget, signal, log } = params;
   if (!reindex) {
     return fail("Rebuilding is unavailable: the retrieval tools were not registered in this runtime.", 503);
   }
@@ -621,8 +672,9 @@ export async function reindexMemory(params: {
     log(`api reindex refused: ${why}`);
     return fail(`没有可使用的向量模型：${why}`, 409);
   }
+  if (signal?.aborted) return fail("Reindex canceled because the web server is closing.", 503);
   try {
-    const outcome = await reindex({ embed, ...(embedBudget === undefined ? {} : { embedBudget }) });
+    const outcome = await reindex({ embed, ...(embedBudget === undefined ? {} : { embedBudget }), signal });
     log(`api reindex (embed=${embed}): ${outcome.content.split("\n")[0]}`, outcome.metadata);
     return ok(outcome);
   } catch (error) {
@@ -634,8 +686,8 @@ export async function reindexMemory(params: {
 
 /**
  * GPU 探针：`llama-server.exe --list-devices` 打一行设备就退出（server.mjs
- * 启动时用的同一条）。页面每次 GET 跑一次——只在运行时已下载时才跑，
- * 拿不到输出返回 null（"无可用设备"与"没装运行时"页面上分开显示）。
+ * 启动时用的同一条）。页面每次 GET 跑一次——只在推理引擎文件已下载时才跑，
+ * 拿不到输出返回 null（"无可用设备"与"推理引擎文件未安装"页面上分开显示）。
  */
 function probeGpuDevice(exe: string): string | null {
   try {
@@ -752,7 +804,7 @@ export async function handleRuntimeStatus(deps: MemoryApiDeps): Promise<Response
     autoDeleteRuntime: serviceCfg.autoDeleteRuntime,
     // 自动对齐（一直保持最新）把 runtime.json 写新后，装载期 tag 与现值不等：
     // 与变体 pending 同款语义，横幅提示重启（行身份不变，重启只为换 spawn
-    // 用的运行时）。
+    // 用的推理引擎版本）。
     // 判据改为「在跑的进程」而非装载期读到的文件：服务 /health 的 backend 带
     // `build bNNNNN`，与该变体实际会用的已装 tag 不等才提示重启。装载期 tag
     // 比对会在每次重装（内嵌 zip 旧于上游）后误报一次。
@@ -776,7 +828,7 @@ export async function handleRuntimeStatus(deps: MemoryApiDeps): Promise<Response
         installed: installedTags.cpu !== null,
         installedVersion: installedTags.cpu,
         updateAvailable: installedTags.cpu !== null && installedTags.cpu !== tag,
-        // 可跑的条件：盘上有运行时（离线直跑，不需要钉；旧 tag 目录同样能跑，
+        // 可跑的条件：盘上有推理引擎文件（离线直跑，不需要钉；旧 tag 目录同样能跑，
         // server.mjs 会回退用它），或 manifest 钉了 CPU 资产（能下载校验）。
         // 两者都没有 = 装不了，如实标不适配。
         compatible: installedTags.cpu !== null || manifest?.cpu !== undefined,
@@ -849,7 +901,7 @@ export async function downloadRuntime(params: {
   log: (message: string, detail?: unknown) => void;
 }): Promise<Response> {
   const { runtime, force, log } = params;
-  if (!runtime) return fail("运行时操作不可用：向量检索未启用（没有可用的嵌入模型或 model.embed = false）。", 503);
+  if (!runtime) return fail("推理引擎操作不可用：向量检索未启用（没有可用的嵌入模型或 model.embed = false）。", 503);
   // 待重启窗口里所选 ≠ 生效：下载按钮此刻会作用在"生效"那一个上，报的
   // 却是"所选"的状态——与其说一句含糊的成功，不如说清还没生效。
   const selected = readServiceConfig(readPluginConfig().options ?? {}).runtimeVariant;
@@ -1027,7 +1079,7 @@ export async function checkRuntimeUpdates(): Promise<Response> {
       pinned,
       latest,
       newer: latest !== null && latest !== pinned,
-      note: "运行时由「自动更新」开关保持最新：启动/准备时对齐上游最新 nightly 并写回 runtime.json（sha256 同步取自 API digest）。",
+      note: "推理引擎由「自动更新」开关保持最新：启动/准备时对齐上游最新 nightly 并写回 runtime.json（sha256 同步取自 API digest）。",
     });
   } catch (error) {
     return fail(
@@ -1054,7 +1106,7 @@ function saveServiceOptions(patch: Record<string, unknown>): { ok: boolean; stat
 }
 
 /**
- * POST /api/runtime/auto-prepare { enabled } — 「运行时缺失/损坏时自动补下」
+ * POST /api/runtime/auto-prepare { enabled } — 「推理引擎文件缺失/损坏时自动补下」
  * 开关。只写配置：值在 spawn 时活读（`readRuntimeSpawnFlags`），下次服务
  * 重启生效——它与行身份无耦合，不必等插件重载。
  */
@@ -1088,10 +1140,10 @@ export async function prepareRuntimeVariant(
   const variant = (body as { variant?: unknown } | null)?.variant;
   if (variant !== "vulkan" && variant !== "cuda" && variant !== "cpu") return fail("未知引擎变体（只支持 vulkan / cuda / cpu）", 400);
   if (!deps.runtime) {
-    return fail("运行时操作不可用：向量检索未启用（没有可用的嵌入模型或 model.embed = false）。", 503);
+    return fail("推理引擎操作不可用：向量检索未启用（没有可用的嵌入模型或 model.embed = false）。", 503);
   }
   if (variant === "cuda" && !nvidiaPresent()) {
-    return fail("本机未检测到 NVIDIA 驱动（nvidia-smi 不可用），不能下载 CUDA 运行时。", 409);
+    return fail("本机未检测到 NVIDIA 驱动（nvidia-smi 不可用），不能下载 CUDA 推理引擎。", 409);
   }
   const force = (body as { force?: unknown } | null)?.force === true;
   try {
@@ -1116,7 +1168,7 @@ export function listRuntimeFilesApi(deps: MemoryApiDeps, requestUrl: string): Re
     return fail("未知引擎变体（只支持 vulkan / cuda / cpu）", 400);
   }
   if (!deps.runtime) {
-    return fail("运行时操作不可用：向量检索未启用（没有可用的嵌入模型或 model.embed = false）。", 503);
+    return fail("推理引擎操作不可用：向量检索未启用（没有可用的嵌入模型或 model.embed = false）。", 503);
   }
   // inUse 标记的是服务**实际在用**的目录（钉死版缺时会回退旧版，见
   // handleRuntimeStatus），不是名义上的钉死版——否则回退运行中还能从列表
@@ -1151,7 +1203,7 @@ export async function releaseRuntimeVariant(
   if (typeof name !== "string" || name.length === 0) return fail("缺少要删除的文件名（name）", 400);
   if (!resolveRuntimeFile(variant, name)) return fail(`不认识的文件：${name}`, 400);
   if (!deps.runtime) {
-    return fail("运行时操作不可用：向量检索未启用（没有可用的嵌入模型或 model.embed = false）。", 503);
+    return fail("推理引擎操作不可用：向量检索未启用（没有可用的嵌入模型或 model.embed = false）。", 503);
   }
   // 生效引擎正在用的目录（含回退运行的旧版）：exe 被子进程握着，先拦。
   // 其余旧 tag 孤儿与 zip 放行——那正是列表式删除要清理的东西。
@@ -1193,6 +1245,12 @@ export async function savePromptFile(params: {
   workspaceDir: string;
   log: (message: string, detail?: unknown) => void;
 }): Promise<Response> {
+  return promptFileTarget(params.name, params.workspaceDir)?.indexed
+    ? withMemoryWorkspaceLock(memoryHomeDir(), () => savePromptFileAdmitted(params))
+    : savePromptFileAdmitted(params);
+}
+
+async function savePromptFileAdmitted(params: Parameters<typeof savePromptFile>[0]): Promise<Response> {
   const { name, content, baseSha256, db, workspaceDir, log } = params;
   if (typeof content !== "string") return fail("content must be a string");
   const bytes = Buffer.byteLength(content, "utf8");
@@ -1202,6 +1260,10 @@ export async function savePromptFile(params: {
 
   const target = promptFileTarget(name, workspaceDir);
   if (!target) return fail(`"${name}" is not an injected file`, 404);
+  if (target.indexed && scrubForgottenMemoryContent(content, { home: memoryHomeDir(),
+    relativePath: path.relative(memoryHomeDir(), target.file).replaceAll("\\", "/") }) !== content) {
+    return fail("content contains forgotten memory; remove it before saving", 409);
+  }
 
   // Optimistic concurrency: what the client saw must still be what is on disk.
   let currentSha = "";
@@ -1270,7 +1332,7 @@ export async function savePromptFile(params: {
  * used to offer a scope picker is gone, and the question the dialog asks -- "is
  * anything indexed at all" -- is about the whole memory home.
  */
-export function handleMemoryStats(db: DatabaseSync | null): Response {
+export function handleMemoryStats(db: DatabaseSync | null, embedReady?: EmbedReadiness): Response {
   if (!db) return fail("index unavailable: no node:sqlite in this OpenCode build", 503);
   const stats = indexStats(db);
   // Upstream's `source` column, not a mem-plus `documents.root`. The corpus split is a
@@ -1283,6 +1345,7 @@ export function handleMemoryStats(db: DatabaseSync | null): Response {
     bySource.find((row) => row.source === source)?.n ?? 0;
   return ok({
     total: countFor("memory"),
+    embedReady: embedReady?.usable === true,
     wiki: countFor("wiki"),
     sources: stats.sources,
     chunks: stats.chunks,

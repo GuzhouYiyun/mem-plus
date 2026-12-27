@@ -7,7 +7,7 @@
 //   p95≈76ms，GPU 常驻，不走网络、不生成），与冻结例句库比 cosine。
 //   escalation.ts 保持逐字节不动；正则命中的消息到不了这里。
 //
-// 判据（scripts/probe-recall-gate.mjs 校准，例句库 41 / 锚点 12 / 测试正例 24 /
+// 判据（qa/probes/probe-recall-gate.mjs 校准，例句库 41 / 锚点 12 / 测试正例 24 /
 //   测试负例 22，例句与测试集分离防背书）：
 //   max(exemplar cosine) >= 0.65 且 max(exemplar) >= max(anchor)
 //   —— 锚点库是现在时/操作型句式，用来挡「这段代码是干什么的」这类与回忆句
@@ -29,6 +29,7 @@ import { stateRoot } from "./paths.js";
 import { probeService, postJson } from "./model/client.js";
 import { embedderIdFor, type ServiceConfig } from "./model/config.js";
 import { isBatteryPaused } from "./model/power.js";
+import { createAutoEmbedScheduler, type AutoEmbedOptions } from "./auto-embed.js";
 
 /** 高于此且过锚点对比才升级深召回。0.65 是校准拐点：再降 FP 抬头。 */
 const THRESHOLD = 0.65;
@@ -107,10 +108,12 @@ const ANCHORS: readonly string[] = [
 ];
 
 export type RecallIntentGate = {
-  /** 后台预热：探测服务 + 载缓存 / 嵌例句库。可重入，失败留下次再试。 */
+  /** 后台预热：探测服务 + 载缓存 / 排一个例句批次；未就绪返回 false。可重入。 */
   prepare: () => Promise<boolean>;
   /** 正则落空的消息走这里；true = 判为回忆意图，调用方升级深召回。绝不抛。 */
   evaluate: (message: string) => Promise<boolean>;
+  /** Stop new embeddings, cancel active HTTP requests and drain preparation. */
+  dispose: () => Promise<void>;
 };
 
 function cosine(a: readonly number[], b: readonly number[]): number {
@@ -181,6 +184,8 @@ export function createRecallIntentGate(params: {
   service: ServiceConfig;
   embedModelPath: string;
   log: (message: string, detail?: unknown) => void;
+  /** Bounded preparation policy; production uses the shared automatic defaults. */
+  preparation?: Pick<AutoEmbedOptions, "debounceMs" | "budget" | "maxPassMs" | "cooldownMs">;
 }): RecallIntentGate {
   const embedderId = embedderIdFor(params.embedModelPath);
   let exemplarVecs: readonly (readonly number[])[] | null = null;
@@ -189,33 +194,54 @@ export function createRecallIntentGate(params: {
   let preparing: Promise<boolean> | null = null;
   let lastFailureLogged = false;
   let pauseLogged = false;
+  let disposed = false;
+  let disposeTask: Promise<void> | null = null;
+  let cacheChecked = false;
+  const bankVectors: number[][] = [];
+  const controller = new AbortController();
+  const embeddingTasks = new Set<Promise<readonly number[]>>();
 
-  async function embedText(text: string): Promise<readonly number[]> {
-    if (!url) throw new Error("intent gate: no service url");
-    const response = await postJson(`${url}/embed`, { input: text }, EMBED_TIMEOUT_MS);
-    if (response.status < 200 || response.status >= 300) {
-      throw new Error(`/embed ${response.status}`);
-    }
-    const vector = (response.json as { vector?: unknown }).vector;
-    if (!Array.isArray(vector)) throw new Error("/embed returned no vector");
-    return vector as number[];
+  function embedText(text: string, priority: "query" | "background" = "query", batchSignal?: AbortSignal): Promise<readonly number[]> {
+    if (disposed) return Promise.reject(new Error("intent gate disposed"));
+    if (!url) return Promise.reject(new Error("intent gate: no service url"));
+    const pending = (async () => {
+      const signal = batchSignal ? AbortSignal.any([controller.signal, batchSignal]) : controller.signal;
+      signal.throwIfAborted();
+      if (priority === "background") {
+        const found = await probeService(params.service);
+        signal.throwIfAborted();
+        if (!found || found.health.loaded?.embed !== true) throw new Error("intent gate: inference model is not loaded");
+        url = found.url;
+      }
+      const response = await postJson(`${url}/embed`, { input: text, priority }, EMBED_TIMEOUT_MS, signal);
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error(`/embed ${response.status}`);
+      }
+      const vector = (response.json as { vector?: unknown }).vector;
+      if (!Array.isArray(vector)) throw new Error("/embed returned no vector");
+      return vector as number[];
+    })();
+    embeddingTasks.add(pending);
+    void pending.finally(() => embeddingTasks.delete(pending)).catch(() => {});
+    return pending;
   }
 
-  async function build(): Promise<boolean> {
-    const cached = loadCache(embedderId);
-    if (cached) {
-      exemplarVecs = cached.exemplars;
-      anchorVecs = cached.anchors;
-      return true;
-    }
-    if (!url) return false;
-    // 冷嵌 53 条 ≈ 4 s，只在后台跑（prepare 的调用方从不 await 在消息路径上）。
+  async function build(budget: number, signal: AbortSignal): Promise<number> {
+    if (disposed || !url || (exemplarVecs && anchorVecs)) return 0;
+    // 例句库共 53 条，分批保留进度；prepare 的调用方从不在消息路径等待嵌入。
     const texts = [...EXEMPLARS, ...ANCHORS];
-    const vectors: number[][] = [];
-    for (const text of texts) vectors.push([...(await embedText(text))]);
+    const start = bankVectors.length;
+    const end = Math.min(texts.length, start + budget);
+    for (let index = start; index < end; index++) {
+      signal.throwIfAborted();
+      const vector = await embedText(texts[index]!, "background", signal);
+      if (disposed || signal.aborted) return bankVectors.length - start;
+      bankVectors.push([...vector]);
+    }
+    if (bankVectors.length < texts.length) return bankVectors.length - start;
     const next = {
-      exemplars: vectors.slice(0, EXEMPLARS.length),
-      anchors: vectors.slice(EXEMPLARS.length),
+      exemplars: bankVectors.slice(0, EXEMPLARS.length),
+      anchors: bankVectors.slice(EXEMPLARS.length),
     };
     exemplarVecs = next.exemplars;
     anchorVecs = next.anchors;
@@ -224,16 +250,36 @@ export function createRecallIntentGate(params: {
       embedderId,
       count: texts.length,
     });
-    return true;
+    return bankVectors.length - start;
   }
 
+  const preparation = createAutoEmbedScheduler({
+    ...params.preparation,
+    enabled: true,
+    log: params.log,
+    pausedOnBattery: () => isBatteryPaused(params.service),
+    serviceReady: async () => {
+      const found = await probeService(params.service);
+      if (disposed || !found || found.health.loaded?.embed !== true) return false;
+      url = found.url;
+      return true;
+    },
+    embedMissing: (budget, signal) => build(budget, signal),
+  });
+
   const prepare = (): Promise<boolean> => {
+    if (disposed) return Promise.resolve(false);
     if (exemplarVecs && anchorVecs) return Promise.resolve(true);
     if (preparing) return preparing;
     preparing = (async () => {
       try {
-        // 电池暂停门（model/power.ts，fail-open）：例句库冷建是 53 条 ≈4 s
-        // 的批量 GPU 活，不在电池上烧；`evaluate` 的单条消息嵌入不走这里
+        if (!cacheChecked) {
+          const cached = loadCache(embedderId);
+          cacheChecked = true;
+          if (cached) { exemplarVecs = cached.exemplars; anchorVecs = cached.anchors; }
+        }
+        // 电池暂停门（model/power.ts，fail-open）：例句库冷建是分批后台
+        // GPU 活，不在电池上烧；`evaluate` 的单条消息嵌入不走这里
         // （热服务上 ~70 ms，放行，且它在消息路径上——这里只拦后台 prepare，
         // 每回合一记日志，不逐条刷）。
         if (await isBatteryPaused(params.service)) {
@@ -245,14 +291,21 @@ export function createRecallIntentGate(params: {
           }
           return false;
         }
+        if (disposed) return false;
         pauseLogged = false;
-        if (!url) {
+        // A configured URL is not evidence that its model is loaded. Probe it
+        // too, so a stopped engine cannot acquire a bank of waiting requests.
+        if (!url || !exemplarVecs || !anchorVecs) {
           const found = await probeService(params.service);
-          if (!found) return false;
+          if (disposed) return false;
+          if (!found || found.health.loaded?.embed !== true) return false;
           url = found.url;
         }
-        return await build();
+        if (exemplarVecs && anchorVecs) return true;
+        preparation.schedule("intent/exemplars");
+        return false;
       } catch (error) {
+        if (disposed) return false;
         url = null;
         if (!lastFailureLogged) {
           lastFailureLogged = true;
@@ -268,7 +321,14 @@ export function createRecallIntentGate(params: {
 
   return {
     prepare,
+    dispose: () => disposeTask ??= (async () => {
+      disposed = true;
+      controller.abort();
+      await Promise.all([preparation.dispose(), preparing?.catch(() => false)]);
+      await Promise.allSettled([...embeddingTasks]);
+    })(),
     evaluate: async (message: string) => {
+      if (disposed) return false;
       // 未就绪：立刻 false，后台再踢一次 prepare。绝不在关键路径上等例句库。
       if (!exemplarVecs || !anchorVecs || !url) {
         void prepare();
@@ -287,6 +347,7 @@ export function createRecallIntentGate(params: {
         }
         return hit;
       } catch (error) {
+        if (disposed) return false;
         // 服务死了：URL 作废，本条 false，后台重探。
         url = null;
         if (!lastFailureLogged) {

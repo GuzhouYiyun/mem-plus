@@ -28,9 +28,7 @@
 // `filterProjectScopedCuratedContext` in `project-key.ts` (upstream's
 // `filterProjectScopedCuratedContextFiles`, applied to the file text). See
 // `docs/memory-chain.md` §5, "Project scoping".
-import {
-  stripMemoryAnnotationCarriers,
-} from "../../packages/memory-host-sdk/src/host/curated-annotations.js";
+import { automaticExcerpt } from "./curated-context.js";
 import { isAutomaticMemoryEntryEligible } from "../../packages/memory-host-sdk/src/host/types.js";
 import {
   listCuratedProjectCandidates,
@@ -124,9 +122,12 @@ export function buildProjectMemoryBootstrap(params: {
   // Count the final newline as well as separators between admitted entries.
   let renderedChars = lines.join("\n").length + 1;
   if (renderedChars > maxChars) return [];
+  const delivered = new Set<string>();
   for (const entry of candidates) {
+    const fact = automaticExcerpt(entry).replace(/\s+/gu, " ").trim();
+    if (!fact || delivered.has(fact)) continue;
     const snippet = truncateEntry(
-      stripMemoryAnnotationCarriers(entry.snippet).replace(/\s+/gu, " ").trim(),
+      fact,
       PROJECT_MEMORY_ENTRY_MAX_CHARS,
     );
     if (!snippet) continue;
@@ -134,6 +135,7 @@ export function buildProjectMemoryBootstrap(params: {
     const candidateChars = renderedChars + line.length + 1;
     if (candidateChars <= maxChars) {
       lines.push(line);
+      delivered.add(fact);
       renderedChars = candidateChars;
     }
   }
@@ -147,6 +149,7 @@ export function buildProjectMemoryBootstrap(params: {
  * turn -- upstream's `catch` returns `[]` for exactly this reason.
  */
 export function prepareProjectMemoryBootstrap(params: {
+  workspaceDir?: string;
   db: import("node:sqlite").DatabaseSync;
   activeProjectKeys: readonly string[];
   log: (message: string, detail?: unknown) => void;
@@ -155,6 +158,7 @@ export function prepareProjectMemoryBootstrap(params: {
   try {
     const entries = listCuratedProjectCandidates({
       db: params.db,
+      workspaceDir: params.workspaceDir,
       limit: PROJECT_CANDIDATE_LIMIT,
       // Passed down so the filtering happens in SQL, upstream's way: with an empty list
       // upstream returns `[]` outright rather than handing back annotated entries for the

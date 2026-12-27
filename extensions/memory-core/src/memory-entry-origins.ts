@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -21,6 +21,7 @@ import {
   memorySessionTombstonesExist,
 } from "./memory-session-tombstones.js";
 import { extractPromotionKeys } from "./short-term-promotion-memory-write.js";
+import { legacyFail, legacyWorkspaceKey, readLegacyJournalsInDatabase, type LegacyFlushJournal } from "./legacy-flush-identity.js";
 
 export type { MemoryEntryOrigin };
 
@@ -132,6 +133,21 @@ function openMemoryOriginDatabase(agentId: string): DatabaseSync {
   db.exec("PRAGMA busy_timeout = 5000");
   if (!ensuredDatabases.has(db)) {
     ensureMemoryEntryOriginsSchema(db);
+    // Forget keeps identities, never body text. Session tombstones alone cannot
+    // reject a restored promotion after its live lineage rows have been removed.
+    db.exec(`CREATE TABLE IF NOT EXISTS memory_entry_tombstones (
+      entry_key TEXT NOT NULL, agent_id TEXT NOT NULL, session_id TEXT NOT NULL,
+      PRIMARY KEY (entry_key, agent_id, session_id)
+    ) STRICT`);
+    db.exec(`CREATE TABLE IF NOT EXISTS memory_legacy_flush_journal (
+      agent_id TEXT NOT NULL, workspace_key TEXT NOT NULL, entry_key TEXT NOT NULL,
+      session_id TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('planned','ready','completed','forgotten')),
+      plan TEXT NOT NULL, PRIMARY KEY (agent_id, workspace_key, entry_key)
+    ) STRICT`);
+    db.exec(`CREATE TABLE IF NOT EXISTS memory_legacy_flush_forget_receipts (
+      agent_id TEXT NOT NULL, workspace_key TEXT NOT NULL, entry_key TEXT NOT NULL,
+      PRIMARY KEY (agent_id, workspace_key, entry_key)
+    ) STRICT`);
     // Same wrapper as the origins schema, so it runs inside the same WeakSet guard:
     // once per connection, and never on a database that already has the row.
     ensureMemoryIndexStateSchema(db);
@@ -206,6 +222,7 @@ export function recordMemorySessionTombstonesInDatabase(
     sessionIds: readonly string[];
     reason?: string;
     createdAt?: number;
+    entryOrigins?: readonly { entryKey: string; sessionId: string }[];
   },
 ): number {
   const sessionIds = [...new Set(params.sessionIds)];
@@ -213,6 +230,10 @@ export function recordMemorySessionTombstonesInDatabase(
     return 0;
   }
   ensureMemorySessionTombstones(db);
+  db.exec(`CREATE TABLE IF NOT EXISTS memory_entry_tombstones (
+    entry_key TEXT NOT NULL, agent_id TEXT NOT NULL, session_id TEXT NOT NULL,
+    PRIMARY KEY (entry_key, agent_id, session_id)
+  ) STRICT`);
   const reason = params.reason ?? "forgotten";
   const createdAt = params.createdAt ?? Date.now();
   return runSqliteImmediateTransactionSync(db, () => {
@@ -235,7 +256,27 @@ export function recordMemorySessionTombstonesInDatabase(
       );
       recorded += Number(result.numAffectedRows ?? 0n);
     }
-    if (recorded > 0) {
+    let recordedKeys = 0;
+    const insertKey = db.prepare("INSERT OR IGNORE INTO memory_entry_tombstones (entry_key, agent_id, session_id) VALUES (?, ?, ?)");
+    const selected = new Set(sessionIds);
+    for (const origin of params.entryOrigins ?? []) {
+      if (selected.has(origin.sessionId)) {
+        recordedKeys += Number(insertKey.run(origin.entryKey, params.agentId, origin.sessionId).changes);
+      }
+    }
+    if (params.agentId === "main" && tableExists(db, "memory_legacy_flush_journal")) {
+      const journals = readLegacyJournalsInDatabase(db).filter(journal => selected.has(journal.sessionID));
+      for (const journal of journals) {
+        recordedKeys += Number(insertKey.run(journal.entryID, params.agentId, journal.sessionID).changes);
+        db.prepare("UPDATE memory_legacy_flush_journal SET state = 'forgotten' WHERE agent_id = ? AND workspace_key = ? AND entry_key = ?")
+          .run(params.agentId, journal.workspaceKey, journal.entryID);
+        if (tableExists(db, "memory_legacy_flush_forget_receipts")) {
+          db.prepare("DELETE FROM memory_legacy_flush_forget_receipts WHERE agent_id = ? AND workspace_key = ? AND entry_key = ?")
+            .run(params.agentId, journal.workspaceKey, journal.entryID);
+        }
+      }
+    }
+    if (recorded > 0 || recordedKeys > 0) {
       // A shadow index can have no published chunks yet. Its existing revision
       // fence must still reject a rebuild prepared before this deletion.
       executeSqliteQuerySync(
@@ -264,6 +305,55 @@ export function recordMemoryEntryOrigins(params: {
   );
 }
 
+/** Durable, text-free migration receipts share forget's identity database. */
+export function listLegacyFlushJournals(home: string): LegacyFlushJournal[] {
+  return readLegacyJournalsInDatabase(openMemoryOriginDatabase("main"), home);
+}
+
+export function beginLegacyFlushJournal(home: string, journal: LegacyFlushJournal): LegacyFlushJournal {
+  const db = openMemoryOriginDatabase("main");
+  return runSqliteImmediateTransactionSync(db, () => {
+    if (journal.workspaceKey !== legacyWorkspaceKey(home) || journal.state !== "planned") legacyFail("LEGACY_INVALID_JOURNAL");
+    const existing = readLegacyJournalsInDatabase(db, home).find(item => item.entryID === journal.entryID);
+    if (existing) {
+      if (JSON.stringify({ ...existing, state: "planned" }) !== JSON.stringify(journal)) legacyFail("LEGACY_PLAN_CONFLICT");
+      return existing;
+    }
+    if (memorySessionTombstonesExist(db) && db.prepare("SELECT 1 FROM memory_session_tombstones WHERE agent_id = 'main' AND session_id = ?").get(journal.sessionID) ||
+        db.prepare("SELECT 1 FROM memory_entry_tombstones WHERE agent_id = 'main' AND entry_key = ?").get(journal.entryID)) legacyFail("LEGACY_FORGOTTEN");
+    db.prepare("INSERT INTO memory_legacy_flush_journal (agent_id, workspace_key, entry_key, session_id, state, plan) VALUES ('main', ?, ?, ?, 'planned', ?)")
+      .run(journal.workspaceKey, journal.entryID, journal.sessionID, JSON.stringify(journal));
+    db.prepare("UPDATE memory_index_state SET revision = revision + 1 WHERE id = 1").run();
+    return readLegacyJournalsInDatabase(db, home).find(item => item.entryID === journal.entryID)!;
+  });
+}
+
+export function advanceLegacyFlushJournal(home: string, entryID: string, state: "ready" | "completed"): void {
+  const db = openMemoryOriginDatabase("main");
+  runSqliteImmediateTransactionSync(db, () => {
+    const journal = readLegacyJournalsInDatabase(db, home).find(item => item.entryID === entryID);
+    if (!journal || journal.state === "forgotten" ||
+        memorySessionTombstonesExist(db) && db.prepare("SELECT 1 FROM memory_session_tombstones WHERE agent_id = 'main' AND session_id = ?").get(journal.sessionID) ||
+        db.prepare("SELECT 1 FROM memory_entry_tombstones WHERE agent_id = 'main' AND entry_key = ?").get(entryID)) legacyFail("LEGACY_FORGOTTEN");
+    if (journal.state !== state && journal.state !== (state === "ready" ? "planned" : "ready")) legacyFail("LEGACY_INVALID_TRANSITION");
+    db.prepare("UPDATE memory_legacy_flush_journal SET state = ? WHERE agent_id = 'main' AND workspace_key = ? AND entry_key = ?")
+      .run(state, journal.workspaceKey, entryID);
+  });
+}
+
+/** Release the read fence only after every planned purge succeeds. */
+export function settleLegacyFlushForget(home: string, entryIDs: readonly string[]): void {
+  if (!entryIDs.length) return;
+  const db = openMemoryOriginDatabase("main");
+  runSqliteImmediateTransactionSync(db, () => {
+    const selected = new Set(entryIDs);
+    const journals = readLegacyJournalsInDatabase(db, home).filter(journal => selected.has(journal.entryID));
+    if (journals.length !== selected.size || journals.some(journal => journal.state !== "forgotten")) legacyFail("LEGACY_INVALID_TRANSITION");
+    for (const journal of journals) db.prepare(`INSERT OR IGNORE INTO memory_legacy_flush_forget_receipts
+      (agent_id, workspace_key, entry_key) VALUES ('main', ?, ?)`).run(journal.workspaceKey, journal.entryID);
+  });
+}
+
 /**
  * UPSTREAM: `forget.mark` (`memory-forget-kernel.ts:32-51`) calls
  * `recordMemorySessionTombstonesInDatabase(db, input)` on a connection its worker
@@ -284,6 +374,7 @@ export function recordMemorySessionTombstones(params: {
   sessionIds: readonly string[];
   reason?: string;
   createdAt?: number;
+  entryOrigins?: readonly { entryKey: string; sessionId: string }[];
 }): number {
   if (params.sessionIds.length === 0) {
     return 0;
@@ -292,7 +383,7 @@ export function recordMemorySessionTombstones(params: {
   return recordMemorySessionTombstonesInDatabase(db, params);
 }
 
-function deleteMemoryEntryOrigins(params: {
+export function deleteMemoryEntryOrigins(params: {
   agentId: string;
   entryKeys: readonly string[];
   sessionIds?: readonly string[];
@@ -318,6 +409,32 @@ function deleteMemoryEntryOrigins(params: {
     return 0;
   }
   return deleteMemoryEntryOriginsInDatabase(openMemoryOriginDatabase(params.agentId), params);
+}
+
+/** Minimal identity fence for restore/reindex; no forgotten content is retained. */
+export function listForgottenMemoryEntryKeys(agentId: string, sessionIds?: readonly string[]): string[] {
+  if (sessionIds?.length === 0) return [];
+  const held = memoryOriginDatabases.get(agentId);
+  const env = { ...process.env, OPENCLAW_STATE_DIR: resolveStateDir() };
+  const pathname = resolveOpenClawAgentSqlitePath({ agentId, env });
+  if (!held) {
+    try { statSync(pathname); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+  }
+  // This fence runs on every runtime short-term read. A read must neither create
+  // an agent database nor migrate an older one; unreadable existing data still
+  // fails closed instead of being mistaken for an empty tombstone set.
+  const db = held ?? new DatabaseSync(pathname, { readOnly: true });
+  try {
+    if (!tableExists(db, "memory_entry_tombstones")) return [];
+    const rows = db.prepare("SELECT entry_key, session_id FROM memory_entry_tombstones WHERE agent_id = ?")
+      .all(agentId) as { entry_key: string; session_id: string }[];
+    const selected = sessionIds ? new Set(sessionIds) : undefined;
+    return [...new Set(rows.filter(row => !selected || selected.has(row.session_id)).map(row => row.entry_key))];
+  } finally { if (!held) db.close(); }
 }
 
 /** Mutate only the supplied connection; callers retain its admission and lifetime. */

@@ -45,7 +45,7 @@ export type RuntimeActionsParams = {
    * 回落到活读配置 = 下次 spawn 会用的值）。生效判定与文件占用守卫都按它算。
    */
   readonly runningVariant: () => RuntimeVariant;
-  /** 装载期的运行时 tag（runtimeTag() 的装载值）；页面拿它算 tagPending。 */
+  /** 装载期的推理引擎版本标识（runtimeTag() 的装载值）；页面拿它算 tagPending。 */
   readonly activeTag: string;
   /** One manual embedder-repair pass; coalesces with an in-flight run. */
   readonly repair: () => Promise<RepairOutcome>;
@@ -67,7 +67,7 @@ export function createRuntimeActions(params: RuntimeActionsParams): RuntimeApi |
     activeTag,
     probe: () => probeService(serviceConfig),
     download: async (force: boolean): Promise<RuntimeAction> => {
-      // 电池暂停预检放在最前：不能先拆了运行时再拒绝启动
+      // 电池暂停预检放在最前：不能先拆了推理引擎文件再拒绝启动
       // （force 分支第一步就是 dispose + 删 zip）。文案必须
       // 明说原因——落到下面 ready() 的通用超时话术就是假话。
       if (await isBatteryPaused(serviceConfig)) {
@@ -81,7 +81,7 @@ export function createRuntimeActions(params: RuntimeActionsParams): RuntimeApi |
       const variant = runningVariant();
       if (force) {
         // 先停再删：llama-server.exe 正在跑时 Windows 锁着文件，删不掉。
-        await localService.dispose();
+        await localService.stop();
         try {
           rmSync(runtimeDirPath(variant), { recursive: true, force: true });
           rmSync(runtimeZipPath(variant), { force: true });
@@ -91,17 +91,17 @@ export function createRuntimeActions(params: RuntimeActionsParams): RuntimeApi |
         } catch (error) {
           return {
             ok: false,
-            detail: `删除旧运行时失败（可能仍被占用）：${error instanceof Error ? error.message : String(error)}`,
+            detail: `删除旧推理引擎文件失败（可能仍被占用）：${error instanceof Error ? error.message : String(error)}`,
           };
         }
       }
       const started = await localService.ready({ forcePrepare: true });
-      if (started) return { ok: true, detail: `运行时就绪，服务已启动：${localService.url ?? ""}` };
+      if (started) return { ok: true, detail: `推理引擎就绪，服务已启动：${localService.url ?? ""}` };
       return {
         ok: false,
         detail: force
           ? "重新下载已触发，但服务 30 秒内未就绪——下载在后台继续，完成后自动恢复，稍后刷新本页"
-          : "启动已触发（首次包含运行时下载），但服务 30 秒内未就绪——下载在后台继续，完成后自动恢复，稍后刷新本页",
+          : "启动已触发（首次包含推理引擎下载），但服务 30 秒内未就绪——下载在后台继续，完成后自动恢复，稍后刷新本页",
       };
     },
     restart: async (): Promise<RuntimeAction> => {
@@ -113,7 +113,7 @@ export function createRuntimeActions(params: RuntimeActionsParams): RuntimeApi |
         };
       }
       const before = await probeService(serviceConfig);
-      await localService.dispose();
+      await localService.stop();
       const started = await localService.ready();
       if (!started) return { ok: false, detail: "服务未能就绪：30 秒内没有响应，稍后重试或查看日志" };
       const after = await probeService(serviceConfig);
@@ -135,7 +135,7 @@ export function createRuntimeActions(params: RuntimeActionsParams): RuntimeApi |
       }
       // 生效变体的 exe 被子进程握着：先停再删（与 download force
       // 同一条规矩）；非生效变体没人占，直接删。生效 = spawn 真身。
-      if (variant === runningVariant()) await localService.dispose();
+      if (variant === runningVariant()) await localService.stop();
       if (force) {
         try {
           rmSync(runtimeDirPath(variant), { recursive: true, force: true });
@@ -144,7 +144,7 @@ export function createRuntimeActions(params: RuntimeActionsParams): RuntimeApi |
         } catch (error) {
           return {
             ok: false,
-            detail: `删除旧运行时失败（可能仍被占用）：${error instanceof Error ? error.message : String(error)}`,
+            detail: `删除旧推理引擎文件失败（可能仍被占用）：${error instanceof Error ? error.message : String(error)}`,
           };
         }
       }

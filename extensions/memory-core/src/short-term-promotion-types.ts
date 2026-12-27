@@ -12,6 +12,7 @@ import type {
   ShortTermDreamingStatsEntry,
 } from "openclaw/plugin-sdk/memory-core-host-status";
 import type { ConceptTagScriptCoverage } from "./concept-vocabulary.js";
+import type { ShortTermRecallSourceVersion } from "./short-term-recall-source.js";
 
 export const DEFAULT_PROMOTION_MIN_SCORE = DEFAULT_MEMORY_DEEP_DREAMING_MIN_SCORE;
 export const DEFAULT_PROMOTION_MIN_RECALL_COUNT = DEFAULT_MEMORY_DEEP_DREAMING_MIN_RECALL_COUNT;
@@ -48,6 +49,8 @@ export type ShortTermRecallEntry = {
   projectKey?: string;
   promotedAt?: string;
   provenance?: MemoryEntryProvenance;
+  /** Indexed file generation bound to this exact stored projection; no inferred owner. */
+  sourceVersion?: ShortTermRecallSourceVersion;
 };
 
 export type ShortTermRecallStore = {
@@ -75,11 +78,7 @@ export type ShortTermStoreMeta = {
   updatedAt: string;
 };
 
-export type ShortTermLockEntry = {
-  owner: string;
-  acquiredAt: number;
-  ownerStartTime?: number;
-};
+export type { ShortTermLockEntry } from "./memory-workspace-lock.js";
 
 export type PromotionCandidate = Omit<
   ShortTermRecallEntry,

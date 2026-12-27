@@ -40,6 +40,8 @@ export type MemoryArtifactProvenance = {
   observedAt: number;
   sessionId?: string;
   sessionKey?: string;
+  /** Restore carries the original writer context; absent keeps legacy interactive semantics. */
+  sessionKind?: "interactive" | "unknown";
 };
 
 type StoredMemoryArtifactProvenance = MemoryArtifactProvenance & {
@@ -156,6 +158,7 @@ function normalizeStoredProvenance(
     (value.originClass !== "agent" && value.originClass !== "untrusted") ||
     !Number.isSafeInteger(value.observedAt) ||
     typeof value.reservationId !== "string" ||
+    (value.sessionKind !== undefined && value.sessionKind !== "interactive" && value.sessionKind !== "unknown") ||
     value.reservationId.length === 0
   ) {
     return undefined;
@@ -170,6 +173,7 @@ function toPublicProvenance(stored: StoredMemoryArtifactProvenance): MemoryArtif
     observedAt: stored.observedAt,
     ...(stored.sessionId ? { sessionId: stored.sessionId } : {}),
     ...(stored.sessionKey ? { sessionKey: stored.sessionKey } : {}),
+    ...(stored.sessionKind ? { sessionKind: stored.sessionKind } : {}),
   };
 }
 
@@ -186,6 +190,7 @@ export async function recordMemoryArtifactWriteProvenance(params: {
   observedAt: number;
   sessionId?: string;
   sessionKey?: string;
+  sessionKind?: "interactive" | "unknown";
 }): Promise<(() => Promise<void>) | undefined> {
   const address = resolveAddress(params);
   if (!address) {
@@ -222,6 +227,7 @@ export async function recordMemoryArtifactWriteProvenance(params: {
       observedAt: params.observedAt,
       ...(params.sessionId ? { sessionId: params.sessionId } : {}),
       ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
+      ...(params.sessionKind ? { sessionKind: params.sessionKind } : {}),
       reservationId,
     };
   });
@@ -244,13 +250,12 @@ export async function recordMemoryArtifactWriteProvenance(params: {
 export async function clearMemoryArtifactProvenance(params: {
   workspaceDir: string;
   relativePath: string;
-  contentBefore: string;
-}): Promise<void> {
+} & ({ contentBefore: string } | { contentHash: string })): Promise<void> {
   const address = resolveAddress(params);
   if (!address) {
     return;
   }
-  const expectedHash = sha256Hex(params.contentBefore);
+  const expectedHash = "contentHash" in params ? params.contentHash : sha256Hex(params.contentBefore);
   await openStore().deleteIf(address.storeKey, (current) => current.fileHash === expectedHash);
 }
 
@@ -264,6 +269,23 @@ export async function readMemoryArtifactProvenance(params: {
   }
   const stored = normalizeStoredProvenance(await openStore().lookup(address.storeKey), address);
   return stored ? toPublicProvenance(stored) : undefined;
+}
+
+/** Identity-only maintenance keeps the recorded trust and writer unchanged. */
+export async function rekeyMemoryArtifactProvenance(params: {
+  workspaceDir: string; relativePath: string; before: MemoryArtifactProvenance; afterHash: string;
+}): Promise<void> {
+  const address = resolveAddress(params);
+  if (!address || !/^[a-f0-9]{64}$/u.test(params.afterHash)) throw new Error("LEGACY_INVALID_PROVENANCE");
+  await openStore().update(address.storeKey, current => {
+    const stored = normalizeStoredProvenance(current, address);
+    const expected = { ...params.before, fileHash: params.afterHash };
+    if (stored && JSON.stringify(toPublicProvenance(stored)) === JSON.stringify(expected)) return stored;
+    if (!stored || JSON.stringify(toPublicProvenance(stored)) !== JSON.stringify(params.before)) {
+      throw Object.assign(new Error("LEGACY_PROVENANCE_CHANGED"), { code: "LEGACY_PROVENANCE_CHANGED" });
+    }
+    return { ...stored, fileHash: params.afterHash };
+  });
 }
 
 export async function listMemoryArtifactProvenance(params: {

@@ -50,9 +50,19 @@ type WriteMemoryCoreWorkspaceEntryParams<T> = MemoryCoreWorkspaceParams &
   MemoryCoreWorkspaceEntry<T>;
 
 let configuredOpenKeyedStore: MemoryCoreOpenKeyedStore | undefined;
+let configuredWriteWorkspaceDir: string | undefined;
 
-export function configureMemoryCoreDreamingState(openKeyedStore: MemoryCoreOpenKeyedStore): void {
+export function configureMemoryCoreDreamingState(
+  openKeyedStore: MemoryCoreOpenKeyedStore,
+  options?: { writeWorkspaceDir?: string },
+): void {
   configuredOpenKeyedStore = openKeyedStore;
+  configuredWriteWorkspaceDir = options?.writeWorkspaceDir;
+}
+
+/** The host owns one memory home; landing records retain their original project keys. */
+export function resolveMemoryCoreWriteWorkspaceDir(workspaceDir: string): string {
+  return configuredWriteWorkspaceDir ?? workspaceDir;
 }
 
 export function openMemoryCoreStateStore<T>(
@@ -105,6 +115,15 @@ async function readWorkspaceStoreEntries<T>(store: PluginStateKeyedStore<T>, wor
       order: "asc",
     })
   ).toSorted((left, right) => left.createdAt - right.createdAt);
+}
+
+// Caller owns typed decoding for values read from plugin state.
+export async function readMemoryCoreWorkspaceEntry<T>(params: MemoryCoreWorkspaceParams & { key: string }): Promise<T | undefined> {
+  const store = openWorkspaceStore<T>(params.namespace);
+  if (!store.lookup) return (await readMemoryCoreWorkspaceEntries<T>(params)).find(entry => entry.key === params.key)?.value;
+  const entry = await store.lookup(memoryCoreWorkspaceEntryKey(params.workspaceDir, params.key));
+  return entry?.workspaceKey === memoryCoreWorkspaceStateKey(params.workspaceDir) && entry.key === params.key
+    ? entry.value : undefined;
 }
 
 // Caller owns typed decoding for values read from plugin state.

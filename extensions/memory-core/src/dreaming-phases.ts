@@ -803,6 +803,7 @@ async function collectDailyIngestionBatches(params: {
     if (unchanged && previousDreamingDay === params.ingestionDreamingDay) {
       nextFiles[relativePath] = {
         ...fingerprint,
+        ...(previous?.contentHash ? { contentHash: previous.contentHash } : {}),
         lastDreamingDayIngested: previousDreamingDay,
       };
       continue;
@@ -822,13 +823,17 @@ async function collectDailyIngestionBatches(params: {
     // Workspace daily notes are owner-controlled and default to 'agent' (hand
     // edits, imports, and pre-existing notes must stay promotable), except a
     // file the flush explicitly quarantined remains untrusted across edits.
-    const results = buildDailyIngestionResults({
+    const budget = Math.min(perFileCap, totalCap - total);
+    const availableResults = buildDailyIngestionResults({
       raw,
       path: relativePath,
-      limit: Math.min(perFileCap, totalCap - total),
+      // One extra result proves whether the accepted batch covers the whole
+      // file. A size/mtime checkpoint or a truncated batch is not TTL admission.
+      limit: budget + 1,
       defaultObservedAt: fingerprint.mtimeMs,
       ...(recordedProvenance ? { recorded: recordedProvenance } : {}),
     });
+    const results = availableResults.slice(0, budget);
     if (results.length === 0) {
       continue;
     }
@@ -836,6 +841,8 @@ async function collectDailyIngestionBatches(params: {
     total += results.length;
     nextFiles[relativePath] = {
       ...fingerprint,
+      ...(availableResults.length <= budget
+        ? { contentHash: createHash("sha256").update(raw).digest("hex") } : {}),
       lastDreamingDayIngested: params.ingestionDreamingDay,
     };
     if (total >= totalCap) {

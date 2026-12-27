@@ -1,7 +1,7 @@
 // mem-plus 注册示例 —— 可直接抄进 opencode.jsonc
 //
 // 这里只管"怎么让 OpenCode 加载插件"。mem-plus 的设置不在这里，写在
-// ~/.config/opencode/mem-plus/config.jsonc（首次运行时自动生成，带注释模板），
+// ~/.config/opencode/mem-plus/config.jsonc（首次启动时自动生成，带注释模板），
 // 那样自动发现和显式注册两种方式都能配置。
 //
 // 只留 "plugins": ["路径"] 一行也能跑。

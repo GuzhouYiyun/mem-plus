@@ -10,8 +10,11 @@
 //   Upstream gates on `memoryFlush.compactionCount === compactionCount`: one flush
 //   per compaction cycle, tracked in the session entry. OpenCode keeps no
 //   compaction counter -- the compaction event carries `inputID` but no count -- so
-//   the key is derived from the trigger, the day, and (for a compaction) the event
-//   id. `appendCaptureEntry` short-circuits on a marker already in the file
+//   the key is derived from the session, trigger, day, and (for a compaction) the
+//   event id. Occupancy uses the latest completed host compaction message as its
+//   cycle identity, or the initial cycle when none exists. The digest keeps all
+//   host identities inside the capture marker grammar without losing scope.
+//   `appendCaptureEntry` short-circuits on a marker already in the file
 //   (`<!-- openclaw-capture:<key> -->`), and `deps.hasEntry` asks the same question
 //   *before* the extraction: the context hook fires on every turn, so a session
 //   that stays above the occupancy threshold would otherwise pay for a full
@@ -52,6 +55,7 @@
 //   and the oldest ones this drops are exactly what per-turn capture already wrote to
 //   the day file after each turn -- the flush is the second line of defence, not the
 //   only one. Refusing saved nothing and cost everything.
+import { createHash } from "node:crypto";
 import path from "node:path";
 import {
   buildCaptureMarkdownContext,
@@ -72,8 +76,10 @@ import { ensureFlushTargetFile } from "./flush-target.js";
 import { withMemoryFileLock } from "./memory-file-lock.js";
 import { dailyMemoryFile, memoryHomeDir } from "./paths.js";
 import { withWriteProvenance } from "./write-provenance.js";
+import { isMemorySessionForgotten } from "../../extensions/memory-core/src/memory-forget-guards.js";
+import { withMemoryWorkspaceLock } from "../../extensions/memory-core/src/memory-workspace-lock.js";
 
-/** Which layer opened the gate. Both share one idempotency key per day. */
+/** Which layer opened the gate. Each has a session-scoped key per day and cycle. */
 export type FlushTrigger = "occupancy" | "compaction";
 
 export type FlushResult = {
@@ -85,15 +91,20 @@ export type FlushResult = {
 };
 
 /**
- * A flush key that is stable across runs and unique per trigger+day.
+ * A flush key that is stable across runs and unique per session+trigger+day+cycle.
  *
- * `sessionID` is deliberately absent: the daily file is per project, and one
- * project's flush must not be suppressed by another project's session. Trigger and
- * day make a genuine repeat look like a repeat.
+ * The daily file is per project, but several sessions share it. The old key
+ * deliberately omitted `sessionID` and therefore suppressed every later session
+ * in that project for the day. Keep the upstream per-session compaction-cycle
+ * boundary, using the host's completed compaction message where it has no counter.
+ * Hash the identity tuple so separators and host ID length cannot corrupt markers.
  */
 export function flushEntryKey(params: {
   trigger: FlushTrigger;
+  sessionID: string;
   nowMs: number;
+  /** Latest completed compaction message; absent names the session's initial cycle. */
+  cycleID?: string;
   /**
    * Identity of the compaction that opened the gate. Upstream flushes once per
    * compaction because its key carries the compaction count; without a per-event
@@ -103,8 +114,10 @@ export function flushEntryKey(params: {
   compactionID?: string;
 }): string {
   const day = formatMemoryDreamingDay(params.nowMs);
-  const base = `flush:${params.trigger}:${day}`;
-  return params.compactionID ? `${base}:${params.compactionID}` : base;
+  const identity = createHash("sha256").update(JSON.stringify([
+    params.sessionID, params.compactionID ?? params.cycleID ?? null,
+  ])).digest("hex");
+  return `flush-${params.trigger}-${day}-${identity}`;
 }
 
 /**
@@ -117,6 +130,10 @@ export function flushEntryKey(params: {
 export async function runFlush(params: {
   deps: CaptureDependencies;
   trigger: FlushTrigger;
+  /** Actual source session: required by forget's publication fence and lineage. */
+  sessionID: string;
+  /** Occupancy's stable host compaction cycle, not the current user prompt. */
+  cycleID?: string;
   /** The conversation to distil. `null` when nothing is worth reading. */
   loadRecentTurn: () => Promise<CaptureTurn | null>;
   /** Compaction identity, when the gate was opened by a compaction event. */
@@ -124,10 +141,15 @@ export async function runFlush(params: {
   nowMs?: number;
   log: (message: string) => void;
 }): Promise<FlushResult> {
+  if (!/^[A-Za-z0-9_-]{1,160}$/u.test(params.sessionID ?? "")) {
+    return { trigger: params.trigger, kind: "failed", detail: "Missing or invalid flush session identity" };
+  }
   const nowMs = params.nowMs ?? Date.now();
   const day = formatMemoryDreamingDay(nowMs);
   const entryKey = flushEntryKey({
     trigger: params.trigger,
+    sessionID: params.sessionID,
+    cycleID: params.cycleID,
     nowMs,
     compactionID: params.compactionID,
   });
@@ -140,7 +162,7 @@ export async function runFlush(params: {
   const record: CapturePromptRecord = {
     version: 1,
     id: entryKey,
-    sessionId: "",
+    sessionId: params.sessionID,
     messageId: "",
     workspaceDir: params.deps.workspaceDir,
     content: buildFlushPrompt(day),
@@ -239,7 +261,7 @@ export async function runFlush(params: {
       // runs because the context is about to be compacted, not because a prompt
       // was answered. Language is detected from the conversation, not the flush
       // instruction (which is English boilerplate).
-      systemPrompt: buildFlushSystemPrompt(day, turn.textResponses.join("\n")),
+      systemPrompt: buildFlushSystemPrompt(turn.textResponses.join("\n")),
       completeStructured: params.deps.completeStructured,
       complete: params.deps.complete,
     });
@@ -261,6 +283,7 @@ export async function runFlush(params: {
     summary,
     entryKey,
     nowMs,
+    sessionId: record.sessionId,
     // A flush distils the same conversation an ordinary capture would have taken, so
     // it carries the same project scope. Leaving it off here would make every flush
     // entry global, which is the leak this annotation exists to prevent.
@@ -292,14 +315,18 @@ export async function runFlush(params: {
       // unlocked fallback would be the one door left open. The two branches
       // are kept identical on purpose -- a fallback that is less safe than the
       // path it stands in for is not a fallback.
-      await withWriteProvenance({
-        memoryHome: params.deps.workspaceDir,
-        absolutePath: target.absolutePath,
-        append: async () => {
-          await withMemoryFileLock(target.absolutePath, async () => {
-            await appendCaptureEntry({ absolutePath: target.absolutePath, rendered, entryKey });
-          });
-        },
+      await withMemoryWorkspaceLock(params.deps.workspaceDir, async () => {
+        if (isMemorySessionForgotten(record.sessionId)) throw new Error("Cannot flush a forgotten session");
+        await withWriteProvenance({
+          memoryHome: params.deps.workspaceDir,
+          absolutePath: target.absolutePath,
+          sessionId: record.sessionId,
+          append: async () => {
+            await withMemoryFileLock(target.absolutePath, async () => {
+              await appendCaptureEntry({ absolutePath: target.absolutePath, rendered, entryKey });
+            });
+          },
+        });
       });
       writtenPath = target.absolutePath;
     }
