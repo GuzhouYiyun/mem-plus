@@ -98,8 +98,8 @@ function sanitizeEntryText(value: string): string {
  * Merge new entries into the existing managed lines. Pure: probes drive it
  * directly. Rules:
  *  - an exact active duplicate is skipped ("changed" stays false);
- *  - a `supersedes` fragment marks the matching active line `[superseded]` --
- *    history is kept, never deleted (owner decision: supersede tagging);
+ *  - supersede a unique active full match, then try a unique fragment. Skip
+ *    ambiguous corrections as a unit; keep replaced lines as history;
  *  - cap: overflow evicts the oldest superseded lines first, then the oldest
  *    active ones, so the block stays bounded (the unbounded-index failure mode
  *    at memory-chain §11 applies to injected profile files too);
@@ -109,11 +109,12 @@ export function mergePreferenceLines(
   existing: readonly string[],
   entries: readonly PreferenceEntry[],
   today: string,
-): { lines: string[]; changed: boolean; added: number; superseded: number; dropped: string[] } {
+): { lines: string[]; changed: boolean; added: number; superseded: number; ambiguous: number; dropped: string[] } {
   const lines = [...existing];
   let changed = false;
   let added = 0;
   let supersededCount = 0;
+  let ambiguous = 0;
 
   for (const entry of entries) {
     const text = sanitizeEntryText(entry.text ?? "");
@@ -125,28 +126,30 @@ export function mergePreferenceLines(
       const project = extractProjectKeysFromCuratedEntry(line);
       return project.valid && project.keys.join(";") === (entry.projectKey ?? "");
     };
-    const activeIndex = lines.findIndex(
-      (line) => sameScope(line) && !/\[superseded\]/i.test(line) && preferenceText(line) === norm,
+    const active = lines.flatMap((line, index) =>
+      sameScope(line) && !/\[superseded\]/i.test(line) ? [{ index, line, value: preferenceText(line) }] : [],
     );
-    if (activeIndex >= 0) continue; // already the standing preference
+    if (active.some(({ value }) => value === norm)) continue;
 
-    const needle = sanitizeEntryText(entry.supersedes ?? "").toLowerCase();
-    // A fragment shorter than this could mark an unrelated line; fragments are
-    // the model quoting a piece of the old preference, so 3 covers "npm" and
-    // "bun" while the marker scan only ever touches active lines.
-    if (needle.length >= 3) {
-      for (let i = 0; i < lines.length; i += 1) {
-        const line = lines[i] ?? "";
-        if (!sameScope(line) || /\[superseded\]/i.test(line)) continue;
-        if (preferenceText(line).includes(needle)) {
-          const replacement = line.replace(/:\s*/, ": [superseded] ");
-          if (replacement !== line) {
-            lines[i] = replacement;
-            changed = true;
-            supersededCount += 1;
-          }
-          break;
-        }
+    // Normalize before removing markup so a quoted project annotation is stripped
+    // intact. Do not truncate a long reference into a different, matching prefix.
+    const needle = preferenceText(entry.supersedes?.trim() ?? "").replace(/[<>`]/g, "").replace(/\s+/g, " ").trim();
+    if (needle) {
+      const exact = active.filter(({ value }) => value === needle);
+      const matches = exact.length > 0 || needle.length < 3
+        ? exact
+        : active.filter(({ value }) => value.includes(needle));
+      if (matches.length > 1) {
+        ambiguous++;
+        continue;
+      }
+      // No local match can be a new project override of a global default.
+      const target = matches[0];
+      if (target) {
+        const replacement = target.line.replace(/:\s*/, ": [superseded] ");
+        if (replacement === target.line) continue;
+        lines[target.index] = replacement;
+        supersededCount += 1;
       }
     }
 
@@ -168,7 +171,7 @@ export function mergePreferenceLines(
     changed = true;
   }
 
-  return { lines, changed, added, superseded: supersededCount, dropped };
+  return { lines, changed, added, superseded: supersededCount, ambiguous, dropped };
 }
 
 function blockChars(lines: readonly string[]): number {
@@ -215,6 +218,7 @@ export async function applyPreferenceEntries(params: {
     const content = exists ? await readFile(userMdPath, "utf8") : "";
     const { before, lines, after } = extractPreferenceBlock(content);
     const merged = mergePreferenceLines(lines, entries, today);
+    if (merged.ambiguous) log(`preferences: skipped ${merged.ambiguous} ambiguous correction(s)`);
     if (!merged.changed) return false;
     const heading = exists || before.trim().length > 0 ? "" : "# User preferences\n\n";
     const rebuilt = `${heading}${before}${renderBlock(merged.lines)}${
