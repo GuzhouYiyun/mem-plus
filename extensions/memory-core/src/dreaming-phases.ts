@@ -93,6 +93,7 @@ type DreamingPhaseRunParams<TConfig extends LightDreamingConfig | RemDreamingCon
   nowMs?: number;
   admissionPolicy?: SessionAdmissionPolicy;
   includeProjectDailyNotes?: boolean;
+  remWillRun?: boolean;
 };
 const DAILY_INGESTION_SCORE = 0.62;
 const DAILY_INGESTION_MAX_SNIPPET_CHARS = 280;
@@ -1411,6 +1412,8 @@ async function runLightDreaming(
   params: DreamingPhaseRunParams<LightDreamingConfig>,
 ): Promise<DreamNarrativeOutcome> {
   const nowMs = await ingestDreamingPhaseSignals(params);
+  const currentDate = formatMemoryDreamingDay(nowMs, params.config.timezone);
+  const draftOnly = !!params.includeProjectDailyNotes && !!params.remWillRun;
   // Freeze source selection through publication so forget cannot finish
   // between reading a candidate and writing its quote into a phase report.
   const prepared = await withMemoryWorkspaceLock(params.workspaceDir, async () => {
@@ -1468,16 +1471,21 @@ async function runLightDreaming(
         `memory-core: light dreaming staged ${Math.min(entries.length, params.config.limit)} candidate(s) [workspace=${params.workspaceDir}].`,
       );
     }
-    return { capped, recentDiaryEntries };
+    // REM consumes staged signals, not Light prose. Keep staging on reruns but
+    // don't generate a draft that could displace an existing final or retry.
+    const hasDiary = draftOnly && capped.length > 0 &&
+      (await readDreamDiaryState({ workspaceDir: params.workspaceDir })).some(e => e.day === currentDate);
+    return { capped, recentDiaryEntries, hasDiary };
   });
-  const { capped, recentDiaryEntries } = prepared;
-  if (params.subagent && capped.length > 0) {
+  const { capped, recentDiaryEntries, hasDiary } = prepared;
+  if (params.subagent && capped.length > 0 && !hasDiary) {
     const themes = uniqueStrings(capped.flatMap((e) => e.conceptTags).filter(Boolean));
     const data: NarrativePhaseData = {
       phase: "light",
       snippets: capped.map((e) => e.snippet).filter(Boolean),
       sourceEntryKeys: capped.flatMap((entry) => entry.sourceEntryKeys),
-      currentDate: formatMemoryDreamingDay(nowMs, params.config.timezone),
+      currentDate,
+      draftOnly,
       ...(params.includeProjectDailyNotes ? { preserveDiaryOnFallback: true } : {}),
       ...(themes.length > 0 ? { themes } : {}),
       ...(recentDiaryEntries.length > 0 ? { recentDiaryEntries } : {}),
@@ -1613,6 +1621,7 @@ export async function runDreamingSweepPhases(params: {
   const sweepNowMs =
     typeof params.nowMs === "number" && Number.isFinite(params.nowMs) ? params.nowMs : Date.now();
   const admissionPolicy = resolveAdmissionPolicy(params.pluginConfig);
+  const remConfig = resolveMemoryRemDreamingConfig(params);
   let degradedPhases = 0;
   let pendingNarratives = 0;
   async function runPhase<TConfig extends LightDreamingConfig | RemDreamingConfig>(
@@ -1624,7 +1633,10 @@ export async function runDreamingSweepPhases(params: {
       return;
     }
     try {
-      const outcome = await run({ ...params, config, nowMs: sweepNowMs, admissionPolicy });
+      const outcome = await run({
+        ...params, config, nowMs: sweepNowMs, admissionPolicy,
+        remWillRun: remConfig.enabled && remConfig.limit > 0,
+      });
       if (outcome.status === "degraded") {
         degradedPhases += 1;
       } else if (outcome.status === "pending") {
@@ -1643,7 +1655,7 @@ export async function runDreamingSweepPhases(params: {
     }
   }
   await runPhase("light", resolveMemoryLightDreamingConfig(params), runLightDreaming);
-  await runPhase("rem", resolveMemoryRemDreamingConfig(params), runRemDreaming);
+  await runPhase("rem", remConfig, runRemDreaming);
   if (params.includeProjectDailyNotes) {
     try {
       await backfillMissingDiaryDays({
@@ -1652,7 +1664,7 @@ export async function runDreamingSweepPhases(params: {
         subagent: params.subagent,
         logger: params.logger,
         nowMs: sweepNowMs,
-        timezone: resolveMemoryRemDreamingConfig(params).timezone,
+        timezone: remConfig.timezone,
       });
     } catch (err) {
       // Catch-up is mem-plus diary maintenance; its failure must not fail upstream dreaming.

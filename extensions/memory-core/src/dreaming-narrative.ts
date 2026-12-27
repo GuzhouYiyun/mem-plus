@@ -27,6 +27,8 @@ export type NarrativePhaseData = {
   sourceEntryKeys?: readonly string[];
   /** Leave a previously written entry for this day intact if synthesis fails. */
   preserveDiaryOnFallback?: boolean;
+  /** A provisional Light entry may fill an empty day but never replace one. */
+  draftOnly?: boolean;
 };
 
 type Logger = {
@@ -260,12 +262,14 @@ async function generateAndAppendDreamNarrative(
       timezone: params.timezone,
       ...(params.data.diaryDay ? { diaryDay: params.data.diaryDay } : {}),
       retryRequired: false,
+      // Recheck under the diary writer's lock: another sweep can finish during inference.
+      preserveSameDay: params.data.draftOnly,
       sourceEntryKeys: params.data.sourceEntryKeys,
       recentDiaryEntries: params.data.recentDiaryEntries,
     });
     if (dreamsPath === undefined) {
       params.logger.info(
-        `memory-core: narrative publication skipped for ${params.data.phase} phase because source memory or diary context changed.`,
+        `memory-core: narrative publication skipped for ${params.data.phase} phase because sources changed or an existing diary was protected.`,
       );
       return { status: "skipped" };
     }
