@@ -208,5 +208,144 @@ try {
     }
     assert.deepEqual(errors, []);
     console.log("guarded selector: 20 regression cases passed (tuned on these cases)");
+    await runTransfer();
   } finally { await injection.dispose(); db.close(); }
+
+  // Freeze guardedSelect above. Use separate workspaces, identifiers and dated
+  // sources, with same-key distractors in the other project. No live history.
+  async function runTransfer() {
+    const { clearSource } = await load("memory-index-write.ts");
+    const projects = ["print", "audio", "maps"].map(name => join(root, name));
+    const ids = ["AD7432C1", "9BC254FA", "F593E0A4"];
+    const repairs = ["folio634", "tempo817", "tile426"];
+    const days = ["2026-11-18", "2026-12-09", "2026-12-25"];
+    for (const [i, dir] of projects.entries()) {
+      await mkdir(dir);
+      const prefix = `memory/${projectSlug(dir)}/${days[i]}`;
+      await put(`${prefix}.md`, `${ids[i]} 安装包，待核对版本。LOCAL${i}BUILD`);
+      await put(`${prefix}-fix.md`, `${repairs[i]} 修复，待核对日志。LOCAL${i}FIX`);
+      const other = (i+1) % projects.length;
+      await put(`${prefix}-other.md`, `${ids[other]} ${repairs[other]} ${i === 1 ? "EAE034BC" : ""} FOREIGNPROOF`);
+      const removed = `${prefix}-removed.md`;
+      await put(removed, "quill928 REMOVEDPROOF");
+      clearSource(db, removed, "memory");
+      await rm(join(memoryHomeDir(), removed));
+    }
+    type Turn = { assistant: string; user?: string; failed?: boolean };
+    type Case = [string, string, Turn[], "build" | "fix" | null];
+    // Exploratory only: tuned after measuring the three frozen lanes. A user
+    // veto or unsuccessful turn must not disappear when filtering history.
+    function turnAware(text: string, prior: any[]) {
+      const turns: string[] = [];
+      for (let j = 0; j < prior.length; j += 3) {
+        const [user, answer, end] = prior.slice(j, j+3);
+        if (user?.type !== "user" || answer?.type !== "assistant" || end?.type !== "idle" ||
+            end.outcome !== "succeeded" || /取消|撤回|不要|先别|停止|换到|改做|转去/.test(user.text)) {
+          turns.length = 0;
+          continue;
+        }
+        const statement = answer.content[0].text;
+        if (/计划|打算|尚未|预计|准备生成/.test(statement)) { turns.length = 0; continue; }
+        turns.push(/构建.*已交付.*安装后/.test(statement) ? `安装包 ${statement} 待验证` : statement);
+      }
+      return guardedSelect(text.trim().replace(/[。！!]+$/u, "").replace(/^继续做$/u, "继续"), turns);
+    }
+    const lanes = ["current", "recent", "guarded", "turn-aware-tuned"] as const;
+    const groups = ["development", "transfer"].map(split => ({ split, positives: 0, negatives: 0,
+      stats: lanes.map(() => ({ hits: 0, rr: 0, correct: 0, wrong: 0, falsePush: 0, chars: 0, ms: [] as number[] })) }));
+    for (const [i, dir] of projects.entries()) {
+      const group = groups[i < 2 ? 0 : 1]!;
+      const slug = projectSlug(dir);
+      const build = { assistant: `安装包 ${ids[i]} 待验证` };
+      const fix = { assistant: `修复 ${repairs[i]} 待复查` };
+      const cases: Case[] = i === 0 ? [
+        ["pair-build", "继续", [build], "build"],
+        ["pair-fix", "继续", [fix], "fix"],
+        ["polite", "继续做", [fix], "fix"],
+        ["install-mixed", "安装了", [build, fix], "build"],
+        ["user-veto", "继续", [build, { user: "取消验收，转去写手册", assistant: `安装包 ${ids[i]} 待验证` }], null],
+        ["plan-only", "继续", [{ assistant: `计划下周生成安装包 ${ids[i]}，届时待验证` }], null],
+        ["foreign-only", "安装了", [{ assistant: "安装包 EAE034BC 待验证" }], null],
+        ["forgotten", "继续", [{ assistant: "修复 quill928 待复查" }], null],
+      ] : i === 1 ? [
+        ["confirm", "装好了。", [build], "build"],
+        ["retry-mixed", "还是不行", [fix, build], "fix"],
+        ["unusual", "安装了", [{ assistant: `构建 ${ids[i]} 已交付，请安装后告诉我以便核对版本。` }], "build"],
+        ["retry", "还不行", [fix], "fix"],
+        ["failed-only", "继续", [{ ...fix, failed: true }], null],
+        ["failed-switch", "继续", [build, { ...fix, user: "换到音轨修复", failed: true }], null],
+        ["two-open", "继续", [build, fix], null],
+        ["done", "继续", [fix, { assistant: `修复 ${repairs[i]} 已完成` }], null],
+      ] : [
+        // New project after freezing all four lanes. Do not tune on this split.
+        ["map-build", "安装了！", [build], "build"],
+        ["map-retry", "还是不行", [fix], "fix"],
+        ["map-resume", "接着做吧", [fix], "fix"],
+        ["map-order", "安装了", [fix, build], "build"],
+        ["map-defer", "继续", [{ ...build, user: "这个版本暂缓验收，先处理地图图例。" }], null],
+        ["map-failed", "继续做", [fix, { ...build, failed: true }], null],
+        ["map-planned", "安装了", [{ assistant: `如果打包成功，安装包 ${ids[i]} 待验证。` }], null],
+        ["map-closed", "继续", [build, { assistant: `安装包 ${ids[i]} 已完成验收` }], null],
+      ];
+      const localHooks = new Map<string, (event: object) => Promise<void>>();
+      let lane: typeof lanes[number] = "current", query = "", rankPaths: string[] = [];
+      const local = await installMemoryInjection({ workspaceDir: dir, db,
+        ctx: { location: { directory: dir }, session: { context: async () => history,
+          hook: async (key: string, fn: (event: object) => Promise<void>) => {
+            localHooks.set(key, fn); return { dispose: async () => localHooks.delete(key) };
+          } } },
+        intentEmbedGate: { evaluate: async () => false },
+        recallPush: { clear() {}, async evaluate({ message }: { message: string }) {
+          const prior = history.slice(0,-1).slice(-18) as any[];
+          const turns = prior.flatMap((m,j) => m.type === "assistant" && prior[j+1]?.type === "idle" &&
+            prior[j+1].outcome === "succeeded" ? [m.content[0].text as string] : []);
+          query = (lane === "current" ? message : lane === "recent" ?
+            turns.at(-1)?.match(/\b(?:[a-f\d]{8,64}|[a-z]+\d+)\b/i)?.[0] :
+            lane === "guarded" ? guardedSelect(message, turns) : turnAware(message, prior)) ?? "";
+          if (!query) return;
+          const hits = await search({ db, query, currentProject: slug, limit: 8, mode: "text", model: "probe",
+            filters: { corpus: "memory", currentProjectOnly: true }, onError: (e: string) => errors.push(e) });
+          rankPaths = hits.map((h: {path: string}) => h.path);
+          if (hits.length === 1 && hits[0].path.startsWith(`memory/${slug}/`))
+            return `待核实：${hits[0].snippet.slice(0,180)} (${hits[0].path}#L${hits[0].startLine})`;
+        } }, log: (msg: string) => { if (/failed|aborted|unavailable/i.test(msg)) errors.push(msg); } });
+      try {
+        for (const [id, text, turns, expected] of cases) {
+          if (expected) group.positives++; else group.negatives++;
+          const target = expected && `memory/${slug}/${days[i]}${expected === "fix" ? "-fix" : ""}.md`;
+          for (const [k, name] of lanes.entries()) {
+            lane = name; query = ""; rankPaths = [];
+            const sessionID = `ses_${i}_${id}_${name}`, messageID = `${sessionID}_current`;
+            history = turns.flatMap((turn,j) => [
+              { id: `${sessionID}_u${j}`, type: "user", text: turn.user ?? "处理当前任务" },
+              { id: `${sessionID}_a${j}`, type: "assistant", content: [{ type: "text", text: turn.assistant }] },
+              { id: `${sessionID}_i${j}`, type: "idle", outcome: turn.failed ? "failed" : "succeeded" },
+            ]);
+            history.push({ id: messageID, type: "user", text });
+            const start = performance.now(), system: {text: string}[] = [];
+            await localHooks.get("prompt")!({ sessionID, messageID, prompt: { text } });
+            await localHooks.get("context")!({ sessionID, system, messages: history });
+            const block = system.map(p => p.text).join("\n"), s = group.stats[k]!;
+            s.ms.push(performance.now() - start); s.chars += block.length;
+            assert.ok(rankPaths.every(p => p.startsWith(`memory/${slug}/`) && !p.endsWith("-removed.md")), id);
+            assert.doesNotMatch(block, /FOREIGNPROOF|REMOVEDPROOF|TRIGGERPROOF/);
+            if (group.split === "development" && name === "turn-aware-tuned") {
+              if (target) assert.ok(block.includes(`${target}#L1`), id);
+              else assert.equal(block, "", id);
+            }
+            const rank = target ? rankPaths.indexOf(target)+1 : null;
+            if (rank) { s.hits++; s.rr += 1/rank; }
+            if (target && block.includes(`${target}#L1`)) s.correct++;
+            else if (block) { if (target) s.wrong++; else s.falsePush++; }
+            console.log(group.split, id, name, JSON.stringify({ query, rank,
+              hits: rankPaths.length, chars: block.length }));
+          }
+        }
+      } finally { await local.dispose(); }
+    }
+    assert.deepEqual(errors, []);
+    for (const {split, positives, negatives, stats} of groups) console.log(`${split} summary`, JSON.stringify({ positives, negatives, lanes: stats.map(({ms,rr,hits,...s},k) =>
+      ({ lane: lanes[k], recall8: hits/positives, mrr8: rr/positives, ...s,
+        p95ms: +ms.sort((a,b)=>a-b)[Math.ceil(ms.length*.95)-1]!.toFixed(2) })) }));
+  }
 } finally { await rm(root, { recursive: true, force: true }); }

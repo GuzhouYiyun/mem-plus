@@ -93,7 +93,9 @@ node qa/probes/probe-recall-push.mjs
 
 ## 检索质量评估
 
-`bun qa/probes/probe-contextual-recall.mts [隔离包目录]` 对照真实 prompt/context 钩子与三种纯文本候选；实验注入通过测试替身完成，不改变正式推送。以下评估命令加 `--text-only` 时不请求服务、不读写向量缓存，仍需提供独立 `--cache` 路径作冲突检查。
+`bun qa/probes/probe-contextual-recall.mts [隔离包目录]` 通过真实 prompt/context 钩子和测试替身比较全文检索候选，不改变正式推送。原有 20 例后再跑三个隔离项目：`development` 的 16 例用于调整规则，`transfer` 的 8 例在规则冻结后单独计分。对照本条消息、最近标识、按意图筛选、同时检查用户原话与轮次状态。`correct` 统计注入正确来源，`wrong` 统计正例注入错误来源，`falsePush` 统计负例收到注入。跨项目、已移除来源回流会直接报错。留出成绩只报告，不能用脚本退出码判断是否适合上线。样本和轮次均为合成数据，没有评估模型最终回答。
+
+以下评估命令加 `--text-only` 时不请求服务、不读写向量缓存，仍需提供独立 `--cache` 路径作冲突检查。
 
 加 `--diagnose-text` 时，报告的 `cases[].textDiagnostic` 给出原样包含查询的分块数、命中文件数、单独搜索项目日常记忆的排名和两路交替取前八的排名。额外查询按标签明确指定的项目或当前工作区筛选，不从答案路径推断项目。仅用于排查重复引用，诊断排名不代表正式结果。
 
