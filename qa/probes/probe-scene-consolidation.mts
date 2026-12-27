@@ -41,7 +41,8 @@ if (process.argv[2] !== "--child") {
   const oldEntry = "- The board uses the original USB controller. Source: memory/alpha/2026-11-19.md#L1-L1 <!-- project: repo/alpha -->";
   const oldMemory = `# Long-Term Memory\n\n<!-- openclaw-memory-promotion:memory:memory/alpha/2026-11-19.md:1:1 -->\n${oldEntry}\n- Keep source provenance.\n- Preserve user-authored text.\n- Keep project isolation.\n`;
   let passed = 0;
-  const scenarios = ["success", "retry", "bad-scene", "unknown-key", "metadata", "null-entry", "source-race", "memory-race", "untrusted", "conflict", "handwritten", "cross-project", "older-source", "shared-scene"] as const;
+  const scenarios = ["success", "retry", "bad-scene", "unknown-key", "metadata", "null-entry", "source-race", "memory-race", "untrusted", "conflict", "handwritten", "cross-project", "older-source", "shared-scene",
+    "automatic-merge", "handwritten-merge", "handwritten-merge-plain", "detached-merge", "unrelated-merge"] as const;
   for (const scenario of scenarios) {
     const workspaceDir = join(root, scenario);
     const sourcePath = scenario === "older-source" ? "memory/alpha/2026-11-18.md" : "memory/alpha/2026-11-20.md";
@@ -50,7 +51,13 @@ if (process.argv[2] !== "--child") {
     await mkdir(dirname(source), { recursive: true });
     await writeFile(source, `- ${snippet}\n`);
     const memoryPath = join(workspaceDir, "MEMORY.md");
-    const previous = scenario === "handwritten" ? oldMemory.replace(/<!-- openclaw-memory-promotion:[^\n]* -->\n/u, "") : oldMemory;
+    const merge = scenario.includes("-merge");
+    // Identical fact and citation, with only the promotion marker distinguishing ownership.
+    const citation = scenario === "handwritten-merge-plain" ? "" : " Source: memory/alpha/2026-11-19.md#L1-L1";
+    const prior = merge && scenario !== "unrelated-merge" ? `- ${snippet}${citation} <!-- project: repo/alpha -->` : oldEntry;
+    const base = oldMemory.replace(oldEntry, prior);
+    const previous = scenario.startsWith("handwritten") ? base.replace(/<!-- openclaw-memory-promotion:[^\n]* -->\n/u, "") :
+      scenario === "detached-merge" ? base.replace(prior, `- Another generated entry.\n${prior}`) : base;
     await writeFile(memoryPath, previous);
     const inputs = [{ path: sourcePath, startLine: 1, endLine: 1, snippet }];
     if (scenario === "shared-scene") {
@@ -87,7 +94,8 @@ if (process.argv[2] !== "--child") {
       const replaces = ["conflict", "handwritten", "cross-project", "older-source"].includes(scenario);
       if (scenario === "memory-race") await writeFile(memoryPath, `${previous}- Concurrent owner addition.\n`);
       return { text: JSON.stringify({ operations: request.candidates.map((entry: { key: string }) => ({
-        candidateKey: entry.key, action: replaces ? "superseded" : "added", changeType: replaces ? "conflict" : "new_rule", priorEntries: replaces ? [oldEntry] : [],
+        candidateKey: entry.key, action: merge ? "merged" : replaces ? "superseded" : "added",
+        changeType: merge ? "reinforcement" : replaces ? "conflict" : "new_rule", priorEntries: merge || replaces ? [prior] : [],
       })) }) };
     } };
     const apply = () => applyShortTermPromotions({ agentId: "main", workspaceAgentIds: ["main"], workspaceDir,
@@ -100,9 +108,27 @@ if (process.argv[2] !== "--child") {
       fail = false;
       result = await apply();
     }
-    const success = ["success", "retry", "conflict", "shared-scene"].includes(scenario);
-    assert.equal(result.applied, success ? inputs.length : 0, `${scenario}: applied count`);
+    const success = ["success", "retry", "conflict", "shared-scene", "automatic-merge"].includes(scenario);
     const memory = await readFile(memoryPath, "utf8");
+    if (merge) {
+      assert.equal(calls, 3, `${scenario}: reached consolidation`);
+      assert.equal(candidates.length, 1);
+      const key = candidates[0]!.key;
+      const scrubbed = scrubMemoryContent({ content: memory, entryKeys: new Set([key]), sessionIds: new Set(), corpusSnippets: new Set(), agentId: "main" });
+      if (scrubbed.content !== memory) await writeFile(memoryPath, scrubbed.content);
+      const after = await readFile(memoryPath, "utf8");
+      if (success) {
+        assert.deepEqual(extractPromotionKeys(memory), [key]);
+        assert.ok(!memory.includes(prior));
+        assert.equal(scrubbed.removedEntries, 1);
+        assert.doesNotMatch(after, /Use a dedicated USB controller|openclaw-memory-promotion/);
+        assert.match(after, /Keep project isolation/);
+      } else {
+        assert.deepEqual({ applied: result.applied, published: memory, after },
+          { applied: 0, published: previous, after: previous }, scenario);
+      }
+    }
+    assert.equal(result.applied, success ? inputs.length : 0, `${scenario}: applied count`);
     if (success) {
       assert.match(memory, /Use a dedicated USB controller/);
       assert.doesNotMatch(memory, /Tags:|Request:|Outcome:/);
@@ -115,8 +141,8 @@ if (process.argv[2] !== "--child") {
         const scrubbed = scrubMemoryContent({ content: diary, entryKeys: new Set([candidate.key]), sessionIds: new Set(), corpusSnippets: new Set(), agentId: "main" });
         assert.doesNotMatch(scrubbed.content, /Scene: Board connectivity/);
       }
-      if (scenario === "conflict") assert.ok(!memory.includes(oldEntry));
-      else assert.ok(memory.includes(oldEntry));
+      if (scenario === "conflict" || merge) assert.ok(!memory.includes(prior));
+      else assert.ok(memory.includes(prior));
     } else {
       assert.equal(memory, scenario === "memory-race" ? `${previous}- Concurrent owner addition.\n` : previous);
       assert.ok(Object.values((await readStore(workspaceDir, nowIso)).entries).every(entry => !entry.promotedAt));
