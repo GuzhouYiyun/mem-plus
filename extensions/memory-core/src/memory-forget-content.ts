@@ -80,6 +80,65 @@ export function readCaptureEntryOrigins(content: string): { entryKey: string; se
 
 export type MemoryRemovedRange = { startLine: number; endLine: number };
 
+// Only bind capture keys against the verified file generation, never against
+// markers found in a normalized snippet or in the model's answer.
+export function rehearsalCaptureKeys(content: string, range: MemoryRemovedRange): string[] {
+  // A transcript can quote a complete capture; only the snapshot owns its text.
+  if (/^<!-- mem-plus-session:/u.test(content)) return [];
+  return captureBlocks(content.split("\n"))
+    .filter(block => block.start + 1 <= range.endLine && block.end + 1 >= range.startLine)
+    .map(block => block.entryKey);
+}
+
+export const REHEARSAL_HEADING = "## Self-Generated Rehearsal";
+export const REHEARSAL_START = "<!-- memplus:dreaming:rehearsal:start -->";
+export const REHEARSAL_END = "<!-- memplus:dreaming:rehearsal:end -->";
+
+type RehearsalPair = { start: number; end: number; keys: string[]; sourcePath: string };
+
+// Recognize only the writer's complete section and complete records. In particular,
+// quoted examples, capture payloads and standalone comments confer no ownership.
+export function rehearsalSections(lines: string[], literal = literalMemoryLines(lines), captures = captureBlocks(lines, literal)) {
+  const sections: { start: number; end: number; pairs: RehearsalPair[]; intact: boolean }[] = [];
+  const line = (i: number) => lines[i]?.replace(/\r$/u, "") ?? "";
+  for (let start = 0; start < lines.length; start++) {
+    if (literal[start] || line(start) !== REHEARSAL_HEADING || line(start + 1) !== REHEARSAL_START ||
+        !/^\*Rehearsal from \d{4}-\d{2}-\d{2} memory candidates\.\*$/u.test(line(start + 2)) ||
+        line(start + 3) !== "" || captures.some(block => block.start <= start && start <= block.end)) continue;
+    const pairs: RehearsalPair[] = [];
+    let i = start + 4;
+    let intact = true;
+    while (i < lines.length && line(i) !== REHEARSAL_END) {
+      if (line(i).startsWith("## ")) break;
+      const first = i;
+      const marker = /^<!-- mem-plus-rehearsal:(\S+(?: \S+)*) -->$/u.exec(line(i));
+      if (marker) i++;
+      const row = /^- score=\d+\.\d{2} source=(.+):([1-9]\d*)-([1-9]\d*)$/u.exec(line(i));
+      if (!row || literal[i] || Number(row[2]) > Number(row[3]) ||
+          !/^  Q: \S/u.test(line(i + 1)) || !/^  A: \S/u.test(line(i + 2))) {
+        // Preserve edits and old truncated citations without hiding adjacent pairs.
+        intact = false;
+        i = first + 1;
+        continue;
+      }
+      // Legacy records have no claim hash. Only the exact path-qualified recall
+      // identity is recoverable; do not widen to other rows in the same file.
+      let keys: string[];
+      try {
+        keys = marker ? marker[1]!.split(" ").map(key => decodeURIComponent(key))
+          : [`memory:${row[1]}:${row[2]}:${row[3]}`];
+      } catch { intact = false; i += 3; continue; }
+      pairs.push({ start: first, end: i + 2, keys, sourcePath: row[1]! });
+      i += 3;
+    }
+    if (line(i) === REHEARSAL_END && !literal[i]) {
+      sections.push({ start, end: i, pairs, intact });
+      start = i;
+    }
+  }
+  return sections;
+}
+
 export function scrubMemoryContent(params: {
   content: string;
   entryKeys: ReadonlySet<string>;
@@ -129,13 +188,29 @@ export function scrubMemoryContent(params: {
   const corpusSnippets = [...params.corpusSnippets];
   let removedEntries = 0;
   let removedLines = 0;
+  // Pair coordinates and capture coordinates are both relative to the original.
+  // Mask surviving Q/A prose from generic Session ID / snippet heuristics.
+  const removals: { start: number; end: number }[] = [];
+  if (!snapshot && params.content.includes(REHEARSAL_START)) {
+    for (const { pairs } of rehearsalSections(lines, literal, captures)) {
+      for (const pair of pairs) {
+        if (pair.keys.some(key => params.entryKeys.has(key)) ||
+            /^(?:memory\/)?sessions\//u.test(pair.sourcePath) && referencesSession(pair.sourcePath, params.agentId, params.sessionIds)) {
+          removals.push(pair);
+        } else literal.fill(true, pair.start, pair.end + 1);
+      }
+    }
+  }
   // Capture markers close an entry. Match its real header, rather than the last
   // arbitrary Markdown heading inside a model-produced summary.
-  for (const block of captures.toReversed()) {
+  for (const block of captures) {
     if (params.entryKeys.has(block.entryKey) || block.sessionIds.some(id => params.sessionIds.has(id))) {
-      removeLines(block.start, block.end - block.start + 1);
-      removedEntries++;
+      removals.push(block);
     }
+  }
+  for (const block of removals.sort((a, b) => b.start - a.start)) {
+    removeLines(block.start, block.end - block.start + 1);
+    removedEntries++;
   }
   for (let index = 0; index < lines.length; index += 1) {
     if (literal[index]) continue;

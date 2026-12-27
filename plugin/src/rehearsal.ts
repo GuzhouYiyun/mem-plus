@@ -11,22 +11,23 @@
 //   This is a new curated-free review surface. QA pairs stay in DREAMS.md only;
 //   they never promote directly into MEMORY.md, so the curated trust gates stay
 //   unchanged. A failed model call leaves the sweep running and logs only.
-import { replaceManagedMarkdownBlock } from "openclaw/plugin-sdk/memory-host-markdown";
+import { createHash } from "node:crypto";
 import { formatMemoryDreamingDay } from "../../extensions/memory-core/src/capture/day.js";
 import { updateDreamsFile } from "../../extensions/memory-core/src/dreaming-dreams-file.js";
 import { rankShortTermPromotionCandidates } from "../../extensions/memory-core/src/short-term-promotion.js";
+import { readStore } from "../../extensions/memory-core/src/short-term-promotion-store.js";
+import type { PromotionCandidate } from "../../extensions/memory-core/src/short-term-promotion-types.js";
+import { REHEARSAL_HEADING, REHEARSAL_START, REHEARSAL_END, rehearsalCaptureKeys,
+  rehearsalSections } from "../../extensions/memory-core/src/memory-forget-content.js";
+import { readMemorySourceFile } from "./memory-source.js";
 import { completeThroughHost, type HostedModelRef } from "./llm.js";
 import type { PluginContext } from "./opencode.js";
 
-const REHEARSAL_HEADING = "## Self-Generated Rehearsal";
-const REHEARSAL_START = "<!-- memplus:dreaming:rehearsal:start -->";
-const REHEARSAL_END = "<!-- memplus:dreaming:rehearsal:end -->";
 const CANDIDATE_LIMIT = 8;
 const ITEM_LIMIT = 12;
 const MIN_SCORE = 0.6;
 const QUESTION_MAX_CHARS = 180;
 const ANSWER_MAX_CHARS = 240;
-const SOURCE_MAX_CHARS = 240;
 const SYNTHESIS_TIMEOUT_MS = 60_000;
 
 const REHEARSAL_SYSTEM_PROMPT = [
@@ -55,7 +56,8 @@ export type RehearsalRound = {
 
 function clampText(raw: unknown, maxChars: number): string {
   if (typeof raw !== "string") return "";
-  const oneLine = raw.replace(/[\r\n]+/gu, " ").replace(/\s+/gu, " ").trim();
+  // Model prose must never close the managed section or introduce controls.
+  const oneLine = raw.replace(/\s+/gu, " ").replaceAll("<", "&lt;").replaceAll(">", "&gt;").trim();
   if (!oneLine) return "";
   if (oneLine.length <= maxChars) return oneLine;
   return `${oneLine.slice(0, maxChars - 3).trimEnd()}...`;
@@ -117,13 +119,37 @@ function parseRehearsalItems(
   return { items: items.toSorted((a, b) => b.score - a.score).slice(0, ITEM_LIMIT), generated: entries.length };
 }
 
-function buildRehearsalBody(items: RehearsalItem[], nowMs: number): string {
+type Evidence = { hash: string; keys: string[] };
+
+// Ranking omits the source version. Re-read the tombstone-filtered row and
+// bind capture identities only when its validated projection owns this file.
+async function rehearsalEvidence(home: string, candidates: PromotionCandidate[], nowMs: number) {
+  const { entries } = await readStore(home, new Date(nowMs).toISOString());
+  const result = new Map<string, Evidence>();
+  for (const candidate of candidates) {
+    const row = entries[candidate.key];
+    if (!row || row.path !== candidate.path || row.startLine !== candidate.startLine || row.endLine !== candidate.endLine ||
+        row.snippet !== candidate.snippet || row.projectKey !== candidate.projectKey || row.promotedAt ||
+        row.provenance?.originClass !== candidate.provenance?.originClass || /[<>\r\n]/u.test(row.path)) continue;
+    const file = readMemorySourceFile(home, row.path);
+    if (!file.ok) continue;
+    const hash = createHash("sha256").update(file.content).digest("hex");
+    if (row.sourceVersion && row.sourceVersion.fileHash !== hash) continue;
+    const keys = [candidate.key];
+    if (row.sourceVersion) keys.push(...rehearsalCaptureKeys(file.content, row));
+    result.set(candidate.key, { hash, keys });
+  }
+  return result;
+}
+
+function buildRehearsalBody(items: RehearsalItem[], nowMs: number, evidence: Map<string, Evidence>): string {
   if (items.length === 0) return "";
   const day = formatMemoryDreamingDay(nowMs);
   const lines = [`*Rehearsal from ${day} memory candidates.*`, ""];
   for (const item of items) {
     lines.push(
-      `- score=${item.score.toFixed(2)} source=${clampText(item.source, SOURCE_MAX_CHARS)}`,
+      `<!-- mem-plus-rehearsal:${evidence.get(item.candidateKey)!.keys.map(encodeURIComponent).join(" ")} -->`,
+      `- score=${Math.min(1, item.score).toFixed(2)} source=${item.source}`,
       `  Q: ${item.question}`,
       `  A: ${item.answer}`,
     );
@@ -158,6 +184,11 @@ export async function runSelfGeneratedRehearsalRound(params: {
     return { candidates: 0, generated: 0, retained: 0, skipped: true, reason: "no candidates" };
   }
 
+  const evidence = await rehearsalEvidence(params.memoryHome, candidates, nowMs);
+  candidates = candidates.filter(candidate => evidence.has(candidate.key));
+  if (!candidates.length) {
+    return { candidates: 0, generated: 0, retained: 0, skipped: true, reason: "source unavailable" };
+  }
   const allowed = new Map(
     candidates.map((candidate) => [
       candidate.key,
@@ -206,21 +237,32 @@ export async function runSelfGeneratedRehearsalRound(params: {
     };
   }
 
-  const body = buildRehearsalBody(parsed.items, nowMs);
-  await updateDreamsFile({
+  const published = await updateDreamsFile({
     workspaceDir: params.memoryHome,
-    updater: (existing) => ({
-      content: replaceManagedMarkdownBlock({
-        original: existing,
-        heading: REHEARSAL_HEADING,
-        startMarker: REHEARSAL_START,
-        endMarker: REHEARSAL_END,
-        body,
-      }),
-      result: body,
-      shouldWrite: body.trim().length > 0,
-    }),
+    updater: async (existing) => {
+      // updateDreamsFile holds the same workspace lock as forget. All candidates
+      // shared a model prompt, so withdraw the entire reply on any change.
+      const current = await rehearsalEvidence(params.memoryHome, candidates, nowMs);
+      if (candidates.some(({ key }) => JSON.stringify(current.get(key)) !== JSON.stringify(evidence.get(key)))) {
+        return { content: existing, result: false, shouldWrite: false };
+      }
+      const body = buildRehearsalBody(parsed.items, nowMs, evidence);
+      const block = [REHEARSAL_HEADING, REHEARSAL_START, body, REHEARSAL_END].join("\n");
+      const lines = existing.split("\n");
+      const sections = rehearsalSections(lines).filter(section => section.intact);
+      if (!sections.length) {
+        const separator = !existing ? "" : existing.endsWith("\n") ? "\n" : "\n\n";
+        return { content: `${existing}${separator}${block}`, result: true };
+      }
+      for (const section of sections.toReversed()) {
+        lines.splice(section.start, section.end - section.start + 1, ...(section === sections[0] ? [block] : []));
+      }
+      return { content: lines.join("\n"), result: true };
+    },
   });
+
+  if (!published) return { candidates: candidates.length, generated: parsed.generated, retained: 0,
+    skipped: true, reason: "source changed during rehearsal" };
 
   return {
     candidates: candidates.length,

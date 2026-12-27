@@ -494,13 +494,13 @@ export async function forgetMemoryEntries(
 
     // --- memory file scrub (upstream lines 199-237) ---
     const memoryRewrites: MemoryRewrite[] = [];
-    const scrub = (content: string, relative?: string) =>
+    const scrub = (content: string, relative?: string, keys = entryKeys) =>
       // No corpus snippets: mem-plus has no `memory/.dreams/session-corpus`,
       // which upstream passes here. Upstream's third argument is empty for the
       // same reason.
       scrubMemoryContent({
         content: bindLegacyFlushForForget(content, relative, selectedJournals),
-        entryKeys,
+        entryKeys: keys,
         sessionIds,
         corpusSnippets: new Set<string>(),
         agentId: params.agentId,
@@ -508,7 +508,7 @@ export async function forgetMemoryEntries(
     let removedMemoryEntries = 0;
     let removedMemoryLines = 0;
 
-    for (const { absolutePath, content } of memoryContents) {
+    const planFile = ({ absolutePath, content }: (typeof memoryContents)[number], keys: Set<string>) => {
       for (const line of content.split(/\r?\n/u)) {
         const key = (PROMOTION_MARKER.exec(line) ?? CAPTURE_MARKER.exec(line))?.[1]?.trim();
         if (key && !allOriginKeys.has(key)) {
@@ -517,7 +517,7 @@ export async function forgetMemoryEntries(
           untargetableEntryKeys.add(key);
         }
       }
-      const scrubbed = scrub(content, relativePath(absolutePath));
+      const scrubbed = scrub(content, relativePath(absolutePath), keys);
       if (selectedJournals.some(journal => hasUnresolvedLegacyFlushReference(scrubbed.content, relativePath(absolutePath), journal))) {
         refusals.push(`Cannot trace legacy derived text in ${relativePath(absolutePath)}; review it manually.`);
       }
@@ -542,6 +542,13 @@ export async function forgetMemoryEntries(
         removedMemoryEntries += scrubbed.removedEntries;
         removedMemoryLines += scrubbed.removedLines;
       }
+    };
+    // DREAMS.md is review-only and never a recall source. Its derived pairs
+    // need the exact recall keys established below from versioned source ranges.
+    const reviews = [];
+    for (const file of memoryContents) {
+      if (/^dreams\.md$/iu.test(relativePath(file.absolutePath))) reviews.push(file);
+      else planFile(file, entryKeys);
     }
 
     // OpenClaw forget also plans its plugin-state copies before a dry-run
@@ -618,6 +625,7 @@ export async function forgetMemoryEntries(
       }
     }
     const removedShortTermKeys = new Set([...entryKeys, ...removedShortTerm.flatMap(({ key, value }) => [key, value.key])]);
+    for (const review of reviews) planFile(review, removedShortTermKeys);
     const phases = await readMemoryCoreWorkspaceEntries<ShortTermPhaseSignalEntry>({
       namespace: SHORT_TERM_PHASE_SIGNAL_NAMESPACE, workspaceDir: params.workspaceDir,
     });
