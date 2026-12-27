@@ -11,7 +11,7 @@ mem-plus 分为 OpenCode 插件、记忆组件、上游依赖、网页、安装�
 ├── plugin/                     mem-plus 的 OpenCode 适配与产品行为
 │   ├── src/                    hooks、工具、捕获适配、索引、召回、偏好与路径
 │   │   ├── model/              本地嵌入服务客户端、模型配置与启动管理
-│   │   ├── web/                记忆浏览器的 HTTP 服务、API 与配置读写
+│   │   ├── web/                记忆管理中心的 HTTP 服务、API 与配置读写
 │   │   └── wiki/               文档语料导入、扫描与分块
 │   ├── serve/                  嵌入服务进程、推理引擎清单与版本保留
 │   └── scripts/                安装时使用的 OpenClaw 别名生成器与别名清单
@@ -22,7 +22,7 @@ mem-plus 分为 OpenCode 插件、记忆组件、上游依赖、网页、安装�
 │   └── active-memory/          主动记忆配置、类型与升级契约
 ├── src/                        裁剪后的 OpenClaw 宿主源码与兼容层
 ├── packages/                   裁剪后的 OpenClaw 内部包与公共契约
-├── web/                        记忆浏览器前端，独立 package.json 与锁文件
+├── web/                        记忆管理中心前端，独立 package.json 与锁文件
 │   ├── src/                    React 页面、样式与 lib/ 工具
 │   └── dist/                   生成的网页包；不进 Git，进入发布载荷
 ├── installer/nsis/             Windows 安装器、构建、升级同步与安装冒烟

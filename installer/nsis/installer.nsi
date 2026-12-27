@@ -143,7 +143,7 @@ Var SetupFailure
 ; root -- so the path shown is both the user's own choice and a branch that is
 ; guaranteed to be picked up. Expansion of $INSTDIR in page text is the same
 ; runtime mechanism the welcome and uninstall-confirm pages already rely on.
-!define MUI_FINISHPAGE_TEXT "mem-plus ${MEMPLUS_VERSION} 已就绪。$\r$\n$\r$\n$ResultText$\r$\n$\r$\n全文检索无需模型。需要语义检索时，请在记忆浏览器的设置中配置 bge-m3 模型。"
+!define MUI_FINISHPAGE_TEXT "mem-plus ${MEMPLUS_VERSION} 已就绪。$\r$\n$\r$\n$ResultText$\r$\n$\r$\n全文检索无需模型。需要语义检索时，请在「记忆管理中心 → 设置」中配置 bge-m3 模型。"
 !define MUI_FINISHPAGE_LINK "打开插件文件夹"
 !define MUI_FINISHPAGE_LINK_LOCATION "$INSTDIR"
 !define MUI_FINISHPAGE_LINK_COLOR "83E9D1"

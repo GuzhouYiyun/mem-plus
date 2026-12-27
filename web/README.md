@@ -1,4 +1,4 @@
-# web —— 记忆浏览器（React 前端）
+# web —— 记忆管理中心（React 前端）
 
 主导航包括记忆库、偏好与规则、梦境日记、数据管理、设置和向量引擎。技术栈采用
 React 19 + Vite 8 + Tailwind 4 + shadcn/radix + lucide，自成一个 npm 子项目，

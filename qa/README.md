@@ -72,7 +72,7 @@ bun qa/probes/probe-installed-capture.mts <installed-package> <isolated-test-roo
 | 编辑接口与目录选择 | `bun qa/probes/probe-web-write-boundaries.mts` | 真实鉴权 HTTP 请求、非法正文拒绝且保留字节、显式空串保存、无 UI 子进程等待时宿主继续响应 |
 | 安装依赖退出码 | `node qa/probes/probe-installer-dependencies.mjs` | 原样提取生产 SecDeps 编译、npm/Bun 成功与失败组合、命令缺失、失败后不继续；仅 Windows + NSIS |
 | 工作区锁恢复 | `bun qa/probes/probe-memory-workspace-lock.mts` | 强制终止遗留锁、PID 复用、四进程接管、活锁与未知所有者保留、恢复中换锁及失败释放；可传隔离安装副本目录 |
-| 记忆浏览器端口接管 | `bun qa/probes/probe-web-takeover.mts` | 可追加隔离安装目录；启动和交接时首次 503、持续失败有界回退、其他服务占用与接管地址更新、停用后不再重绑、两窗口竞争时恰好一个服务、忽略 `web.enabled`、`web.dir` 失效回退随包页面 |
+| 记忆管理中心端口接管 | `bun qa/probes/probe-web-takeover.mts` | 可追加隔离安装目录；启动和交接时首次 503、持续失败有界回退、其他服务占用与接管地址更新、停用后不再重绑、两窗口竞争时恰好一个服务、忽略 `web.enabled`、`web.dir` 失效回退随包页面 |
 | 捕获历史缺口 | `bun qa/probes/probe-capture-history.mts` | 原始锚点缺失、接口失败、分页循环分别报因；记录与抽取次数保留；每轮会话单次扫描、局部读失败隔离、连续失败退避、到期恢复、完整快照提前恢复、跨工作区和会话隔离；HTTP 503 跨轮退避，502、503 后宿主找不到指定模型时的恢复、耗尽与错误分类 |
 | 重复分块索引 | `bun qa/probes/probe-index-chunk-conflicts.mts` | 长行重复片段、物理行号与快照投影、FTS 完整性、向量保留及模型隔离、语料隔离、SQL 失败回滚、调用方事务和独立读者可见性 |
 | 来源读取边界 | `bun qa/probes/probe-memory-source-boundaries.mts` | 公开 memory_get 的 promotion 分页归属、章节及闭合边界、fenced/quoted/listed/HTML 示例、CRLF、真实消息 ID 与空页；宿主和存储均隔离 |

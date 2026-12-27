@@ -5,7 +5,7 @@
 // the other two locales and the toggle are gone (see web/README.md).
 export const translations = {
   zh: {
-    title: "mem-plus 记忆浏览器",
+    title: "mem-plus 记忆管理中心",
     brand: "mem-plus",
     "tab-prompt-files": "偏好与规则",
     "tab-config-file": "配置文件",

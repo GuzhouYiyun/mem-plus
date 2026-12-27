@@ -307,7 +307,7 @@ export const CONFIG_SECTIONS: readonly ConfigSection[] = [
         defaultValue: true,
         help: "Windows 使用电池时暂停后台向量任务，也不自动启动引擎。已加载的模型仍可响应查询。",
       },
-      { heading: "记忆浏览器" },
+      { heading: "记忆管理中心" },
       {
         key: "web.port",
         label: "端口",

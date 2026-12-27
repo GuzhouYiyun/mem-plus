@@ -413,7 +413,7 @@ function groupFields(items: readonly ConfigItem[]): ConfigGroup[] {
   return groups;
 }
 
-const groupOrder = ["记忆生成", "自动带入", "深度召回", "查找与排序", "长期记忆", "保留期限", "参考文档", "向量检索", "向量服务", "硬件与日志", "记忆浏览器"];
+const groupOrder = ["记忆生成", "自动带入", "深度召回", "查找与排序", "长期记忆", "保留期限", "参考文档", "向量检索", "向量服务", "硬件与日志", "记忆管理中心"];
 const settingsGroups = CONFIG_SECTIONS.flatMap(section =>
   groupFields(section.fields).map(group => ({ sectionId: section.id, group }))
 ).sort((a, b) => groupOrder.indexOf(a.group.heading ?? "") - groupOrder.indexOf(b.group.heading ?? ""));
@@ -599,7 +599,7 @@ export function ConfigActions({
   const local = config.restart?.local === true;
   const port = readPath(config.options, "web.port");
   const changedPort = typeof port === "number" && String(port) !== location.port;
-  const note = restarting ? changedPort ? `重启后请打开新端口 ${port}。` : "正在等待记忆浏览器重新连接…"
+  const note = restarting ? changedPort ? `重启后请打开新端口 ${port}。` : "正在重新连接记忆管理中心…"
     : applied ? "已重新连接，设置已生效。" : pending ? !local ? "设置已保存，请在本机重启 OpenCode。"
     : changedPort ? `已保存。重启后请使用端口 ${port}。` : t("cfg-restart-needed")
     : dirty ? t("cfg-restart-note") : "没有待保存的更改";

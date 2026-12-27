@@ -40,7 +40,7 @@ export function createHostRestart(host: string, signal: AbortSignal, launch: typ
     if (req.method !== "POST") return fail("请使用重启按钮。", 405);
     const url = new URL(req.url);
     if (!isLoopbackHost(host) || !isLoopbackHost(url.hostname) || req.headers.get("origin") !== url.origin) {
-      return fail("请在本机打开记忆浏览器，或手动重启 OpenCode。", 403);
+      return fail("请在本机打开记忆管理中心，或手动重启 OpenCode。", 403);
     }
     const body = await req.json().catch(() => null) as { sha256?: unknown; instance?: unknown } | null;
     const stillCurrent = () => {
