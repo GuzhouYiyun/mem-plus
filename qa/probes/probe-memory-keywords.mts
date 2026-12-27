@@ -75,6 +75,40 @@ try {
   const vector = await search({ ...shared, query, mode: "vector", queryVector: [1, 0] });
   check("vector-only search retains its independent lane", () => assert.ok(vector.every(hit => hit.textScore === undefined)));
 
+  const echoed = "上次 heliotrope retry 遇到连接超时，最后怎样处理？";
+  const transcript = `memory/${slug}/2026-11-26-quoted.md`;
+  await put(transcript, `<!-- mem-plus-session:ses_quoted -->\n\n## unknown · user\n\n${echoed}\n`);
+  const quoted = { ...shared, mode: "text" as const, query: echoed, filters: { ...filters, since: "2026-11-26" } };
+  const results = await search(quoted);
+  check("a verbatim question in one transcript leaves room for a scoped daily source", () => {
+    assert.deepEqual(results.map(h => h.path), [transcript, target]);
+    assert.ok(results[1]!.snippet.includes("exponential backoff"));
+  });
+  for (const [label, override] of [
+    ["single slot", { limit: 1 }], ["automatic recall", { filters: { ...quoted.filters, curatedScope: { keys: [], automatic: true } } }],
+    ["short literal", { query: "连接超时" }], ["cross-project search", { filters: { corpus: "memory" as const } }],
+  ] as const) {
+    const rows = await search({ ...quoted, ...override });
+    check(`question supplement leaves ${label} unchanged`, () => assert.deepEqual(rows.map(r => r.path), [transcript]));
+  }
+  clearSource(db, transcript, "memory");
+  const toolHeader = "<!-- mem-plus-session:ses_tool -->\n\n## unknown · assistant\n\n### tool `inspect`\n\n";
+  const partial = echoed.slice(0, -1);
+  await put(transcript, `${toolHeader}${partial}\n${"padding text\n".repeat(250)}${echoed}\n`);
+  const repeated = await search(quoted);
+  check("tool fragments with partial copies preserve the first hit and admit one daily result", () => {
+    assert.ok(repeated.length >= 3);
+    assert.equal(repeated[0]!.snapshotRole, "tool");
+    assert.equal(repeated[1]!.path, target);
+    assert.ok(repeated.slice(2).every(h => h.path === transcript));
+  });
+  const full = await search({ ...quoted, limit: 2 });
+  check("daily evidence never displaces a full window", () => assert.deepEqual(full.map(h => h.path), [transcript, transcript]));
+  await put(transcript, `${toolHeader}${partial}\n`);
+  const literal = await search(quoted);
+  check("tool matches without a verbatim question keep the strict pool", () => assert.deepEqual(literal.map(h => h.path), [transcript]));
+  clearSource(db, transcript, "memory");
+
   const cjkProject = "cjk_probe_%";
   const cjkKey = "github.com/example/cjk";
   const cjkPath = `memory/${cjkProject}/2026-11-26.md`;

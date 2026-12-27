@@ -95,6 +95,8 @@ node qa/probes/probe-recall-push.mjs
 
 `bun qa/probes/probe-contextual-recall.mts [隔离包目录]` 对照真实 prompt/context 钩子与三种纯文本候选；实验注入通过测试替身完成，不改变正式推送。以下评估命令加 `--text-only` 时不请求服务、不读写向量缓存，仍需提供独立 `--cache` 路径作冲突检查。
 
+加 `--diagnose-text` 时，报告的 `cases[].textDiagnostic` 给出原样包含查询的分块数、命中文件数、单独搜索项目日常记忆的排名和两路交替取前八的排名。额外查询按标签明确指定的项目或当前工作区筛选，不从答案路径推断项目。仅用于排查重复引用，诊断排名不代表正式结果。
+
 程序：[`eval/eval-memory-retrieval.mts`](eval/eval-memory-retrieval.mts)。
 默认 truth 为 [`docs/benchmarks/companion-truth.json`](../docs/benchmarks/companion-truth.json)，
 已有基线和其他 truth 也留在该目录。

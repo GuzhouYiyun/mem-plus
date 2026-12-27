@@ -1733,9 +1733,29 @@ export function search(params: {
     // Plain text search is already a single lane, so it keeps the caller's limit
     // and is not subject to the hybrid floor: the user asked for text matches,
     // not "the best text match".
-    return hasCjkFallback(params.db, params.query)
-      ? Promise.resolve(searchTextWithCjkFallback(params, true))
-      : Promise.resolve(searchTextWithFallback({ ...params, db: params.db }));
+    if (!hasCjkFallback(params.db, params.query)) return Promise.resolve(searchTextWithFallback(params));
+    const hits = searchTextWithCjkFallback(params, true);
+    const { filters } = params;
+    const project = filters.currentProjectOnly ? params.currentProject : filters.project;
+    const first = hits[0];
+    // A transcript quoting the whole question can make strict AND succeed
+    // before fallback even looks for the answer. Tool output can also contain
+    // partial copies across chunk boundaries. Preserve the first hit and all
+    // existing rows; use one spare slot, never broaden automatic recall.
+    if (first?.snapshotRole && project && filters.corpus === "memory" && !filters.library &&
+        !filters.curatedScope?.automatic && hits.length < params.limit &&
+        params.query.length >= 12 && /[?？]\s*$/u.test(params.query) &&
+        hits.every(h => h.path === first.path && h.source === "memory")) {
+      const echo = params.db.prepare("SELECT 1 FROM memory_index_chunks WHERE id = ? AND instr(text, ?) > 0");
+      const quoted = (h: SearchHit) => !!echo.get(h.chunkId, params.query.trim());
+      if (hits.every(h => h.snapshotRole === "tool") ? hits.some(quoted) : hits.every(quoted)) {
+        const daily = searchTextWithCjkFallback({ ...params, limit: Math.min(params.limit, 8),
+          filters: { ...filters, project, library: "daily" } }, true);
+        const alternative = daily.find(h => !h.snapshotRole && h.path !== first.path);
+        if (alternative) hits.splice(1, 0, alternative);
+      }
+    }
+    return Promise.resolve(hits);
   }
   if (!params.queryVector) return Promise.resolve([]);
   if (params.mode === "vector") {

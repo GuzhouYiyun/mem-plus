@@ -30,6 +30,7 @@ type TruthCase = {
 type Expected = { path: string; from?: number; to?: number };
 export type EvalOptions = {
   snapshot: string; output: string; cache: string; prepare?: boolean; textOnly?: boolean;
+  diagnoseText?: boolean;
   truth?: string; home?: string; workspace?: string; service?: string;
   nowMs?: number; halfLifeDays?: number; sweep?: number[]; activeProjectKeys?: string[];
 };
@@ -235,6 +236,7 @@ export async function evaluateMemoryRetrieval(options: EvalOptions) {
       modes: Record<typeof MODES[number], { rank: number; availableRank: number;
         hits: (Pick<SearchHit, "path" | "score" | "textScore" | "vectorScore" | "importance" | "projectKey"> & { from: number; to: number })[] }>;
       rankWithoutDecay: number; halfLifeRanks: Record<string, number>;
+      textDiagnostic?: { copies: number; files: number; dailyRank: number; balancedRank: number; dailyHits: number };
     };
     const cases: EvalCase[] = [];
     for (const item of entries) {
@@ -262,10 +264,10 @@ export async function evaluateMemoryRetrieval(options: EvalOptions) {
       // All diagnostics call the production entry point with the same project,
       // mtimes, filters and time. Only the stated half-life differs (§5 lane 1b).
       // This avoids mistaking an omitted adapter argument for a decay effect.
-      const run = async (mode: typeof MODES[number], days = halfLifeDays) => {
+      const run = async (mode: typeof MODES[number], days = halfLifeDays, scope = filters) => {
         if (!evaluated) return [];
         const errors: string[] = [];
-        const hits = await search({ db, query: item.query, mode, filters,
+        const hits = await search({ db, query: item.query, mode, filters: scope,
           currentProject, activeProjectKeys: keys,
           limit: 8, model, queryVector: vectors[item.query], nowMs, halfLifeDays: days,
           onError: error => errors.push(error) });
@@ -273,9 +275,27 @@ export async function evaluateMemoryRetrieval(options: EvalOptions) {
         return hits;
       };
       const modes = {} as EvalCase["modes"];
+      let textDiagnostic: EvalCase["textDiagnostic"];
       for (const mode of MODES) {
         if (options.textOnly && mode !== "text") continue;
         const hits = await run(mode);
+        if (options.diagnoseText && mode === "text" && evaluated) {
+          // Count verbatim question echoes only among the returned rows. A quote
+          // can be legitimate evidence, so never discard it or change truth here.
+          const contains = db.prepare("SELECT instr(text, ?) AS pos FROM memory_index_chunks WHERE id = ?");
+          const copies = hits.filter(h => Number(contains.get(item.query, h.chunkId)?.pos) > 0).length;
+          // The library reader requires a directory slug. Use the caller's
+          // project unless explicitly scoped; never infer it from truth labels.
+          const daily = await run("text", halfLifeDays, { ...filters, project: filters.project ?? currentProject, library: "daily" });
+          // Diagnostic only: alternate unrestricted and daily hits, cap at eight.
+          // Two reads cost more than the production single-query path.
+          const balanced = new Map<string, SearchHit>();
+          for (let i = 0; i < 8; i++) {
+            for (const hit of [hits[i], daily[i]]) if (hit && balanced.size < 8) balanced.set(hit.chunkId, hit);
+          }
+          textDiagnostic = { copies, files: new Set(hits.map(h => h.path)).size, dailyHits: daily.length,
+            dailyRank: expectedRank(daily), balancedRank: expectedRank([...balanced.values()]) };
+        }
         modes[mode] = { rank: expectedRank(hits), availableRank: expectedRank(hits, true), hits: hits.map(hit => ({
           path: hit.path, from: hit.startLine, to: hit.endLine, score: hit.score,
           textScore: hit.textScore, vectorScore: hit.vectorScore, importance: hit.importance, projectKey: hit.projectKey,
@@ -287,7 +307,7 @@ export async function evaluateMemoryRetrieval(options: EvalOptions) {
       const halfLifeRanks: Record<string, number> = {};
       if (!options.textOnly) for (const days of sweep) halfLifeRanks[String(days)] = item.noAnswer ? 0 : expectedRank(await run("hybrid", days), true);
       cases.push({ ...item, workspace: caseWorkspace, currentProject, filters, activeProjectKeys: keys, indexed, sourcePresent, available,
-        evaluated, modes, rankWithoutDecay, halfLifeRanks });
+        evaluated, modes, rankWithoutDecay, halfLifeRanks, textDiagnostic });
     }
     const summarize = (items: EvalCase[], availableOnly = false) => {
       const modeSummary = (mode: typeof MODES[number]) => summarizeRanks(items.map(item =>
@@ -344,6 +364,7 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
     snapshot: { type: "string" }, output: { type: "string" }, cache: { type: "string" },
     prepare: { type: "boolean", default: false }, truth: { type: "string" }, home: { type: "string" },
     "text-only": { type: "boolean", default: false },
+    "diagnose-text": { type: "boolean", default: false },
     workspace: { type: "string" }, service: { type: "string" }, now: { type: "string" },
     "half-life-days": { type: "string" }, sweep: { type: "string" },
     "project-key": { type: "string", multiple: true }, unscoped: { type: "boolean", default: false },
@@ -356,6 +377,7 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   const report = await evaluateMemoryRetrieval({ ...values, snapshot: values.snapshot, output: values.output, cache: values.cache,
     nowMs: values.now ? Date.parse(values.now) : undefined,
     textOnly: values["text-only"],
+    diagnoseText: values["diagnose-text"],
     halfLifeDays: values["half-life-days"] === undefined ? undefined : Number(values["half-life-days"]),
     sweep: values.sweep?.split(",").map(Number),
     activeProjectKeys: values.unscoped ? [] : values["project-key"],

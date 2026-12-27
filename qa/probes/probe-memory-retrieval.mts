@@ -955,6 +955,20 @@ try {
   });
   const searchTool = tools.find(tool => tool.name === "memory_search")!;
   const getTool = tools.find(tool => tool.name === "memory_get")!;
+  {
+    const question = "上次 helioqueue 超时后，采用了什么修复措施？";
+    const quoted = `memory/${slug}/2026-10-01-quoted.md`;
+    const evidence = `memory/${slug}/2026-10-01.md`;
+    await put(quoted, `<!-- mem-plus-session:ses_echo -->\n\n## unknown · user\n\n${question}\n`);
+    await put(evidence, "# 记录\n\nhelioqueue 改为分批等待，确认通过。\n");
+    const response = await executeTool(searchTool, { query: question, since: "2026-10-01", until: "2026-10-01", maxResults: 2 });
+    const rows = (response.metadata as any).chunks;
+    check("public text search retains a quoted question and adds daily evidence", () => {
+      assert.deepEqual(rows.map((h: any) => h.path), [quoted, evidence]);
+    });
+    const original = await executeTool(getTool, { path: rows[1].path, from: rows[1].startLine, lines: rows[1].endLine - rows[1].startLine + 1 });
+    check("supplementary daily citation reads back the decision", () => assert.match(original.content, /分批等待/));
+  }
   const explained = await executeTool(searchTool, { query: "quartzprobe", mode: "hybrid", explain: true });
   check("public search explains actual scores and starts numbering at one", () => {
     assert.match(explained.content, /### 1\./); assert.doesNotMatch(explained.content, /### 0\./);

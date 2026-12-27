@@ -71,7 +71,7 @@ try {
   fs.writeFileSync(path.join(home, "archive", archived), "archived source");
   put(wikiOnly, "wiki");
   fs.writeFileSync(truth, JSON.stringify([
-    { query: "quartzprobe", expected: [`${present}#L3-L3`], kind: "experience" },
+    { query: "quartzprobe", expected: [`${present}#L3-L3`], kind: "experience", filters: { project: "probe" } },
     { query: "orphan evidence", expected: [orphan], kind: "experience", activeProjectKeys: ["github.com/example/foreign"] },
     { query: "split alternatives", expected: [orphan, unindexed], kind: "experience" },
     { query: "archived evidence", expected: [archived], kind: "experience" },
@@ -84,13 +84,18 @@ try {
   const before = Date.now();
   const revisionBeforeEval = db.prepare("SELECT revision FROM memory_index_state WHERE id = 1").get();
   const originalCache = fs.readFileSync(cache, "utf8");
-  const offline = await evaluateMemoryRetrieval({ ...options, textOnly: true });
+  const offline = await evaluateMemoryRetrieval({ ...options, textOnly: true, diagnoseText: true });
   check("text-only evaluation never calls a model or changes its cache", () => {
     assert.equal(fetches, 0);
     assert.equal(fs.readFileSync(cache, "utf8"), originalCache);
     assert.deepEqual(Object.keys(offline.all), ["text"]);
     assert.ok(offline.cases[0]!.modes.text.rank > 0);
     assert.equal(offline.diagnosticWithoutDecay, undefined);
+    const diagnostic = offline.cases[0]!.textDiagnostic!;
+    assert.equal(diagnostic.copies, 2);
+    assert.equal(diagnostic.files, 2);
+    assert.ok(diagnostic.dailyRank > 0 && diagnostic.balancedRank > 0);
+    assert.equal(offline.cases[1]!.textDiagnostic!.dailyHits, 0, "must not borrow expected project");
   });
   const report = await evaluateMemoryRetrieval(options);
   check("evaluation never reconciles or mutates its frozen snapshot", () => {
