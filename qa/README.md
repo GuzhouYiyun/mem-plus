@@ -26,6 +26,7 @@ Node 入口保留 `.mjs`。每个探针的注释说明具体隔离方式与依�
 | 记忆检索 | `bun qa/probes/probe-memory-retrieval.mts` | 写入、召回通道、同一行多块的身份与关键词回退、显式历史排序与自动召回边界、公开工具、来源行号、长段落与中文项目范围、标题改名时的独立连接并发发布，以及 reconcile、auto-embed、repair、召回预热退出等待 |
 | 日期过滤与排序 | `bun qa/probes/probe-retrieval-dates.mts` | 公开 `memory_search` 三种模式的单侧与双侧日期边界、无日期文件、跨月和带后缀日记；固定时钟对照时间衰减，核对问句补查的日期和项目范围 |
 | 向量队列重载 | `bun qa/probes/probe-embed-reload.mts` | 两个工作区共用临时索引，分别重载和唤醒；用相同的模拟向量检验项目隔离，再按命中行号用 `memory_get` 核对最新分块原文 |
+| 推送查询唤醒 | `bun qa/probes/probe-push-wake.mts` | 临时回环服务模拟无命中、无效响应、服务加载中、空队列、卸载后迟到响应和通知异常 |
 | 自动向量预算 | `bun qa/probes/probe-embedding-budget.mts` | 可追加隔离安装目录；单批停止、冷服务保留有限路径且不轮询、查询成功与探测竞态、耗时预算、前台让路、跨项目准入及批次冷却 |
 | 向量请求调度 | `bun qa/probes/probe-embedding-service.mts` | 真实 HTTP 双跳取消、请求总超时、响应中断、端口发现总预算、查询优先、队列容量、冷服务准入、逐分块并发及迟到写入围栏；不启动真实推理引擎 |
 | 推理服务生命周期 | `bun qa/probes/probe-service-lifecycle.mts` | 停止与卸载会取消并排空活动查询/探活；外部服务保留；临时停止后客户端可复用；不启动真实推理引擎 |

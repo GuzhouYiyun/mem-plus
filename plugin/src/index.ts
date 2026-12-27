@@ -436,6 +436,7 @@ export default Plugin.define({
           ? createRecallPushLane({
               service: serviceConfig,
               model: modelConfig.embedderId,
+              onQueryEmbedded: retrievalDeps.onQueryEmbedded,
               options,
               log,
             })

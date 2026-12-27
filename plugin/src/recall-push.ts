@@ -154,6 +154,7 @@ function rangeKey(hit: SearchHit): string {
 
 export function createRecallPushLane(params: {
   service: ServiceConfig;
+  onQueryEmbedded?: () => void;
   /** embedderId：向量道只读这个模型的行（search 的 `model` 参数）。 */
   model: string;
   options: unknown;
@@ -232,6 +233,13 @@ export function createRecallPushLane(params: {
           void warmUrl();
           params.log("recall push: embed failed, lane quiet until re-probe", error);
           return undefined;
+        }
+
+        // A usable query vector can wake this workspace even if no hit qualifies.
+        // Keep notification failures separate from relay failures and ranking.
+        if (vector.every(Number.isFinite) && vector.some(component => component !== 0)) {
+          try { params.onQueryEmbedded?.(); }
+          catch (error) { params.log("recall push: query notification failed", error); }
         }
 
         // 与 memory_search 同一条融合管线（0.7 向量 / 0.3 文本、时间衰减、
