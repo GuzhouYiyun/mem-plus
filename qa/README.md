@@ -35,8 +35,9 @@ Node 入口保留 `.mjs`。每个探针的注释说明具体隔离方式与依�
 | 召回例句准备 | `bun qa/probes/probe-recall-preparation.mts` | 分批保留进度、前台取消、总耗时边界、冷服务拒绝及逐条例句暖状态复查 |
 | 关键词检索 | `bun qa/probes/probe-memory-keywords.mts` | 严格 FTS、CJK 回退及派生索引修复 |
 | 评估器回归 | `bun qa/probes/probe-memory-eval.mts` | 真实索引与评估器的路径、标签、版本、缓存和评分边界 |
-| 梦境日记 | `bun qa/probes/probe-dreaming-project-notes.mts` | 平铺与项目子目录、当日内容及失败保留 |
-| 长期整合 | `bun qa/probes/probe-scene-consolidation.mts` | 场景提炼、来源门、并发校验、项目边界和遗忘擦除 |
+| 梦境日记 | `bun qa/probes/probe-dreaming-project-notes.mts` | 跨午夜、晚到补写、失败重试、旧日记保留、并发修改和撤回、补写预算 |
+| 长期整合 | `bun qa/probes/probe-scene-consolidation.mts` | 场景提炼、来源门、并发校验、项目边界、手写条目保护和遗忘擦除 |
+| 复习问答 | `bun qa/probes/probe-rehearsal-source.mts` | 正式遗忘、墓碑过滤、生成期间撤回、同文件独立来源及手写内容保护 |
 | 遗忘与归档副本 | `bun qa/probes/probe-memory-forget.mts` | 32 项：全副本清理、共享内容保留、墓碑防回流、冲突与越界拒绝、失败重试和跨进程互斥 |
 | 记忆期限归档 | `bun qa/probes/probe-memory-archive.mts` | 归档规则与生命周期、真实捕获/快照、恢复/遗忘、HTTP 鉴权、关停时 64 请求突发拒绝与 8 个在途 reindex 排空、非法配置保留原文件 |
 | 上游会话冷存储 | `bun qa/probes/probe-host-cold-storage.mts` | 真实 worker 归档与恢复往返；与记忆期限归档分开验收 |

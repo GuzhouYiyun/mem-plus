@@ -1,5 +1,5 @@
 // bun qa/probes/probe-dreaming-project-notes.mts
-// Add --check-late to assert the pending late-only historical refresh contract.
+// --check-late is accepted for compatibility; late-arrival assertions always run.
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -30,6 +30,7 @@ const { readDailyIngestionState } = await import("../../extensions/memory-core/s
 const { runDreamingSweepPhases } = await import("../../extensions/memory-core/src/dreaming-phases.js");
 const { configureMemoryCoreDreamingState } = await import("../../extensions/memory-core/src/dreaming-state.js");
 const { createStorageOpenKeyedStore } = await import("../../plugin/src/kv.js");
+const { recordMemorySessionTombstones } = await import("../../extensions/memory-core/src/memory-entry-origins.js");
 
 const state = new Map<string, unknown>();
 const ctx = {
@@ -163,8 +164,9 @@ async function put(workspace: string, file: string, text: string) {
 
   // Direct sweeps bypass the host's once-per-day claim. Only the late-only case
   // follows that cadence; the other case forces a same-day rerun and REM failure.
-  const failures: string[] = [];
-  for (const scenario of ["late-only", "rerun-rem-fails", "legacy", "light-only", "draft-race"] as const) {
+  const stamp = /<!-- mem-plus:dream-sources:v1 ([a-f0-9]{64}) ([a-f0-9]{64}) -->/;
+  for (const scenario of ["late-only", "rerun-rem-fails", "legacy", "light-only", "draft-race",
+    "edit", "delete", "diary-race", "late-fails", "forget"] as const) {
     const workspaceDir = join(root, scenario);
     const original = "The morning shift installed a ceramic filter in the laboratory water supply.";
     const late = "The evening shift calibrated a pressure gauge before closing the workshop.";
@@ -173,6 +175,9 @@ async function put(workspace: string, file: string, text: string) {
     const manual = "# Personal notes\n\nKeep this handwritten paragraph.\n";
     const legacy = `<!-- openclaw:dreaming:diary:start -->\n*2026年11月17日*\n\nLegacy final.\n<!-- openclaw:dreaming:diary:end -->\n${manual}`;
     await writeFile(diaryPath, scenario === "legacy" || scenario === "light-only" ? legacy : manual);
+    const latePath = "memory/beta--456def/2026-11-17-evening.md";
+    const lateFile = join(workspaceDir, latePath);
+    let interfere: (() => Promise<void>) | undefined;
     async function sweep(time: string, fail?: "rem" | "backfill") {
       const prompts: string[] = [];
       const result = await runDreamingSweepPhases({
@@ -186,6 +191,7 @@ async function put(workspace: string, file: string, text: string) {
           prompts.push(message);
           const backfill = time.startsWith("2026-11-18") && message.includes("请为 2026-11-17");
           const rem = message.includes("请为 今天");
+          if (backfill && interfere) await interfere();
           if (scenario === "draft-race" && !rem) await writeFile(diaryPath, legacy);
           if ((fail === "rem" && rem) || (fail === "backfill" && backfill)) throw new Error(`Synthetic ${fail} failure`);
           if (backfill) return { text: [original, late].filter(note => message.includes(note)).join(" ") };
@@ -193,6 +199,7 @@ async function put(workspace: string, file: string, text: string) {
         } },
       });
       const diary = await readFile(diaryPath, "utf8");
+      assert.doesNotMatch(prompts.join("\n"), /dream-sources:|\b[a-f0-9]{64}\b/);
       assert.ok(diary.includes(manual), `${scenario}: manual section changed`);
       const headings = diary.match(/^\*\d{4}年\d+月\d+日\*$/gm);
       assert.deepEqual(headings, time.startsWith("2026-11-17")
@@ -225,16 +232,60 @@ async function put(workspace: string, file: string, text: string) {
       continue;
     }
     assert.ok(first.prompts.some(p => p.includes(original)) && first.block.includes(original));
-    await put(workspaceDir, "memory/beta--456def/2026-11-17-evening.md", late);
+    assert.match(first.block, stamp);
+    const firstStamp = first.block.match(stamp)![0];
+    if (scenario === "late-only") {
+      await put(workspaceDir, "memory/alpha--123abc/2026-11-17.md", original);
+      const duplicate = await sweep("2026-11-17T12:00:00");
+      assert.deepEqual(duplicate.prompts, [], "touching unchanged inputs cannot regenerate today's diary");
+      assert.equal(duplicate.block, first.block);
+    }
+    await put(workspaceDir, latePath, late);
+    if (scenario === "edit" || scenario === "delete" || scenario === "diary-race" || scenario === "forget") {
+      const edited = "The workshop revised the evening calibration report after a second inspection.";
+      const writer = "Another writer changed the final paragraph.";
+      if (scenario === "forget") {
+        await writeFile(lateFile, `<!-- mem-plus-session:ses_d2_late -->\n# Daily memory\n\n- ${late}\n`);
+      }
+      let invoked = false;
+      interfere = async () => {
+        invoked = true;
+        if (scenario === "edit") await put(workspaceDir, latePath, edited);
+        if (scenario === "delete") await rm(lateFile);
+        if (scenario === "diary-race") {
+          await writeFile(diaryPath, (await readFile(diaryPath, "utf8")).replace(original, writer));
+        }
+        if (scenario === "forget") {
+          recordMemorySessionTombstones({ agentId: "main", sessionIds: ["ses_d2_late"] });
+        }
+      };
+      const raced = await sweep("2026-11-18T00:00:01");
+      interfere = undefined;
+      assert.ok(invoked && raced.prompts.some(p => p.includes("请为 2026-11-17") && p.includes(late)));
+      assert.equal(raced.block, scenario === "diary-race" ? first.block.replace(original, writer) : first.block);
+      const recheck = await sweep("2026-11-18T00:01:00");
+      assert.ok(!recheck.prompts.some(p => p.includes(late)), `${scenario}: stale text returned`);
+      if (scenario === "edit") {
+        assert.ok(recheck.prompts.some(p => p.includes("请为 2026-11-17") && p.includes(edited)));
+      } else {
+        assert.equal(recheck.block, raced.block);
+        assert.ok(!recheck.prompts.some(p => p.includes("请为 2026-11-17")));
+      }
+      console.log(`${scenario}: stale publication rejected`);
+      continue;
+    }
+    if (scenario === "late-fails") {
+      const failed = await sweep("2026-11-18T00:00:01", "backfill");
+      assert.match(failed.block, retry);
+      assert.ok(failed.block.includes(original) && failed.block.includes(firstStamp));
+    }
     if (scenario === "rerun-rem-fails") {
       const rerun = await sweep("2026-11-17T23:59:59", "rem");
       assert.equal(rerun.prompts.length, 1, "no second Light draft for an existing day");
       assert.equal(rerun.result.degradedPhases, 1);
       assert.ok(rerun.prompts.some(p => p.includes(late)));
       assert.match(rerun.block, retry);
-      if (!rerun.block.includes(original)) {
-        failures.push(`same-day REM failure lost previous final: ${rerun.block.split("\n")[0]}`);
-      }
+      assert.ok(rerun.block.includes(original) && rerun.block.includes(firstStamp));
       const failed = await sweep("2026-11-18T00:00:01", "backfill");
       assert.ok(failed.prompts.some(p => p.includes("请为 2026-11-17") && p.includes(late)));
       assert.match(failed.block, retry);
@@ -244,17 +295,50 @@ async function put(workspace: string, file: string, text: string) {
     assert.doesNotMatch(after.block, retry);
     assert.ok(after.block.includes(original));
     const targeted = after.prompts.some(p => p.includes("请为 2026-11-17") && p.includes(late));
-    if (!after.block.includes(late)) {
-      const reached = after.prompts.some(p => p.includes(late));
-      const detail = `${scenario}: late note missing from Nov 17; reached sweep=${reached}, targeted Nov 17=${targeted}`;
-      if (scenario === "late-only" && !process.argv.includes("--check-late")) console.warn(`KNOWN GAP: ${detail}`);
-      else failures.push(detail);
-    } else {
-      const repeated = await sweep("2026-11-18T00:02:00");
-      assert.equal(repeated.block, after.block);
-      assert.ok(!repeated.prompts.some(p => p.includes("请为 2026-11-17")));
-      console.log(`${scenario}: Nov 17 contains both sources after midnight`);
-    }
+    assert.ok(targeted && after.block.includes(late));
+    assert.match(after.block, stamp);
+    assert.notEqual(after.block.match(stamp)![1], first.block.match(stamp)![1]);
+    const repeated = await sweep("2026-11-18T00:02:00");
+    assert.equal(repeated.block, after.block);
+    assert.deepEqual(repeated.prompts, []);
+    console.log(`${scenario}: Nov 17 contains both sources after midnight`);
   }
-  assert.deepEqual(failures, [], "Diary continuity regressions");
+
+  // Exercise only the catch-up path, with more eligible dates than one sweep
+  // can serve. A change outside the selected twelve must not churn the diary.
+  const bounded = join(root, "bounded");
+  const days = ["2026-10-01", "2026-11-12", "2026-11-13", "2026-11-14", "2026-11-15", "2026-11-16"];
+  for (const day of days) {
+    await put(bounded, `memory/alpha--123abc/${day}.md`, `A ventilation inspection was completed on ${day}.`);
+  }
+  const crowded = "memory/alpha--123abc/2026-11-16.md";
+  const twelve = Array.from({ length: 12 }, (_, i) => `Calibration certificate ${i} was approved by the inspector.`).join("\n- ");
+  await put(bounded, crowded, twelve);
+  async function catchUp() {
+    const calls: string[] = [];
+    const warnings: string[] = [];
+    await runDreamingSweepPhases({
+      agentId: "main", workspaceDir: bounded, includeProjectDailyNotes: true, nowMs,
+      pluginConfig: { dreaming: { enabled: true, timezone: "Asia/Shanghai", phases: {
+        light: { enabled: false }, rem: { enabled: false, lookbackDays: 14 },
+      } } },
+      logger: { info: () => {}, warn: msg => warnings.push(msg), error: msg => warnings.push(msg) },
+      subagent: { complete: async ({ message }) => {
+        const day = /请为 (\d{4}-\d{2}-\d{2})/.exec(message)?.[1] ?? "unexpected";
+        calls.push(day);
+        return { text: `Report for ${day}.` };
+      } },
+    });
+    assert.deepEqual(warnings, []);
+    return calls;
+  }
+  assert.deepEqual(await catchUp(), days.slice(0, 3));
+  assert.deepEqual(await catchUp(), days.slice(3));
+  for (const day of days) {
+    await put(bounded, `memory/beta--456def/${day}-late.md`, `Night audit verified a backup generator on ${day}.`);
+  }
+  assert.deepEqual(await catchUp(), days.slice(1, 4));
+  assert.deepEqual(await catchUp(), days.slice(4, 5));
+  assert.deepEqual(await catchUp(), []);
+  console.log("bounded: three attempts per sweep, no historical refresh outside window or sample");
 }

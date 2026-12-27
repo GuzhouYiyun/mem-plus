@@ -41,7 +41,8 @@ import {
 } from "./dreaming-narrative.js";
 import { formatErrorMessage } from "./dreaming-shared.js";
 import { normalizeMemoryCoreWorkspaceKey } from "./dreaming-state.js";
-import { listMemorySessionTombstones } from "./memory-entry-origins.js";
+import { listForgottenMemoryEntryKeys, listMemorySessionTombstones } from "./memory-entry-origins.js";
+import { MEMORY_AGENT_ID, scrubForgottenMemoryContent } from "./memory-forget-guards.js";
 import {
   inspectWorkspaceFile,
   listWorkspaceDirectory,
@@ -66,7 +67,10 @@ import {
   type SessionIngestionMessage,
   type SessionIngestionSource,
 } from "./session-ingestion.js";
-import { compareStoreTimestampDesc, isGenericDailyHeading } from "./short-term-promotion-utils.js";
+import {
+  buildClaimHash, buildDailyClaimEntryKey, buildEntryKey, compareStoreTimestampDesc,
+  isContaminatedDreamingSnippet, isGenericDailyHeading,
+} from "./short-term-promotion-utils.js";
 import {
   filterLiveShortTermRecallEntries,
   filterFreshLightDreamingEntries,
@@ -872,18 +876,9 @@ async function collectDailyIngestionBatches(params: {
   };
 }
 
-// §3 mem-plus diary adapter: use source-file dates for catch-up; recallDays are not event dates.
-async function backfillMissingDiaryDays(params: {
-  workspaceDir: string;
-  agentId?: string;
-  subagent?: DreamNarrativeRequest["subagent"];
-  logger: Logger;
-  nowMs: number;
-  timezone?: string;
-}): Promise<void> {
-  const diaryState = await readDreamDiaryState({ workspaceDir: params.workspaceDir });
-  const diaryByDay = new Map(diaryState.map((entry) => [entry.day, entry]));
-  const today = formatMemoryDreamingDay(params.nowMs, params.timezone);
+// Only file dates identify an experience day. Recall dates and generated phase
+// reports may change on every sweep and must not invalidate yesterday's entry.
+async function listDiarySources(params: { workspaceDir: string }, today: string) {
   const memoryDir = path.join(params.workspaceDir, "memory");
   const rootEntries = await listDailyIngestionDirectory(params.workspaceDir, memoryDir);
   const sourceFiles: Array<{ day: string; relativePath: string; filePath: string }> = [];
@@ -895,7 +890,7 @@ async function backfillMissingDiaryDays(params: {
     for (const entry of entries) {
       if (!entry.isFile() || entry.isSymbolicLink()) continue;
       const parsed = parseDailyMemoryFileName(entry.name);
-      if (!parsed || parsed.day >= today) continue;
+      if (!parsed || parsed.day > today) continue;
       sourceFiles.push({
         day: parsed.day,
         relativePath: path.posix.join(relativeDir, parsed.fileName),
@@ -920,9 +915,94 @@ async function backfillMissingDiaryDays(params: {
     );
   }
 
+  return sourceFiles.sort((a, b) => a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0);
+}
+
+type DiarySources = Awaited<ReturnType<typeof listDiarySources>>;
+
+// Use exactly the same bounded selection for today's REM and later catch-up.
+// Only the selected facts enter the durable digest. The separate, ephemeral
+// revision also detects changes outside the sampled portion during inference.
+async function sampleDiarySources(workspaceDir: string, files: DiarySources) {
+  const provenance = new Map((await listMemoryArtifactProvenance({ workspaceDir }))
+    .map(entry => [entry.relativePath, entry.provenance]));
+  const forgotten = new Set(listForgottenMemoryEntryKeys(MEMORY_AGENT_ID));
+  const selected = new Map<string, { identity: string; day: string }>();
+  const revision = createHash("sha256");
+  for (const { day, filePath, relativePath } of files) {
+    if (selected.size >= 12) break;
+    const stat = await inspectWorkspaceFile(workspaceDir, filePath, false).catch((err: unknown) => {
+      if (extractErrorCode(err) === "ENOENT") return null;
+      throw err;
+    });
+    if (!stat?.isFile() || stat.isSymbolicLink()) continue;
+    const raw = await readWorkspaceText(workspaceDir, filePath);
+    revision.update(JSON.stringify([relativePath, createHash("sha256").update(raw).digest("hex")]));
+    // Never reuse a cached snippet from a removed or partially purged capture.
+    // Skip the entire file if scrubbing would move the line-qualified identities.
+    if (scrubForgottenMemoryContent(raw, { home: workspaceDir, relativePath }) !== raw) continue;
+    const results = buildDailyIngestionResults({ raw, path: relativePath, limit: 12,
+      defaultObservedAt: stat.mtimeMs, recorded: provenance.get(relativePath) });
+    for (const result of results) {
+      if (selected.size >= 12) break;
+      if (isPromotionOriginBlocked(result) || isContaminatedDreamingSnippet(result.snippet)) continue;
+      const claimHash = buildClaimHash(result.identitySnippet ?? result.snippet);
+      const key = buildDailyClaimEntryKey(claimHash);
+      if ([key, buildEntryKey(result), buildEntryKey({ ...result, claimHash })].some(k => forgotten.has(k))) continue;
+      if (!selected.has(result.snippet)) selected.set(result.snippet, {
+        identity: JSON.stringify([relativePath, key, result.snippet]), day,
+      });
+    }
+  }
+  const identities = [...selected.values()].map(value => value.identity).sort();
+  const sourceDigest = createHash("sha256").update(JSON.stringify(identities)).digest("hex");
+  return { snippets: [...selected.keys()], sourceDigest, revision: revision.update(sourceDigest).digest("hex"),
+    dated: [...selected].map(([text, { day }]) => `[${day}，仅作往日背景] ${text}`) };
+}
+
+// Staged entries can outlive an edit or a failed purge. Rehydrate dated inputs
+// rather than copying their cached text. Prior days are background only and
+// never contribute to the current day's persisted source identity.
+async function projectDiaryInputs(workspaceDir: string, today: string, entries: ShortTermRecallEntry[]) {
+  const files = await listDiarySources({ workspaceDir }, today);
+  const current = files.filter(file => file.day === today);
+  const paths = new Set(entries.map(entry => entry.path));
+  const background = files.filter(file => file.day < today && paths.has(file.relativePath)).slice(0, 12);
+  const sample = await sampleDiarySources(workspaceDir, current);
+  const prior = await sampleDiarySources(workspaceDir, background);
+  const other = entries.filter(entry => !parseDailyMemoryFileName(path.basename(entry.path)));
+  const snippets = uniqueStrings([...sample.snippets, ...other.map(entry => entry.snippet), ...prior.dated]).slice(0, 12);
+  return {
+    snippets,
+    sourceDigest: other.length === 0 ? sample.sourceDigest : undefined,
+    validateSources: async () => {
+      const live = await listDiarySources({ workspaceDir }, today);
+      const liveCurrent = live.filter(file => file.day === today);
+      const liveBackground = live.filter(file => file.day < today && paths.has(file.relativePath)).slice(0, 12);
+      return (await sampleDiarySources(workspaceDir, liveCurrent)).revision === sample.revision &&
+        (await sampleDiarySources(workspaceDir, liveBackground)).revision === prior.revision;
+    },
+  };
+}
+
+async function backfillMissingDiaryDays(params: {
+  workspaceDir: string;
+  agentId?: string;
+  subagent?: DreamNarrativeRequest["subagent"];
+  logger: Logger;
+  nowMs: number;
+  timezone?: string;
+  lookbackDays: number;
+}): Promise<void> {
+  const diaryState = await readDreamDiaryState({ workspaceDir: params.workspaceDir });
+  const diaryByDay = new Map(diaryState.map((entry) => [entry.day, entry]));
+  const today = formatMemoryDreamingDay(params.nowMs, params.timezone);
+  const sourceFiles = await listDiarySources(params, today);
+  const cutoff = calculateLookbackCutoffMs(Date.parse(`${today}T00:00:00Z`), params.lookbackDays);
   const candidateDays = new Set<string>(diaryState.filter((entry) => entry.retryRequired).map((entry) => entry.day));
   for (const file of sourceFiles) {
-    if (!diaryByDay.has(file.day)) candidateDays.add(file.day);
+    const prior = diaryByDay.get(file.day);
+    if (!prior || (prior.sourceDigest && isDayWithinLookback(file.day, cutoff))) candidateDays.add(file.day);
   }
   const pendingDays = [...candidateDays]
     .filter((day) => day < today)
@@ -933,54 +1013,16 @@ async function backfillMissingDiaryDays(params: {
     });
   if (pendingDays.length === 0) return;
 
-  const retryKeys = new Set(
-    pendingDays.flatMap((day) => diaryByDay.get(day)?.retrySourceEntryKeys ?? []),
-  );
-  // Retry only keys captured with that failed diary entry, never infer a diary date from recall history.
-  const retryEntries = retryKeys.size > 0
-    ? (await readShortTermRecallEntries({ workspaceDir: params.workspaceDir, nowMs: params.nowMs }))
-        .filter((entry) => retryKeys.has(entry.key) && !isPromotionOriginBlocked(entry))
-    : [];
-  const retryEntriesByKey = new Map(retryEntries.map((entry) => [entry.key, entry]));
-
-  const provenanceEntries = await listMemoryArtifactProvenance({
-    workspaceDir: params.workspaceDir,
-  });
-  const provenanceByPath = new Map(
-    provenanceEntries.map((entry) => [entry.relativePath, entry.provenance]),
-  );
   let attemptedDays = 0;
   for (const day of pendingDays) {
     if (attemptedDays >= DIARY_BACKFILL_MAX_DAYS_PER_SWEEP) break;
-    const snippets: string[] = [];
-    for (const source of sourceFiles.filter((file) => file.day === day)) {
-      if (snippets.length >= 12) break;
-      const stat = await inspectWorkspaceFile(params.workspaceDir, source.filePath, false).catch(
-        (err: unknown) => (extractErrorCode(err) === "ENOENT" ? null : Promise.reject(err)),
-      );
-      if (!stat?.isFile() || stat.isSymbolicLink()) continue;
-      const raw = await readWorkspaceText(params.workspaceDir, source.filePath).catch(
-        (err: unknown) => (extractErrorCode(err) === "ENOENT" ? "" : Promise.reject(err)),
-      );
-      if (!raw) continue;
-      const recorded = provenanceByPath.get(source.relativePath);
-      const results = buildDailyIngestionResults({
-        raw,
-        path: source.relativePath,
-        limit: Math.max(1, 12 - snippets.length),
-        defaultObservedAt: stat.mtimeMs,
-        ...(recorded ? { recorded } : {}),
-      });
-      snippets.push(...results.filter((result) => !isPromotionOriginBlocked(result)).map((result) => result.snippet));
-    }
-    const retrySourceEntryKeys = (diaryByDay.get(day)?.retrySourceEntryKeys ?? [])
-      .filter((key) => retryEntriesByKey.has(key));
-    for (const key of retrySourceEntryKeys) {
-      const entry = retryEntriesByKey.get(key);
-      if (entry && snippets.length < 12) snippets.push(entry.snippet);
-    }
-    const uniqueSnippets = uniqueStrings(snippets).slice(0, 12);
-    if (uniqueSnippets.length === 0) continue;
+    const prior = diaryByDay.get(day);
+    if (prior?.edited) continue;
+    const files = sourceFiles.filter(file => file.day === day);
+    // A retry key alone cannot prove that a dated source still exists. Leave
+    // the marker pending if no live input for that day can be rehydrated.
+    const sample = await sampleDiarySources(params.workspaceDir, files);
+    if (!sample.snippets.length || (!prior?.retryRequired && prior?.sourceDigest === sample.sourceDigest)) continue;
     attemptedDays += 1;
     const outcome = await runDreamNarrative({
       agentId: params.agentId,
@@ -988,11 +1030,18 @@ async function backfillMissingDiaryDays(params: {
       workspaceDir: params.workspaceDir,
       data: {
         phase: "rem",
-        snippets: uniqueSnippets,
+        snippets: sample.snippets,
         currentDate: day,
         diaryDay: day,
         preserveDiaryOnFallback: true,
-        ...(retrySourceEntryKeys.length > 0 ? { sourceEntryKeys: retrySourceEntryKeys } : {}),
+        publication: {
+          expectedRevision: prior?.revision ?? null,
+          sourceDigest: sample.sourceDigest,
+          validateSources: async () => {
+            const live = (await listDiarySources(params, today)).filter(file => file.day === day);
+            return (await sampleDiarySources(params.workspaceDir, live)).revision === sample.revision;
+          },
+        },
       },
       nowMs: params.nowMs,
       timezone: params.timezone,
@@ -1479,15 +1528,17 @@ async function runLightDreaming(
   });
   const { capped, recentDiaryEntries, hasDiary } = prepared;
   if (params.subagent && capped.length > 0 && !hasDiary) {
+    const project = draftOnly ? await projectDiaryInputs(params.workspaceDir, currentDate, capped) : undefined;
     const themes = uniqueStrings(capped.flatMap((e) => e.conceptTags).filter(Boolean));
     const data: NarrativePhaseData = {
       phase: "light",
-      snippets: capped.map((e) => e.snippet).filter(Boolean),
+      snippets: project?.snippets ?? capped.map((e) => e.snippet).filter(Boolean),
+      ...(project ? { publication: { expectedRevision: null, validateSources: project.validateSources } } : {}),
       sourceEntryKeys: capped.flatMap((entry) => entry.sourceEntryKeys),
       currentDate,
       draftOnly,
       ...(params.includeProjectDailyNotes ? { preserveDiaryOnFallback: true } : {}),
-      ...(themes.length > 0 ? { themes } : {}),
+      ...(!project && themes.length > 0 ? { themes } : {}),
       ...(recentDiaryEntries.length > 0 ? { recentDiaryEntries } : {}),
     };
     return await runDreamNarrative({
@@ -1565,6 +1616,14 @@ async function runRemDreaming(
   });
   const { entries, preview } = prepared;
   if (params.subagent && entries.length > 0) {
+    const today = formatMemoryDreamingDay(nowMs, params.config.timezone);
+    const prior = params.includeProjectDailyNotes
+      ? (await readDreamDiaryState(params)).find(entry => entry.day === today) : undefined;
+    const project = params.includeProjectDailyNotes
+      ? await projectDiaryInputs(params.workspaceDir, today, entries) : undefined;
+    if (prior?.edited || (prior?.sourceDigest && !prior.retryRequired && prior.sourceDigest === project?.sourceDigest)) {
+      return { status: "skipped" };
+    }
     const snippets = preview.candidateTruths.map((t) => t.snippet).filter(Boolean);
     const episodeSnippets = entries.slice(0, 8).map((entry) => entry.snippet).filter(Boolean);
     const themes = preview.reflections.filter(
@@ -1573,13 +1632,13 @@ async function runRemDreaming(
     const data: NarrativePhaseData = {
       phase: "rem",
       sourceEntryKeys: entries.map((entry) => entry.key),
-      // §3: mem-plus publishes one block per day. REM replaces Light's prose,
-      // so give REM concrete episodes as well as recurring patterns to synthesize.
-      snippets: params.includeProjectDailyNotes
-        ? uniqueStrings([...snippets, ...episodeSnippets])
-        : snippets.length > 0 ? snippets : episodeSnippets,
-      ...(params.includeProjectDailyNotes ? { preserveDiaryOnFallback: true } : {}),
-      ...(themes.length > 0 ? { themes } : {}),
+      snippets: project?.snippets ?? (snippets.length > 0 ? snippets : episodeSnippets),
+      ...(project ? {
+        preserveDiaryOnFallback: true,
+        publication: { expectedRevision: prior?.revision ?? null,
+          sourceDigest: project.sourceDigest, validateSources: project.validateSources },
+      } : {}),
+      ...(!project && themes.length > 0 ? { themes } : {}),
     };
     return await runDreamNarrative({
       agentId: params.agentId,
@@ -1665,6 +1724,7 @@ export async function runDreamingSweepPhases(params: {
         logger: params.logger,
         nowMs: sweepNowMs,
         timezone: remConfig.timezone,
+        lookbackDays: dailyIngestionLookbackDays(remConfig.lookbackDays),
       });
     } catch (err) {
       // Catch-up is mem-plus diary maintenance; its failure must not fail upstream dreaming.

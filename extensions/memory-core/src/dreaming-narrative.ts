@@ -7,7 +7,9 @@ import {
   SUBAGENT_RUNTIME_REQUEST_SCOPE_ERROR_CODE,
 } from "openclaw/plugin-sdk/error-runtime";
 import type { PluginRuntime } from "openclaw/plugin-sdk/runtime-store";
-import { appendNarrativeEntry, clampDreamDiaryContextEntry } from "./dreaming-dreams-file.js";
+import {
+  appendNarrativeEntry, clampDreamDiaryContextEntry, readDiaryFileRevision, type DiaryPublication,
+} from "./dreaming-dreams-file.js";
 import { inspectWorkspaceFile, readWorkspaceText } from "./memory-workspace-files.js";
 
 export type DreamingCompletion = Pick<PluginRuntime["subagent"], "complete">;
@@ -29,6 +31,7 @@ export type NarrativePhaseData = {
   preserveDiaryOnFallback?: boolean;
   /** A provisional Light entry may fill an empty day but never replace one. */
   draftOnly?: boolean;
+  publication?: DiaryPublication;
 };
 
 type Logger = {
@@ -92,6 +95,7 @@ export async function appendFallbackNarrativeEntry(params: {
       timezone: params.timezone,
       ...(params.data.diaryDay ? { diaryDay: params.data.diaryDay } : {}),
       retryRequired: true,
+      publication: params.data.publication,
       retrySourceEntryKeys: params.data.sourceEntryKeys,
       ...(params.data.preserveDiaryOnFallback ? { preserveSameDay: true } : {}),
     });
@@ -262,6 +266,7 @@ async function generateAndAppendDreamNarrative(
       timezone: params.timezone,
       ...(params.data.diaryDay ? { diaryDay: params.data.diaryDay } : {}),
       retryRequired: false,
+      publication: params.data.publication,
       // Recheck under the diary writer's lock: another sweep can finish during inference.
       preserveSameDay: params.data.draftOnly,
       sourceEntryKeys: params.data.sourceEntryKeys,
@@ -308,6 +313,13 @@ export async function runDreamNarrative(
   // ownerless empty sweep append a diary entry for material that never existed.
   if (rest.data.snippets.length === 0 && !rest.data.promotions?.length) {
     return { status: "skipped" };
+  }
+  // Capture the whole file per attempt, after earlier days in this sweep were
+  // committed. Protect manual sections as well as the targeted day's revision.
+  if (rest.data.publication) {
+    rest.data = { ...rest.data, publication: {
+      ...rest.data.publication, fileRevision: await readDiaryFileRevision(rest.workspaceDir),
+    } };
   }
   // Model and credential selection requires the workspace's owning agent.
   // Write the local diary fallback instead of skipping the entry without a trace, and

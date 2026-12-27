@@ -1,4 +1,5 @@
 // Memory Core helpers for safe managed DREAMS.md updates.
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { extractErrorCode } from "openclaw/plugin-sdk/error-runtime";
@@ -513,16 +514,33 @@ function replaceDiaryBlockForDay(
   return false;
 }
 
-export async function readDreamDiaryState(params: {
-  workspaceDir: string;
-}): Promise<Array<{ day: string; retryRequired: boolean; retrySourceEntryKeys: string[] }>> {
-  const dreamsPath = await resolveDreamsPath(params.workspaceDir);
-  const existing = await readDreamsFile(dreamsPath, params.workspaceDir);
+// Fingerprints are metadata on their own comment line. normalizeDiaryBlockBody
+// omits comments, including when a prior day is used for continuity.
+const sourceMarker = /^<!-- mem-plus:dream-sources:v1 ([a-f0-9]{64}) ([a-f0-9]{64}) -->$/m;
+function digest(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+export type DiaryPublication = {
+  expectedRevision: string | null;
+  fileRevision?: string;
+  sourceDigest?: string;
+  validateSources: () => Promise<boolean>;
+};
+
+export async function readDiaryFileRevision(workspaceDir: string): Promise<string> {
+  return digest(await readDreamsFile(await resolveDreamsPath(workspaceDir), workspaceDir));
+}
+
+function diaryState(existing: string) {
   return (readDiaryBlocks(existing) ?? []).flatMap((block) => {
     const firstLine = block.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
     const dateLine = /^\*([^*]+)\*$/.exec(firstLine)?.[1] ?? "";
     const day = diaryDayOf(dateLine);
+    const stamp = sourceMarker.exec(block);
     const marker = /<!-- mem-plus:dream-retry day=[^>]* -->/.exec(block)?.[0];
+    const body = block.slice(block.indexOf("\n") + 1).replace(sourceMarker, "").replace(marker ?? "", "").trim();
+    const edited = !!stamp && digest(body) !== stamp[2];
     const keysMatch = marker?.match(/\bkeys=([^\s]+)\s+-->/);
     let retrySourceEntryKeys: string[] = [];
     if (keysMatch?.[1]) {
@@ -537,8 +555,14 @@ export async function readDreamDiaryState(params: {
         // Ignore malformed optional retry metadata and keep the date retryable.
       }
     }
-    return day ? [{ day, retryRequired: !!marker, retrySourceEntryKeys }] : [];
+    return day ? [{ day, retryRequired: !!marker, retrySourceEntryKeys,
+      revision: digest(block), sourceDigest: stamp?.[1], edited }] : [];
   });
+}
+
+export async function readDreamDiaryState(params: { workspaceDir: string }) {
+  const dreamsPath = await resolveDreamsPath(params.workspaceDir);
+  return diaryState(await readDreamsFile(dreamsPath, params.workspaceDir));
 }
 
 export async function appendNarrativeEntry(params: {
@@ -552,12 +576,28 @@ export async function appendNarrativeEntry(params: {
   diaryDay?: string;
   retryRequired?: boolean;
   retrySourceEntryKeys?: readonly string[];
+  publication?: DiaryPublication;
 }): Promise<string | undefined> {
   const diaryDay = params.diaryDay || formatMemoryDreamingDay(params.nowMs, params.timezone);
   const dateStr = formatBackfillDiaryDate(diaryDay);
   return await updateDreamsFile<string | undefined>({
     workspaceDir: params.workspaceDir,
     updater: async (existing, dreamsPath) => {
+      const publication = params.publication;
+      if (publication) {
+        const matches = diaryState(existing).filter(entry => entry.day === diaryDay);
+        if (
+          matches.length > 1 ||
+          (matches[0]?.revision ?? null) !== publication.expectedRevision ||
+          (publication.fileRevision !== undefined && digest(existing) !== publication.fileRevision) ||
+          !(await publication.validateSources())
+        ) {
+          return { content: existing, result: undefined, shouldWrite: false };
+        }
+      }
+      const narrative = publication?.sourceDigest && !params.retryRequired
+        ? `${params.narrative.trim()}\n\n<!-- mem-plus:dream-sources:v1 ${publication.sourceDigest} ${digest(params.narrative.trim())} -->`
+        : params.narrative;
       const sourceKeys = params.sourceEntryKeys ?? [];
       const currentSources =
         sourceKeys.length > 0
@@ -568,7 +608,8 @@ export async function appendNarrativeEntry(params: {
       // staged inputs and prior diary quotes must survive until this commit.
       if (
         sourceKeys.some((key) => !currentSources?.[key]) ||
-        params.recentDiaryEntries?.some((block) => !currentDiary.has(block))
+        params.recentDiaryEntries?.some((block) => !currentDiary.has(block)) ||
+        (publication && await readDreamsFile(dreamsPath, params.workspaceDir) !== existing)
       ) {
         return { content: existing, result: undefined, shouldWrite: false };
       }
@@ -579,7 +620,7 @@ export async function appendNarrativeEntry(params: {
         replaceDiaryBlockForDay(
           dayBlocks,
           dateStr,
-          params.narrative,
+          narrative,
           diaryDay,
           !!params.retryRequired,
           !!params.preserveSameDay,
@@ -603,7 +644,7 @@ export async function appendNarrativeEntry(params: {
       const retryMarker = params.retryRequired
         ? `<!-- mem-plus:dream-retry day=${diaryDay}${keyPayload} -->\n\n`
         : "";
-      dayBlocks.push(`*${dateStr}*\n\n${retryMarker}${params.narrative.trim()}`);
+      dayBlocks.push(`*${dateStr}*\n\n${retryMarker}${narrative.trim()}`);
       return {
         content: replaceDiaryContent(ensured, joinDiaryBlocks(sortDiaryBlocks(dayBlocks))),
         result: dreamsPath,
