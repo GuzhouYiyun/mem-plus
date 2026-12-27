@@ -22,6 +22,8 @@ Node 入口保留 `.mjs`。每个探针的注释说明具体隔离方式与依�
 | 旧摘要来源审计 | `bun qa/probes/probe-legacy-flush-audit.mts` | 精确消息/事件证据、未知与冲突、跨项目撞键、归档身份、围栏排除及只读验证；不执行补登记 |
 | 旧摘要迁移与读取围栏 | `bun qa/probes/probe-legacy-flush-migration.mts` | 隔离迁移、恢复、受管副本准入、遗忘、缓存注入及异步检索发布；不迁移真实记忆 |
 | 记忆检索 | `bun qa/probes/probe-memory-retrieval.mts` | 写入、召回通道、同一行多块的身份与关键词回退、显式历史排序与自动召回边界、公开工具、来源行号、长段落与中文项目范围、标题改名时的独立连接并发发布，以及 reconcile、auto-embed、repair、召回预热退出等待 |
+| 日期过滤与排序 | `bun qa/probes/probe-retrieval-dates.mts` | 公开 `memory_search` 三种模式的单侧与双侧日期边界、无日期文件、跨月和带后缀日记；固定时钟对照时间衰减，核对问句补查的日期和项目范围 |
+| 向量队列重载 | `bun qa/probes/probe-embed-reload.mts` | 两个工作区共用临时索引，分别重载和唤醒；用相同的模拟向量检验项目隔离，再按命中行号用 `memory_get` 核对最新分块原文 |
 | 自动向量预算 | `bun qa/probes/probe-embedding-budget.mts` | 可追加隔离安装目录；单批停止、冷服务保留有限路径且不轮询、查询成功与探测竞态、耗时预算、前台让路、跨项目准入及批次冷却 |
 | 向量请求调度 | `bun qa/probes/probe-embedding-service.mts` | 真实 HTTP 双跳取消、请求总超时、响应中断、端口发现总预算、查询优先、队列容量、冷服务准入、逐分块并发及迟到写入围栏；不启动真实推理引擎 |
 | 推理服务生命周期 | `bun qa/probes/probe-service-lifecycle.mts` | 停止与卸载会取消并排空活动查询/探活；外部服务保留；临时停止后客户端可复用；不启动真实推理引擎 |
@@ -94,6 +96,8 @@ node qa/probes/probe-recall-push.mjs
 ## 检索质量评估
 
 `bun qa/probes/probe-contextual-recall.mts [隔离包目录]` 通过真实 prompt/context 钩子和测试替身比较全文检索候选，不改变正式推送。原有 20 例后再跑三个隔离项目：`development` 的 16 例用于调整规则，`transfer` 的 8 例在规则冻结后单独计分。对照本条消息、最近标识、按意图筛选、同时检查用户原话与轮次状态。`correct` 统计注入正确来源，`wrong` 统计正例注入错误来源，`falsePush` 统计负例收到注入。跨项目、已移除来源回流会直接报错。留出成绩只报告，不能用脚本退出码判断是否适合上线。样本和轮次均为合成数据，没有评估模型最终回答。
+
+`bun qa/probes/probe-task-evidence.mts` 分别测试无标识短句和明确点名的请求，比较最近标识、当前标识、双方共享标识和明确点名加执行状态检查。会话历史由替身提供。关注输出中的 `falsePush`：即使执行成功、标识相同，也可能仍处于计划阶段。脚本只断言检索范围与注入链路，候选规则的错误会保留在报告中。
 
 以下评估命令加 `--text-only` 时不请求服务、不读写向量缓存，仍需提供独立 `--cache` 路径作冲突检查。
 

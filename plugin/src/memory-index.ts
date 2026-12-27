@@ -528,8 +528,9 @@ export function legacyFlushBlockedIndexPaths(db: DatabaseSync): Set<string> {
  *   undated content is worse than no filter: the result looks filtered and is not.
  *
  *   The gate moved but did not go away: `dayOf` returns null for an undated name and the
- *   sources row stores `''`, which sorts below every ISO date, so `ms.day >= ?` rejects
- *   it exactly the way the GLOB used to. And because the filter and the per-hit `day`
+ *   sources row stores `''`, which sorts below every ISO date. A lower bound rejects
+ *   it naturally; an upper bound must explicitly exclude it when used alone.
+ *   Because the filter and the per-hit `day`
  *   label now read the same one function, the old hazard of a SQL twin drifting from the
  *   TypeScript twin is gone by construction -- there is no second twin left to drift.
  *
@@ -652,7 +653,7 @@ function filtersSql(
   }
   if (filters.until) {
     parts.push(
-      `EXISTS (SELECT 1 FROM memory_index_sources ms WHERE ms.path = ${prefix}.path AND ms.source = ${prefix}.source AND ms.day <= ?)`,
+      `EXISTS (SELECT 1 FROM memory_index_sources ms WHERE ms.path = ${prefix}.path AND ms.source = ${prefix}.source AND ms.day <> '' AND ms.day <= ?)`,
     );
     params.push(filters.until);
   }

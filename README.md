@@ -186,7 +186,7 @@ npm install
 | `corpus` | `memory`（默认）、`wiki`、`all`。搜索所有项目与搜索所有语料是两个独立选项 |
 | `kind` | `entry` 提炼条目、`turn` 会话、`memory` 长期记忆、`wiki` 文档；省略则不限制 |
 | `type`、`tag`、`project` | 捕获类型、精确标签、项目目录标识（例如 `my-app--4f2a1c`） |
-| `since`、`until` | 含首尾的日期区间，格式 `YYYY-MM-DD` |
+| `since`、`until` | 起止日期均包含当天，格式 `YYYY-MM-DD`。可只填一端；设置任一日期后会排除无日期来源 |
 | `maxResults`、`minScore` | 默认返回 8 条，最多 25 条；可指定最低分数 |
 | `explain` | `true` 时附加评分和实际排序设置 |
 
