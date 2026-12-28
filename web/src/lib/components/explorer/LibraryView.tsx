@@ -6,7 +6,10 @@ import { formatDate } from "$lib/format";
 import { ROUTES } from "$lib/router";
 
 type Library = { current: string; projects: string[]; workspace: string };
-type Capture = { current: string; waiting: number; retrying: number; exhausted: number };
+type Capture = {
+  current: string; waiting: number; retrying: number; exhausted: number;
+  historyBackoff?: number; pausedDeleted?: number; pausedMissing?: number;
+};
 type RecordHit = { id: string; path: string; hash: string; start: number; end: number; preview: string; mtime: number };
 type Page = { items: RecordHit[]; offset: number; limit: number; more: boolean; unavailable: number };
 type Source = { text: string; truncated: boolean };
@@ -14,6 +17,27 @@ const post = (body: object) => ({ method: "POST", headers: { "content-type": "ap
 function projectName(slug: string, projects: string[]) {
   const name = slug.slice(0, -8);
   return projects.some(other => other !== slug && other.slice(0, -8) === name) ? `${name} · ${slug.slice(-6)}` : name;
+}
+
+function CaptureSummary({ capture }: { capture: Capture }) {
+  const { waiting, retrying, exhausted, historyBackoff = 0, pausedDeleted = 0, pausedMissing = 0 } = capture;
+  const counts = [
+    waiting > 0 && `等待处理 ${waiting} 条`,
+    retrying > 0 && `提炼待重试 ${retrying} 条`,
+    historyBackoff > 0 && `稍后自动重读会话 ${historyBackoff} 条`,
+    pausedDeleted > 0 && `会话已删除，暂停 ${pausedDeleted} 条`,
+    pausedMissing > 0 && `连续找不到原消息或会话，暂停 ${pausedMissing} 条`,
+    exhausted > 0 && `提炼重试已用尽 ${exhausted} 条`,
+  ].filter(Boolean);
+  if (!counts.length) return null;
+  return <div className="capture-summary">
+    <h2 className="font-semibold">本项目提炼进度</h2>
+    <span>{counts.join(" · ")}</span>
+    {pausedDeleted + pausedMissing > 0 ? <p className="basis-full">
+      暂停后不再主动读取会话。待处理记录过期前，若完整快照能匹配到原对话轮次，系统可继续提炼。
+    </p> : null}
+    {exhausted > 0 ? <p>重试次数用尽的记录不会自动重试。<a href={ROUTES.config}>检查记忆生成模型</a></p> : null}
+  </div>;
 }
 
 function LibraryEntry({ hit, project }: { hit: RecordHit; project: string }) {
@@ -126,12 +150,10 @@ export function LibraryView() {
       </form></search>
     </div>
     <div className="reader-body library-body" ref={reader} aria-busy={!page && !error}>
-      {current && (queueError || capture?.current === scope && (capture.exhausted + capture.retrying + capture.waiting > 0)) ?
-        <div className="capture-summary">{queueError || (capture && <>
-          <strong>本项目提炼进度</strong>
-          <span>等待处理 {capture.waiting} 条 · 待重试 {capture.retrying} 条 · 重试已用尽 {capture.exhausted} 条</span>
-          {capture.exhausted > 0 ? <a href={ROUTES.config}>检查记忆生成模型</a> : null}
-        </>)}</div> : null}
+      <div role="status">
+        {current && (queueError ? <p className="capture-summary">{queueError}</p> :
+          capture && capture.current === scope ? <CaptureSummary capture={capture} /> : null)}
+      </div>
       {error ? <p role="alert" className="text-destructive">{error}</p> : !page ? <p>正在读取记忆…</p> : <>
         <div className="results-heading">
           <h2>{query ? `“${query}” 的搜索结果` : global ? "已整理的长期记忆" : day ? `${day} 的记忆` : "最近记录"}</h2>

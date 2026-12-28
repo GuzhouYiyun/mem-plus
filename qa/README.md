@@ -21,7 +21,7 @@ Node 入口保留 `.mjs`。每个探针的注释说明具体隔离方式与依�
 | 大快照索引 | `bun qa/probes/probe-index-stall.mts` | worker 线程不阻塞宿主、并发读写和失败回滚；相同快照跳过发布、尾部追加统计触发 FTS 的行操作、等长修改刷新 FTS 与后续补扫 |
 | 索引启动锁 | `bun qa/probes/probe-index-open-lock.mts [隔离包目录]` | 三个连接异步等待同线程写锁释放、全文检索、超时、非数据库错误与完整性；插件入口的 `contention` 场景另验重试后注册检索工具 |
 | 记忆生成与推理强度 | `bun qa/probes/probe-hosted-variant.mts` | 目录别名、档位设置、JSONC 保存与重置、受控宿主生成，可追加隔离安装副本目录 |
-| 记忆库与设置重启 | `bun qa/probes/probe-web-library.mts` | 真实 HTTP、临时 SQLite 索引与文件，覆盖项目范围、日期与中文关键词、来源核对、队列统计、保存与重启状态。重启使用替身，可追加隔离安装副本目录 |
+| 记忆库与设置重启 | `bun qa/probes/probe-web-library.mts` | 真实 HTTP、临时 SQLite 索引与文件，覆盖项目范围、日期与中文关键词、来源核对、提炼队列互斥计数、延后重读、删除与缺源暂停、精确恢复、保存与重启状态。提炼结果与重启使用替身，可追加隔离安装副本目录 |
 | 压缩前保存 | `bun qa/probes/probe-memory-flush.mts` | 12 项：真实会话身份、会话与压缩周期去重、并发、共享副本遗忘、索引清理及墓碑防回流 |
 | 旧摘要来源审计 | `bun qa/probes/probe-legacy-flush-audit.mts` | 精确消息/事件证据、未知与冲突、跨项目撞键、归档身份、围栏排除及只读验证；不执行补登记 |
 | 旧摘要迁移与读取围栏 | `bun qa/probes/probe-legacy-flush-migration.mts` | 隔离迁移、恢复、受管副本准入、遗忘、缓存注入及异步检索发布；不迁移真实记忆 |

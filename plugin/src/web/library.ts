@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { lstatSync } from "node:fs";
 import { CAPTURE_DEFAULT_MAX_RETRIES, listPendingCapturePrompts } from "../../../extensions/memory-core/src/capture/index.js";
+import { historyPaused } from "../../../extensions/memory-core/src/capture/pipeline.js";
 import { assertArchivePath } from "../memory-archive.js";
 import { legacyFlushBlockedIndexPaths, search } from "../memory-index.js";
 import { readMemorySourceFile } from "../memory-source.js";
@@ -47,9 +48,19 @@ export async function handleLibrary(request: Request, deps: { db: DatabaseSync |
     }
     if (route === "/api/library/capture" && request.method === "GET") {
       const pending = await listPendingCapturePrompts({ workspaceDir: deps.workspaceDir, maxRetries: Number.MAX_SAFE_INTEGER });
-      const exhausted = pending.filter(record => record.captureAttempts >= CAPTURE_DEFAULT_MAX_RETRIES).length;
-      const retrying = pending.filter(record => record.captureAttempts > 0).length - exhausted;
-      return respond({ waiting: pending.length - exhausted - retrying, retrying, exhausted, current });
+      const now = Date.now();
+      const counts = { waiting: 0, retrying: 0, exhausted: 0, historyBackoff: 0, pausedDeleted: 0, pausedMissing: 0 };
+      // A source pause can outlast its retry deadline and coexist with earlier model failures.
+      for (const { captureAttempts, historyRetry } of pending) {
+        if (captureAttempts >= CAPTURE_DEFAULT_MAX_RETRIES) counts.exhausted++;
+        else if (historyPaused(historyRetry)) {
+          if (historyRetry?.sessionDeleted) counts.pausedDeleted++;
+          else counts.pausedMissing++;
+        } else if (historyRetry && historyRetry.after > now) counts.historyBackoff++;
+        else if (captureAttempts > 0) counts.retrying++;
+        else counts.waiting++;
+      }
+      return respond({ current, ...counts });
     }
     if (request.method !== "POST" || !["/api/library/search", "/api/library/source"].includes(route)) return respond("请求方式不支持。", 405);
     const body = await request.json().catch(() => null) as Record<string, unknown> | null;

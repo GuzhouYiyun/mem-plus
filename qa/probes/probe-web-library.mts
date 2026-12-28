@@ -1,5 +1,5 @@
 // bun qa/probes/probe-web-library.mts [isolated-package]
-// Use the shipped index, on-disk sources and HTTP server. Only the host restart is simulated.
+// Real index, on-disk sources, capture pipeline and HTTP server; simulated host, extraction and restart.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -27,6 +27,8 @@ delete process.env.OPENCODE_CONFIG_DIR;
   const { configureMemoryCoreDreamingState } = await load("extensions/memory-core/src/dreaming-state.ts");
   const { createStorageOpenKeyedStore } = await load("plugin/src/kv.ts");
   const { recordCapturePrompt, recordCaptureAttempt } = await load("extensions/memory-core/src/capture/landing.ts");
+  const { performCapture, pauseDeletedCaptureSession } = await load("extensions/memory-core/src/capture/pipeline.ts");
+  const { createCaptureDependencies, snapshotTurnReader } = await load("plugin/src/capture-deps.ts");
   const { getOrCreateAuthToken, AUTH_HEADER } = await load("plugin/src/web/auth-token.ts");
   const home = memoryHomeDir();
   assert.ok(home.startsWith(root + path.sep));
@@ -77,8 +79,63 @@ delete process.env.OPENCODE_CONFIG_DIR;
   try {
     const catalog = await data("library");
     assert.deepEqual(catalog.projects, [current, other]);
-    const queue = await data("library/capture");
-    assert.deepEqual(queue, { current, waiting: 1, retrying: 1, exhausted: 1 });
+    // Check the entire envelope: no prompt, session/message IDs, provider errors or other workspace details.
+    const baseline = { current, waiting: 0, retrying: 0, exhausted: 1, historyBackoff: 0, pausedDeleted: 0, pausedMissing: 0 };
+    const checkQueue = async (counts: Partial<typeof baseline>) => {
+      const response = await call("library/capture");
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { success: true, data: { ...baseline, ...counts } });
+    };
+    assert.equal((await call("library/capture", undefined, "GET", { [AUTH_HEADER]: "" })).status, 401);
+    await checkQueue({ waiting: 1, retrying: 1 });
+    assert.equal(await pauseDeletedCaptureSession(root, "other"), 1);
+    await checkQueue({ waiting: 1, retrying: 1 });
+    assert.equal(await pauseDeletedCaptureSession(workspaceDir, "fixture"), 2);
+    await checkQueue({ pausedDeleted: 2 });
+
+    const host = { location: { directory: workspaceDir }, session: { context: async () => [] } };
+    const deps = createCaptureDependencies(host, async () => JSON.stringify({ type: "skip", summary: "", tags: [] }),
+      async (sessionID: string) => {
+        if (sessionID === "missing-session") throw { _tag: "SessionNotFoundError", sessionID, message: "PRIVATE_ERROR" };
+        return { data: [] };
+      });
+    const restore = (sessionId: string, messageId: string, directory = workspaceDir) => {
+      const restoredTurn = snapshotTurnReader(directory, sessionId, [
+        { type: "user", id: messageId, text: "PRIVATE_QUESTION" },
+        { type: "assistant", id: "answer", content: [{ type: "text", text: "PRIVATE_REPLY" }] },
+        { type: "idle", id: "terminal", outcome: "succeeded" },
+      ], new Set([messageId]));
+      return performCapture({ sessionId, deps: { ...deps, restoredTurn } });
+    };
+    assert.deepEqual(await restore("fixture", "first", root), []);
+    assert.deepEqual(await restore("fixture", "wrong-message"), []);
+    await checkQueue({ pausedDeleted: 2 });
+    assert.equal((await restore("fixture", "first"))[0]?.kind, "skipped");
+    await checkQueue({ pausedDeleted: 1 });
+    assert.equal((await restore("fixture", "1"))[0]?.kind, "skipped");
+    await checkQueue({});
+
+    for (const sessionId of ["missing-message", "missing-session"]) {
+      const row = await recordCapturePrompt({ workspaceDir, sessionId, messageId: "anchor", content: "PRIVATE_QUESTION" });
+      await recordCaptureAttempt(row);
+      const sweep = (nowMs: number) => performCapture({ sessionId, nowMs, deps });
+      const now = Date.now() + (sessionId === "missing-session" ? 60_000 : 0);
+      // First missing message is immediately eligible; a missing session already backs off.
+      assert.equal((await sweep(now))[0]?.kind, "failed");
+      await checkQueue(sessionId === "missing-message" ? { retrying: 1 } : { historyBackoff: 1 });
+      assert.equal((await sweep(now + 60_000))[0]?.kind, "failed");
+      await checkQueue({ historyBackoff: 1 });
+      assert.equal((await sweep(now + 360_000))[0]?.kind, "failed");
+      await checkQueue({ pausedMissing: 1 });
+      assert.deepEqual(await sweep(now + 86_400_000), []);
+      if (sessionId === "missing-session") {
+        assert.equal(await pauseDeletedCaptureSession(workspaceDir, sessionId), 1);
+        await checkQueue({ pausedDeleted: 1 });
+      }
+      assert.equal((await restore(sessionId, "anchor"))[0]?.kind, "skipped");
+      await checkQueue({});
+    }
+    console.log("PASS capture queue: exclusive counts, source backoff, deletion and missing-source pauses, exact recovery, scope and privacy");
     const first = await data("library/search", {project:current});
     const last = await data("library/search", {project:current,offset:first.limit});
     assert.equal(first.more,true); assert.equal(last.more,false);

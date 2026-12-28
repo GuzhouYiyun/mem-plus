@@ -66,7 +66,7 @@ export function pauseDeletedCaptureSession(workspaceDir: string, sessionId: stri
 // exact turn during the normal pending-record retention period.
 const MISSING_SOURCE_LIMIT = 3;
 
-function historyPaused(retry: CapturePromptRecord["historyRetry"]): boolean {
+export function historyPaused(retry: CapturePromptRecord["historyRetry"]): boolean {
   return retry?.sessionDeleted === true || (retry?.missing?.consecutive ?? 0) >= MISSING_SOURCE_LIMIT;
 }
 
