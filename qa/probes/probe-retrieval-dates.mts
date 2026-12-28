@@ -10,11 +10,13 @@ import { indexDocument, openIndexAt, storeVector } from "../../plugin/src/memory
 import { buildMemoryTools, type MemoryTool, type RetrievalDeps } from "../../plugin/src/memory-tools.js";
 import type { PluginContext } from "../../plugin/src/opencode.js";
 import { memoryHomeDir, projectSlug } from "../../plugin/src/paths.js";
+import { parseQueryTimeWindow } from "../../plugin/src/time-window.js";
 
 const scratch = process.platform === "win32" ? path.join(tmpdir(), "opencode") : tmpdir();
 await mkdir(scratch, { recursive: true });
 const root = await mkdtemp(path.join(scratch, "retrieval-dates-"));
 const previous = process.env.XDG_CONFIG_HOME;
+const previousTZ = process.env.TZ;
 const clock = Date.now;
 const now = Date.UTC(2026, 2, 2); // exactly 30 days after January 31 UTC
 const failures: string[] = [];
@@ -33,6 +35,7 @@ type Window = { since?: string; until?: string };
 let connection: ReturnType<typeof openIndexAt> | undefined;
 try {
   process.env.XDG_CONFIG_HOME = path.join(root, "config");
+  process.env.TZ = "UTC";
   const home = memoryHomeDir();
   assert.ok(home.startsWith(root + path.sep));
   const workspace = path.join(root, "project");
@@ -142,11 +145,59 @@ try {
   await check("quote: later answer at upper bound", () => quoted({ since: day, until: "2026-04-02" }, right));
   await put(here + day + ".md", answer);
   await check("quote: same-day local evidence second", () => quoted({ since: day, until: day }, here + day + ".md"));
+
+  const quartz = "datequartzday";
+  const feb26 = "2026-02-26", feb27 = "2026-02-27", feb28 = "2026-02-28", mar1 = "2026-03-01", mar2 = "2026-03-02";
+  const datedQuartz = (d: string) => `${here}${d}-day-phrase.md`;
+  for (const d of [feb27, feb28, mar1, mar2]) await put(datedQuartz(d), `${quartz} record\n`);
+  Date.now = () => now;
+  await check("day phrase: remove the entire English phrase, keep neighboring punctuation", async () => {
+    assert.deepEqual(parseQueryTimeWindow(`${quartz}, the DAY BEFORE Yesterday?`), {
+      since: feb28, until: feb28, phrase: "the DAY BEFORE Yesterday", residual: `${quartz}, ?`,
+    });
+  });
+  const phrases = [
+    ["day before yesterday", feb28], ["(Day Before YESTERDAY)?", feb28], ["前天？", feb28],
+    ["Yesterday,", mar1], ["昨天？", mar1],
+  ] as const;
+  for (const mode of ["text", "vector", "hybrid"]) {
+    for (const [phrase, expected] of phrases) await check(`${mode}: infer ${phrase}`, async () => {
+      assert.deepEqual((await run(`${quartz} ${phrase}`, {}, mode)).map(h => h.path), [datedQuartz(expected)]);
+    });
+  }
+
+  for (const [name, window, expected] of [
+    ["closed window", { since: mar1, until: mar1 }, [mar1]],
+    ["lower bound", { since: mar1 }, [mar1, mar2]],
+    ["upper bound", { until: feb27 }, [feb27]],
+  ] as [string, Window, string[]][]) await check(`explicit ${name} overrides English day phrase`, async () => {
+    const hits = await run(`${quartz} day before yesterday`, window);
+    assert.deepEqual(hits.map(h => h.path).sort(), expected.map(datedQuartz));
+  });
+
+  await check("day phrase: host-local midnight crosses month independently of UTC", async () => {
+    await put(datedQuartz(feb26), `${quartz} record\n`);
+    process.env.TZ = "Asia/Shanghai";
+    try {
+      const beforeMidnight = Date.UTC(2026, 1, 28, 15, 59);
+      assert.equal(new Date(beforeMidnight).getTimezoneOffset(), -480);
+      Date.now = () => beforeMidnight;
+      assert.deepEqual((await run(`${quartz} Day Before Yesterday.`, {})).map(h => h.path), [datedQuartz(feb26)]);
+      Date.now = () => beforeMidnight + 60_000;
+      assert.deepEqual((await run(`${quartz} Day Before Yesterday.`, {})).map(h => h.path), [datedQuartz(feb27)]);
+      assert.deepEqual((await run(`${quartz} Yesterday.`, {})).map(h => h.path), [datedQuartz(feb28)]);
+    } finally {
+      Date.now = clock;
+      process.env.TZ = "UTC";
+    }
+  });
 } finally {
   Date.now = clock;
   connection?.close();
   if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
   else process.env.XDG_CONFIG_HOME = previous;
+  if (previousTZ === undefined) delete process.env.TZ;
+  else process.env.TZ = previousTZ;
   await rm(root, { recursive: true, force: true, maxRetries: 3 });
 }
 assert.deepEqual(failures, [], "retrieval date regressions");

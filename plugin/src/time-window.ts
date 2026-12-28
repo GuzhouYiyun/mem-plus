@@ -103,12 +103,13 @@ const RULES: readonly Rule[] = [
   // Named days.
   { pattern: /今天|today/u, window: (n) => ({ since: fmt(day(n)), until: fmt(day(n)) }) },
   {
-    pattern: /昨天|yesterday/u,
-    window: (n) => ({ since: fmt(day(n, 1)), until: fmt(day(n, 1)) }),
+    // Match the full phrase before its suffix can select yesterday's window.
+    pattern: /前天|\b(?:the )?day before yesterday\b/iu,
+    window: (n) => ({ since: fmt(day(n, 2)), until: fmt(day(n, 2)) }),
   },
   {
-    pattern: /前天|day before yesterday/u,
-    window: (n) => ({ since: fmt(day(n, 2)), until: fmt(day(n, 2)) }),
+    pattern: /昨天|\byesterday\b/iu,
+    window: (n) => ({ since: fmt(day(n, 1)), until: fmt(day(n, 1)) }),
   },
   // Weeks: Monday-prefixed, inclusive of the weekend.
   {
