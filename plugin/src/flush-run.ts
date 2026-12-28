@@ -77,6 +77,7 @@ import { withMemoryFileLock } from "./memory-file-lock.js";
 import { dailyMemoryFile, memoryHomeDir } from "./paths.js";
 import { withWriteProvenance } from "./write-provenance.js";
 import { isMemorySessionForgotten } from "../../extensions/memory-core/src/memory-forget-guards.js";
+import { readFragmentGuard, validSourceId } from "../../extensions/memory-core/src/memory-fragment-guard.js";
 import { withMemoryWorkspaceLock } from "../../extensions/memory-core/src/memory-workspace-lock.js";
 
 /** Which layer opened the gate. Each has a session-scoped key per day and cycle. */
@@ -89,6 +90,10 @@ export type FlushResult = {
   readonly path?: string;
   readonly detail?: string;
 };
+
+export function readForgottenMessageIds(sessionID: string) {
+  return readFragmentGuard(memoryHomeDir(), sessionID);
+}
 
 /**
  * A flush key that is stable across runs and unique per session+trigger+day+cycle.
@@ -154,6 +159,32 @@ export async function runFlush(params: {
     compactionID: params.compactionID,
   });
 
+  let replyIds: readonly string[] = [];
+  const checkSources = async (): Promise<FlushResult | null> => {
+    let forgotten: ReadonlySet<string>;
+    try {
+      if (isMemorySessionForgotten(params.sessionID)) {
+        return { trigger: params.trigger, kind: "failed", detail: "Cannot flush a forgotten session" };
+      }
+      forgotten = await readForgottenMessageIds(params.sessionID);
+    } catch {
+      const detail = "Cannot verify forgotten message identities";
+      params.log(`flush ${params.trigger}: cannot read forget fence -- ${detail}`);
+      return { trigger: params.trigger, kind: "failed", detail };
+    }
+    if (replyIds.some(id => forgotten.has(id))) {
+      return { trigger: params.trigger, kind: "skipped", detail: "forgotten source" };
+    }
+    return null;
+  };
+  try {
+    await params.deps.importFragmentGuards?.([{ sessionId: params.sessionID }]);
+  } catch {
+    return { trigger: params.trigger, kind: "failed", detail: "Cannot verify snapshot redactions" };
+  }
+  const initialFence = await checkSources();
+  if (initialFence) return initialFence;
+
   // The record is the pipeline's own currency: `writeEntry`, `hasEntry` and
   // `extractCaptureSummary` read `record.workspaceDir` and `record.id`, and there
   // is no landed prompt to supply one. A synthetic record keeps that contract
@@ -206,6 +237,16 @@ export async function runFlush(params: {
   if (!turn || (turn.textResponses.length === 0 && turn.toolCalls.length === 0)) {
     return { trigger: params.trigger, kind: "skipped", detail: "no recent turn" };
   }
+  // Every extracted fragment must name a host message that can be matched
+  // against the forgotten-fragment guard. Missing or malformed identities are
+  // unverifiable, so a loader cannot smuggle unguarded text into the model.
+  if (!turn.replyIds?.length || turn.replyIds.some(id => !validSourceId(id))) {
+    params.log(`flush ${params.trigger}: skipped (unverified source identity)`);
+    return { trigger: params.trigger, kind: "skipped", detail: "unverified source identity" };
+  }
+  replyIds = [...new Set(turn.replyIds)];
+  const loadedFence = await checkSources();
+  if (loadedFence) return loadedFence;
 
   // Upstream prepares the target before the turn runs (see the header note), and the
   // file it prepares is the one the writer appends to: `dailyMemoryFile`, the same
@@ -243,6 +284,8 @@ export async function runFlush(params: {
   const latestMemory = params.deps.loadLatestMemory
     ? await params.deps.loadLatestMemory(record).catch(() => null)
     : null;
+  const extractionFence = await checkSources();
+  if (extractionFence) return extractionFence;
 
   const context = buildCaptureMarkdownContext({
     userPrompt: record.content,
@@ -290,48 +333,61 @@ export async function runFlush(params: {
     projectKey: record.projectKey,
   });
 
-  let writtenPath: string;
+  let writtenPath: string | undefined;
+  let fenced: FlushResult | null = null;
   try {
-    if (params.deps.writeEntry) {
-      writtenPath = await params.deps.writeEntry({
-        record,
-        day: target.day,
-        relativePath: target.relativePath,
-        rendered,
-        entryKey,
-      });
-    } else {
-      // Same provenance the capture path records: the flush is another agent
-      // append to the same file, and a human edit in between must downgrade it
-      // exactly as it would downgrade a capture.
-      //
-      // This branch is the ported no-host-writer shape: it keeps upstream's
-      // workspace-relative path, which is correct only where the workspace *is* the
-      // memory home. The plugin always supplies `writeEntry`, so nothing reaches it
-      // here -- and it is deliberately not the path the guard prepared above.
-      //
-      // The lock is here for the same reason it is in `writeEntry` (`#131604`):
-      // this is the same read-modify-append on the same daily file, so an
-      // unlocked fallback would be the one door left open. The two branches
-      // are kept identical on purpose -- a fallback that is less safe than the
-      // path it stands in for is not a fallback.
-      await withMemoryWorkspaceLock(params.deps.workspaceDir, async () => {
-        if (isMemorySessionForgotten(record.sessionId)) throw new Error("Cannot flush a forgotten session");
-        await withWriteProvenance({
-          memoryHome: params.deps.workspaceDir,
-          absolutePath: target.absolutePath,
-          sessionId: record.sessionId,
-          append: async () => {
-            await withMemoryFileLock(target.absolutePath, async () => {
-              await appendCaptureEntry({ absolutePath: target.absolutePath, rendered, entryKey });
-            });
-          },
+    await withMemoryWorkspaceLock(home, async () => {
+      // Recheck under the publication lock: a forget that landed during the
+      // extraction must fence the already-rendered summary before it is written.
+      fenced = await checkSources();
+      if (fenced) return;
+      if (params.deps.writeEntry) {
+        writtenPath = await params.deps.writeEntry({
+          record,
+          day: target.day,
+          relativePath: target.relativePath,
+          rendered,
+          entryKey,
         });
-      });
-      writtenPath = target.absolutePath;
-    }
+      } else {
+        // Same provenance the capture path records: the flush is another agent
+        // append to the same file, and a human edit in between must downgrade it
+        // exactly as it would downgrade a capture.
+        //
+        // This branch is the ported no-host-writer shape: it keeps upstream's
+        // workspace-relative path, which is correct only where the workspace *is* the
+        // memory home. The plugin always supplies `writeEntry`, so nothing reaches it
+        // here -- and it is deliberately not the path the guard prepared above.
+        //
+        // The lock is here for the same reason it is in `writeEntry` (`#131604`):
+        // this is the same read-modify-append on the same daily file, so an
+        // unlocked fallback would be the one door left open. The two branches
+        // are kept identical on purpose -- a fallback that is less safe than the
+        // path it stands in for is not a fallback.
+        await withMemoryWorkspaceLock(params.deps.workspaceDir, async () => {
+          if (isMemorySessionForgotten(record.sessionId)) throw new Error("Cannot flush a forgotten session");
+          await withWriteProvenance({
+            memoryHome: params.deps.workspaceDir,
+            absolutePath: target.absolutePath,
+            sessionId: record.sessionId,
+            append: async () => {
+              await withMemoryFileLock(target.absolutePath, async () => {
+                await appendCaptureEntry({ absolutePath: target.absolutePath, rendered, entryKey });
+              });
+            },
+          });
+        });
+        writtenPath = target.absolutePath;
+      }
+    });
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
+    params.log(`flush ${params.trigger}: append failed -- ${detail}`);
+    return { trigger: params.trigger, kind: "failed", detail };
+  }
+  if (fenced) return fenced;
+  if (!writtenPath) {
+    const detail = "flush writer returned no path";
     params.log(`flush ${params.trigger}: append failed -- ${detail}`);
     return { trigger: params.trigger, kind: "failed", detail };
   }

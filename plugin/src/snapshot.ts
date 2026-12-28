@@ -35,6 +35,7 @@ import { excludeRecalledMemoryTurns, isRecalledMemoryTurn } from "./recall-taint
 import { hashText } from "../../packages/memory-host-sdk/src/host/hash.js";
 import { fileVersion } from "./index-publication.js";
 import { snapshotDestination } from "./snapshot-paths.js";
+import { FRAGMENT_MARKER, snapshotFragmentGuard } from "./fragment-guard.js";
 import {
   asSessionMessage,
   type PluginContext,
@@ -124,6 +125,7 @@ function safeJson(value: unknown): string {
 
 /** Render one session into the markdown that lands in `memory/<day>-<slug>.md`. */
 export function renderSessionSnapshot(params: {
+  guard?: Awaited<ReturnType<typeof snapshotFragmentGuard>>;
   session: SessionInfoView;
   messages: readonly unknown[];
   workspaceDir: string;
@@ -133,7 +135,7 @@ export function renderSessionSnapshot(params: {
   const lines: string[] = [
     sessionSnapshotMarker(sessionID),
     "",
-    `# ${session.title?.trim() || "Untitled session"}`,
+    `# ${params.guard?.titleForgotten ? FRAGMENT_MARKER : session.title?.trim() || "Untitled session"}`,
     "",
     `- session: \`${sessionID}\``,
     `- project: \`${workspaceDir}\``,
@@ -144,7 +146,21 @@ export function renderSessionSnapshot(params: {
     "",
   ];
 
-  let turns = 0;
+  for (const { heading, id, body } of snapshotBodies(messages)) {
+    if (params.guard?.forgotten.size && (!id || !/^[A-Za-z0-9_-]{1,160}$/u.test(id))) {
+      throw new Error("AMBIGUOUS_FRAGMENT_SOURCE");
+    }
+    lines.push(heading);
+    if (typeof id === "string" && /^[A-Za-z0-9_-]{1,160}$/u.test(id)) lines.push(`<!-- mem-plus-message:${id} -->`);
+    const visible = id && params.guard ? params.guard.redact(id, body) : body;
+    for (const line of visible) lines.push(line);
+  }
+  lines.push("---", "");
+  return `${lines.join("\n")}\n`;
+}
+
+// Legacy redactions must be checked against exactly the bodies we will publish.
+function* snapshotBodies(messages: readonly unknown[]) {
   // Upstream's `insideRecalledMemoryTurn`, applied here because this is the seam where a
   // transcript becomes durable text: `session-files.ts:781` recomputes the flag on every
   // user message and `:788-794` drops every message while it holds. Keyed by that user
@@ -160,21 +176,17 @@ export function renderSessionSnapshot(params: {
   })) {
     const message: SessionMessageView = asSessionMessage(raw);
     const created = iso(message.time?.created);
-    // Chain §2/§8: preserve the real host ID for source inspection. Older snapshots
-    // without this marker can only be matched by an unambiguous timestamp + role.
-    const messageMarker = typeof message.id === "string" && /^[A-Za-z0-9_-]{1,160}$/u.test(message.id)
-      ? [`<!-- mem-plus-message:${message.id} -->`] : [];
     if (message.type === "user") {
       const text = (message.text ?? "").trim();
       if (text.length === 0) continue;
-      turns += 1;
-      lines.push(`## ${created} · user`, ...messageMarker, "", block(text), "");
+      const body = ["", block(text), ""];
       const files = message.files ?? [];
       if (files.length > 0) {
-        lines.push(`<details><summary>${files.length} attachment(s)</summary>`, "");
-        for (const file of files) lines.push("- `" + safeJson(file) + "`");
-        lines.push("", "</details>", "");
+        body.push(`<details><summary>${files.length} attachment(s)</summary>`, "");
+        for (const file of files) body.push("- `" + safeJson(file) + "`");
+        body.push("", "</details>", "");
       }
+      yield { heading: `## ${created} · user`, id: message.id, body };
       continue;
     }
     if (message.type !== "assistant") continue;
@@ -187,13 +199,11 @@ export function renderSessionSnapshot(params: {
     const tools = parts.filter((part) => part?.type === "tool");
     if (prose.length === 0 && tools.length === 0) continue;
 
-    lines.push(`## ${created} · assistant`, ...messageMarker, "");
-    if (prose.length > 0) lines.push(block(prose.join("\n\n")), "");
-    for (const tool of tools) lines.push(...renderToolPart(tool, ""));
+    const body = [""];
+    if (prose.length > 0) body.push(block(prose.join("\n\n")), "");
+    for (const tool of tools) body.push(...renderToolPart(tool, ""));
+    yield { heading: `## ${created} · assistant`, id: message.id, body };
   }
-
-  lines.push("---", "");
-  return `${lines.join("\n")}\n`;
 }
 
 type PublishRename = (rename: () => Promise<void>) => Promise<void>;
@@ -323,7 +333,6 @@ export async function writeSessionSnapshot(
   if (!hasUser) return null;
 
   const workspaceDir = session.location?.directory ?? ctx.location.directory;
-  const content = renderSessionSnapshot({ session, messages, workspaceDir });
 
   const createdAt = session.time?.created ?? Date.now();
   const day = formatMemoryDreamingDay(createdAt);
@@ -347,11 +356,17 @@ export async function writeSessionSnapshot(
     // Retain a legacy path only when its own session marker proves ownership.
     // Matching titles alone cannot authorize replacing another session's file.
     const destination = await snapshotDestination(target, legacyTarget, sessionID);
+    const guard = await snapshotFragmentGuard(home, sessionID, destination, snapshotBodies(messages));
+    const { forgotten } = guard;
+    const content = renderSessionSnapshot({ session, messages, workspaceDir, guard });
     await writeFileAtomicish(destination, content, publication.publish);
     await recordSnapshotArchiveIdentity({ home: memoryHomeDir(), file: destination, text: content,
       sessionId: sessionID, workspaceDir, updatedAt: session.time?.updated ?? Date.now() });
     return { path: destination, bytes: Buffer.byteLength(content, "utf-8"), contentHash: hashText(content),
-      stamp: fileVersion(destination).stamp, restoredTurn };
+      stamp: fileVersion(destination).stamp, restoredTurn: !restoredTurn || !forgotten.size ? restoredTurn : record => {
+        const turn = restoredTurn(record);
+        return forgotten.has(record.messageId) || turn?.replyIds?.some(id => !id || forgotten.has(id)) ? undefined : turn;
+      } };
   }, { retryAdmission });
   }, retryAdmission), retryAdmission);
 }

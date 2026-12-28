@@ -99,6 +99,7 @@
     "extensions/memory-core/src/memory-forget-guards.ts",
     "extensions/memory-core/src/memory-forget-index-task.ts",
     "extensions/memory-core/src/memory-forget.ts",
+    "extensions/memory-core/src/memory-fragment-guard.ts",
     "extensions/memory-core/src/memory-session-tombstones.ts",
     "extensions/memory-core/src/memory-workspace-files.ts",
     "extensions/memory-core/src/memory-workspace-lock.ts",

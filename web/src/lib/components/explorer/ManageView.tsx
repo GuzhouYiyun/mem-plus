@@ -6,12 +6,14 @@ import { ROUTES } from "$lib/router";
 import { ArchiveRow } from "./ArchiveRow";
 import { ReindexRow } from "./ReindexRow";
 import { ForgetRow } from "./ForgetRow";
+import { ForgetFragments } from "./ForgetFragments";
 
 type Stats = { sources: number; chunks: number; vectors: number; wiki: number; embedReady?: boolean };
 const sections = ["索引维护", "归档与恢复", "按会话遗忘"];
 
 export function ManageView() {
   const [active, setActive] = useState(0);
+  const [forget, setForget] = useState(false);
   const [stats, setStats] = useState<Stats>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -29,9 +31,11 @@ export function ManageView() {
     <div className="settings-filebar">
       <nav className="settings-switch" aria-label="管理操作">
         {sections.map((name, index) => <button key={name} type="button" aria-pressed={active === index} onClick={() => setActive(index)}>{name}</button>)}
+        <button type="button" aria-haspopup="dialog" onClick={() => setForget(true)}>精准遗忘</button>
       </nav>
       <span className="settings-file-meta">所有项目</span>
     </div>
+    {forget && <ForgetFragments onClose={() => setForget(false)} onComplete={load} />}
     <div className="reader-body">
       <div className="manage-section" hidden={active !== 0}>
         <header><h2>本地索引</h2><span>{stamp && `${stamp} 更新`}</span>

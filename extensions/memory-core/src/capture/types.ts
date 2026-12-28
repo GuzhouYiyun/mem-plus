@@ -57,6 +57,8 @@ export type CaptureToolCall = {
 
 /** One assistant turn, already sliced out of the transcript by the caller. */
 export type CaptureTurn = {
+  /** Detached source identities, including tool-bearing replies. Never sent to the model. */
+  replyIds?: readonly string[];
   textResponses: string[];
   toolCalls: CaptureToolCall[];
 };
@@ -87,6 +89,8 @@ export type CaptureCompleteText = (params: {
 }) => Promise<string>;
 
 export type CaptureDependencies = {
+  /** Import offline redactions on recovery before reading pending prompts into the model. */
+  importFragmentGuards?: (records: readonly Pick<CapturePromptRecord, "sessionId">[]) => Promise<void>;
   scheduleModelLookup?: (promptId: string, after: number) => void;
   /** Exact completed turns from this sweep's successful snapshot read only. */
   restoredTurn?: (record: CapturePromptRecord) => CaptureTurn | undefined;

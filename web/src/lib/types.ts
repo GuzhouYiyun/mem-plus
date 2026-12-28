@@ -16,6 +16,7 @@
 export type ApiResult<T = unknown> = {
   success: boolean;
   transportError?: boolean;
+  httpStatus?: number;
   data?: T;
   error?: string;
   message?: string;

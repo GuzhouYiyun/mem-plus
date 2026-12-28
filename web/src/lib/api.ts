@@ -51,7 +51,8 @@ export async function fetchAPI<T = unknown>(
     // socket) would otherwise surface as `Failed to execute 'json' on
     // 'Response'` -- browser jargon a reader cannot act on.
     try {
-      return (await response.json()) as ApiResult<T>;
+      const result = (await response.json()) as ApiResult<T>;
+      return response.ok ? result : { ...result, httpStatus: response.status };
     } catch {
       return { success: false, error: "服务响应无法解析。多半是插件刚更新还没生效，刷新页面或重启 OpenCode 试试。" };
     }

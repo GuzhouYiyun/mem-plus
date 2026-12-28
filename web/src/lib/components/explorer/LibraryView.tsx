@@ -4,6 +4,7 @@ import { fetchAPI } from "$lib/api";
 import { Button } from "$lib/components/ui/button";
 import { formatDate } from "$lib/format";
 import { ROUTES } from "$lib/router";
+import { ForgetFragments } from "./ForgetFragments";
 
 type Library = { current: string; projects: string[]; workspace: string };
 type Capture = {
@@ -40,7 +41,18 @@ function CaptureSummary({ capture }: { capture: Capture }) {
   </div>;
 }
 
-function LibraryEntry({ hit, project }: { hit: RecordHit; project: string }) {
+function selectedPhrase(button: HTMLButtonElement) {
+  const selection = window.getSelection();
+  const article = button.closest("article");
+  if (!article || !selection || selection.isCollapsed || selection.rangeCount !== 1) return "";
+  const range = selection.getRangeAt(0);
+  if (![...article.querySelectorAll(":scope > p, details[open] pre code")].some(node => node.contains(range.commonAncestorContainer))) return "";
+  const text = range.toString().trim();
+  return /[\r\n]/.test(text) ? "" : text;
+}
+
+function LibraryEntry({ hit, project, onForget }: { hit: RecordHit; project: string; onForget: (selection: string) => void }) {
+  const pressed = useRef("");
   const [open, setOpen] = useState(false);
   const [source, setSource] = useState<Source | null>(null);
   const [error, setError] = useState("");
@@ -62,7 +74,20 @@ function LibraryEntry({ hit, project }: { hit: RecordHit; project: string }) {
   }, [open, hit, project]);
 
   return <article className="memory-entry">
-    <header><BookOpen aria-hidden="true" size={16} /><h3>{date}</h3></header>
+    <header><BookOpen aria-hidden="true" size={16} /><h3>{date}</h3>
+      <Button type="button" variant="ghost" size="sm" className="ms-auto text-muted-foreground" aria-haspopup="dialog"
+        aria-label={`精准遗忘：${date} ${range}`}
+        onPointerDown={event => { pressed.current = event.button === 0 ? selectedPhrase(event.currentTarget) : ""; }}
+        onPointerCancel={() => { pressed.current = ""; }}
+        onPointerLeave={() => { pressed.current = ""; }}
+        onClick={event => {
+          // Pointer focus can collapse the range before click; keyboard activation has no pointerdown.
+          const selected = event.detail && pressed.current ? pressed.current : selectedPhrase(event.currentTarget);
+          pressed.current = "";
+          window.getSelection()?.removeAllRanges();
+          onForget(selected);
+        }}>精准遗忘</Button>
+    </header>
     <p>{excerpt || "此段只含文件标记，可查看原文。"}</p>
     <details onToggle={event => { setSource(null); setError(""); setOpen(event.currentTarget.open); }}>
       <summary><ChevronDown aria-hidden="true" size={15} />核对原文</summary>
@@ -86,10 +111,14 @@ export function LibraryView() {
   const [day, setDay] = useState("");
   const [offset, setOffset] = useState(0);
   const [refresh, setRefresh] = useState(0);
-  const [page, setPage] = useState<Page>();
+  const [selection, setSelection] = useState<string>();
+  const [result, setResult] = useState<{ key: string; page: Page }>();
   const [error, setError] = useState("");
   const reader = useRef<HTMLDivElement>(null);
   const scope = project || catalog?.current;
+  // A new heading must never expose the previous request's selectable DOM, even before effects run.
+  const searchKey = JSON.stringify([scope, query, day, offset, refresh]);
+  const page = result?.key === searchKey ? result.page : undefined;
   const global = scope === "longTerm";
   useEffect(() => {
     const controller = new AbortController();
@@ -114,23 +143,25 @@ export function LibraryView() {
   useEffect(() => {
     if (!scope) return;
     const controller = new AbortController();
-    setPage(undefined); setError("");
+    setResult(undefined); setError("");
     void fetchAPI<Page>("/api/library/search", { ...post({ project: scope, query, day, offset }), signal: controller.signal })
       .then(result => {
         if (controller.signal.aborted) return;
-        if (result.success && result.data) setPage(result.data);
+        if (result.success && result.data) setResult({ key: searchKey, page: result.data });
         else setError(result.error ?? "搜索失败，请重试。");
         reader.current?.scrollTo(0, 0);
       });
     return () => controller.abort();
-  }, [scope, query, day, offset, refresh]);
+  }, [scope, query, day, offset, searchKey]);
   function reset() { setInput(""); setQuery(""); setDay(""); setOffset(0); }
   const current = catalog && scope === catalog.current;
   return <section className="library flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card">
+    {selection !== undefined && <ForgetFragments selection={selection} onClose={() => setSelection(undefined)}
+      onComplete={() => { reset(); setRefresh(n => n + 1); }} />}
     <div className="reader-header">
       <div className="library-scope">
         <select aria-label="记忆范围" value={scope ?? ""} disabled={!catalog} onChange={event => {
-          setProject(event.target.value); setOffset(0); setDay(""); setPage(undefined);
+          setProject(event.target.value); setOffset(0); setDay("");
         }}>
           {catalog?.projects.map(item => <option key={item} value={item}>{item === catalog.current ? "当前项目 · " : ""}{projectName(item, catalog.projects)}</option>)}
           <option value="longTerm">长期记忆 · 全局</option>
@@ -161,7 +192,7 @@ export function LibraryView() {
           {query || day ? <Button size="sm" variant="ghost" onClick={reset}>清除筛选</Button> : null}
         </div>
         {page.unavailable > 0 ? <p className="capture-summary" role="status">{page.unavailable} 个片段无法核对，已隐藏。<a href={ROUTES.manage}>检查索引</a></p> : null}
-        {page.items.map(hit => <LibraryEntry key={hit.id} hit={hit} project={scope!} />)}
+        {page.items.map(hit => <LibraryEntry key={hit.id} hit={hit} project={scope!} onForget={setSelection} />)}
         {!page.items.length && !page.unavailable ? <div className="library-empty">
           <FileSearch size={29} aria-hidden="true" />
           <h3>{query || day ? "没有匹配的记忆" : global ? "还没有长期记忆" : "这个项目还没有可读的日常记录"}</h3>

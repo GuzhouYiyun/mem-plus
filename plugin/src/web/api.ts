@@ -33,6 +33,7 @@ import { readWebConfig } from "./config.js";
 import { readWikiConfig } from "../wiki/config.js";
 import { DREAMS_FILE_NAME, MEMORY_FILE_NAME, memoryHomeDir, projectSlug } from "../paths.js";
 import { checkForUpdate } from "../update-check.js";
+import { forgetFragments } from "../forget-fragments.js";
 import type { ArchiveApiOptions } from "./archive-api.js";
 import { archiveConfigError } from "../archive-config.js";
 
@@ -244,6 +245,49 @@ export async function forgetMemory(params: {
     const detail = error instanceof Error ? error.message : String(error);
     log("api POST /api/forget failed", detail);
     return fail(detail, 500);
+  }
+}
+
+/** The API header authenticates the page; the body token confirms a specific preview. */
+export async function handleForgetFragments(
+  request: Request,
+  db: MemoryApiDeps["db"],
+  log: (message: string) => void,
+): Promise<Response> {
+  const headers = { "cache-control": "no-store" };
+  const reject = (status: number, error: string) => Response.json({ success: false, error }, { status, headers });
+  if (request.method !== "POST") return reject(405, "请使用 POST。");
+  if (request.headers.get("origin") !== new URL(request.url).origin) {
+    return reject(403, "请从同源的记忆管理页面操作。");
+  }
+  if (request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
+    return reject(415, "请使用 application/json。");
+  }
+  if (!db) return reject(503, "记忆索引尚未初始化。");
+  const body = await request.json().catch(() => null) as Record<string, unknown> | null;
+  const { terms, dryRun, token } = body ?? {};
+  if (!Array.isArray(terms) || !terms.length || !terms.every(term => typeof term === "string" && term.trim())) {
+    return reject(400, "terms 必须是非空字符串数组。");
+  }
+  if (typeof dryRun !== "boolean") return reject(400, "dryRun 必须明确指定为布尔值。");
+  if (token !== undefined && typeof token !== "string") return reject(400, "token 必须是字符串。");
+  if (!dryRun && !token?.trim()) return reject(400, "请先预览，再用预览令牌确认删除。");
+  try {
+    const data = await forgetFragments({ db, home: memoryHomeDir(), terms, dryRun, token });
+    if (data.refusals.includes("UNSAFE_TERMS")) return reject(400, "关键词不符合要求，请检查长度、数量和字符。");
+    if (data.refusals.includes("CONFIRMATION_REQUIRED") || data.refusals.includes("PREVIEW_CHANGED")) {
+      return reject(409, "预览令牌无效或记忆已变化，请重新预览。");
+    }
+    // Snapshot titles are embedded in filenames. A preview must not echo
+    // a selected phrase even when it appears in the path as well as the body.
+    const needles = terms.map(term => term.trim().toLowerCase());
+    data.files = data.files.map((file, index) => needles.some(term => file.path.toLowerCase().includes(term))
+      ? { ...file, path: `（路径已隐藏 ${index + 1}）` } : file);
+    return Response.json({ success: true, data }, { headers });
+  } catch {
+    // Parser and filesystem errors can contain the terms, token or memory contents.
+    log("api POST /api/forget-fragments failed");
+    return reject(500, "无法完成遗忘操作，请检查工作区状态后重新预览。");
   }
 }
 

@@ -36,6 +36,7 @@ import type {
 } from "./types.js";
 import { appendCaptureEntry, readCaptureTargetText, resolveCaptureWriteTarget } from "./write.js";
 import { isMemorySessionForgotten } from "../memory-forget-guards.js";
+import { isCaptureFragmentForgotten } from "../memory-fragment-guard.js";
 import { resolveMemoryCoreWriteWorkspaceDir } from "../dreaming-state.js";
 import { isMemoryWorkspaceLockContention, withMemoryWorkspaceLock } from "../memory-workspace-lock.js";
 
@@ -78,6 +79,7 @@ function describeError(error: unknown): string {
 }
 
 async function writeDefaultEntry(params: {
+  replyIds?: readonly string[];
   deps: CaptureDependencies;
   record: CapturePromptRecord;
   rendered: string;
@@ -90,8 +92,8 @@ async function writeDefaultEntry(params: {
     timezone: params.deps.timezone,
   });
   await withMemoryWorkspaceLock(resolveMemoryCoreWriteWorkspaceDir(params.deps.workspaceDir), async () => {
-    if (isMemorySessionForgotten(params.record.sessionId)) {
-      throw new Error("Memory session was forgotten before capture publication");
+    if (isMemorySessionForgotten(params.record.sessionId) || await isCaptureFragmentForgotten(params.record, params.replyIds)) {
+      throw new Error("Memory source was forgotten before capture publication");
     }
     if (params.deps.writeEntry) {
       await params.deps.writeEntry({
@@ -119,6 +121,8 @@ async function capturePrompt(params: {
   nowMs: number;
 }): Promise<CaptureOutcome> {
   const { deps, record } = params;
+  let replyIds: readonly string[] | undefined;
+  const forgotten = async () => isMemorySessionForgotten(record.sessionId) || await isCaptureFragmentForgotten(record, replyIds);
   const promptId = record.id;
   // Tracks the record whose claim must be released when this function unwinds, so a
   // throw between "claimed" and "captured" cannot strand the prompt at state 2.
@@ -127,7 +131,7 @@ async function capturePrompt(params: {
   let outcome: CaptureOutcome = { kind: "pending", promptId };
 
   try {
-    if (isMemorySessionForgotten(record.sessionId)) {
+    if (await forgotten()) {
       await deleteCapturePrompt(record);
       return { kind: "skipped", promptId };
     }
@@ -200,6 +204,13 @@ async function capturePrompt(params: {
             ? loadedLatest.slice(0, CAPTURE_LATEST_MEMORY_CHARS)
             : null;
 
+          replyIds = turn.replyIds;
+          if (await forgotten()) {
+            await deleteCapturePrompt(active);
+            claim.current = null;
+            return { kind: "skipped", promptId };
+          }
+
           const context = buildCaptureMarkdownContext({
             userPrompt: active.content,
             textResponses: turn.textResponses,
@@ -219,7 +230,7 @@ async function capturePrompt(params: {
           });
           extracting = false;
 
-          if (isMemorySessionForgotten(record.sessionId)) {
+          if (await forgotten()) {
             await deleteCapturePrompt(active);
             claim.current = null;
             return { kind: "skipped", promptId };
@@ -240,6 +251,7 @@ async function capturePrompt(params: {
             sessionId: record.sessionId,
           });
           written = await writeDefaultEntry({
+            replyIds,
             deps,
             record: active,
             rendered,
@@ -250,7 +262,7 @@ async function capturePrompt(params: {
 
         // The reference updates separate SQL columns; our KV replaces the whole
         // record. Publish the link and completion together, without a stale copy.
-        if (isMemorySessionForgotten(record.sessionId)) {
+        if (await forgotten()) {
           await deleteCapturePrompt(active);
           claim.current = null;
           return { kind: "skipped", promptId };
@@ -259,7 +271,7 @@ async function capturePrompt(params: {
         claim.current = null;
         return { kind: "captured", promptId, relativePath: written.relativePath };
       } catch (error) {
-        if (isMemorySessionForgotten(record.sessionId)) {
+        if (await forgotten()) {
           await deleteCapturePrompt(active);
           claim.current = null;
           return { kind: "skipped", promptId };
@@ -376,6 +388,7 @@ export async function performCapture(params: {
       return [];
     }
 
+    if (!params.deps.restoredTurn) await params.deps.importFragmentGuards?.(prompts);
     const scoped = params.deps.forSweep?.(prompts) ?? params.deps;
     const deps = {
       ...scoped,

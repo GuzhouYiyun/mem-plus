@@ -25,9 +25,10 @@ import {
   resolveContextWindow,
   shouldFlushForOccupancy,
 } from "./flush-config.js";
-import { flushEntryKey, runFlush, type FlushTrigger } from "./flush-run.js";
+import { flushEntryKey, readForgottenMessageIds, runFlush, type FlushTrigger } from "./flush-run.js";
 import { asSessionMessage, type PluginContext, type SessionMessageView } from "./opencode.js";
 import type { createCaptureDependencies } from "./capture-deps.js";
+import { validSourceId } from "../../extensions/memory-core/src/memory-fragment-guard.js";
 
 /**
  * The context window of the model that produced a message, or 0 when unknown.
@@ -158,27 +159,37 @@ export async function createFlushHooks(params: FlushHooksParams): Promise<{
    */
   const loadRecentTurn = async (
     sessionID: string,
-  ): Promise<{ textResponses: string[]; toolCalls: never[] } | null> => {
+  ): Promise<{ textResponses: string[]; toolCalls: never[]; replyIds: string[] } | null> => {
     const messages = await ctx.session
       .context({ sessionID } as Parameters<typeof ctx.session.context>[0])
       .catch(() => null);
     if (!messages) return null;
+    // A failed guard read propagates and fails closed before the model runs.
+    const forgotten = await readForgottenMessageIds(sessionID);
     const textResponses: string[] = [];
+    const replyIds: string[] = [];
     for (const raw of messages) {
       const message = asSessionMessage(raw);
       if (message.type !== "assistant") continue;
+      // Without a valid host identity a reply cannot be matched against the
+      // forgotten-fragment guard; exclude that message, not its neighbours.
+      if (!message.id || !validSourceId(message.id) || forgotten.has(message.id)) continue;
+      const texts: string[] = [];
       for (const part of message.content ?? []) {
         if (
           part?.type === "text" &&
           typeof part.text === "string" &&
           part.text.trim().length > 0
         ) {
-          textResponses.push(part.text);
+          texts.push(part.text);
         }
       }
+      if (texts.length === 0) continue;
+      textResponses.push(...texts);
+      replyIds.push(message.id);
     }
     if (textResponses.length === 0) return null;
-    return { textResponses, toolCalls: [] };
+    return { textResponses, toolCalls: [], replyIds };
   };
 
   /**

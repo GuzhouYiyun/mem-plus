@@ -16,6 +16,7 @@ import {
 import { CAPTURE_CLAIM_TTL_MS, CAPTURE_PROMPTS_NAMESPACE } from "./constants.js";
 import type { CapturePromptRecord } from "./types.js";
 import { isMemorySessionForgotten } from "../memory-forget-guards.js";
+import { isCaptureFragmentForgotten } from "../memory-fragment-guard.js";
 import { withMemoryWorkspaceLock } from "../memory-workspace-lock.js";
 
 export type CapturePromptKey = {
@@ -63,7 +64,7 @@ async function readRecord(key: CapturePromptKey): Promise<CapturePromptRecord | 
 
 async function writeRecord(record: CapturePromptRecord): Promise<void> {
   await withMemoryWorkspaceLock(resolveMemoryCoreWriteWorkspaceDir(record.workspaceDir), async () => {
-    if (isMemorySessionForgotten(record.sessionId)) return;
+    if (isMemorySessionForgotten(record.sessionId) || await isCaptureFragmentForgotten(record)) return;
     await writeMemoryCoreWorkspaceEntry<CapturePromptRecord>({
       namespace: CAPTURE_PROMPTS_NAMESPACE,
       workspaceDir: record.workspaceDir,

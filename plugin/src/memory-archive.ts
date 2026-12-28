@@ -19,7 +19,7 @@ import { withMemoryWorkspaceLock } from "../../extensions/memory-core/src/memory
 import { projectSlug } from "./paths.js";
 import { indexDocument } from "./memory-index.js";
 import { clearSource } from "./memory-index-write.js";
-import { readMemoryArtifactProvenance, recordMemoryArtifactWriteProvenance,
+import { readMemoryArtifactProvenance, recordMemoryArtifactWriteProvenance, rekeyMemoryArtifactProvenance,
   type MemoryArtifactOriginClass } from "./memory-artifact-provenance.js";
 import { archiveCutoff, archiveLocalDay, nextArchiveRun, type ArchiveConfig } from "./archive-config.js";
 import { legacyHash, type LegacyBlock, type LegacyFlushJournal } from "../../extensions/memory-core/src/legacy-flush-identity.js";
@@ -142,6 +142,96 @@ function verifyContent(meta: ArchiveArtifact, text: string, home: string): Archi
   });
   if (meta.records.some(record => !records.includes(record) && !isMemorySessionForgotten(record.sessionId))) fail("CONTENT_CONFLICT");
   return { ...meta, hash: hash(text), records };
+}
+
+// A valid preimage must never authorize arbitrary replacement prose. The scrubber
+// replaces entire lines, retaining only existing inline identity annotations.
+function checkFragmentEdit(before: string, after: string): void {
+  const marker = "<!-- mem-plus-fragment-forgotten -->";
+  const carrier = /<!--\s*(?:(?:mem-plus|openclaw|memplus)[\w-]*|project|importance):.*?-->/gu;
+  // Avoid allocating two arrays of lines for large snapshots.
+  const edited = after.matchAll(/[^\n]*\n|[^\n]+$/gu);
+  for (const [raw] of before.matchAll(/[^\n]*\n|[^\n]+$/gu)) {
+    const replacement = edited.next().value?.[0];
+    if (raw === replacement) continue;
+    const suffix = raw.endsWith("\r\n") ? "\r\n" : raw.endsWith("\n") ? "\n" : "";
+    const line = raw.slice(0, raw.length - suffix.length);
+    const prefix = (line.startsWith("\uFEFF") ? "\uFEFF" : "") + marker;
+    if (!line || (replacement !== prefix + suffix &&
+        replacement !== prefix + (line.match(carrier) ?? []).map(tag => ` ${tag}`).join("") + suffix)) fail("CONTENT_CONFLICT");
+  }
+  if (!edited.next().done) fail("CONTENT_CONFLICT");
+}
+
+function checkFragmentFile(home: string, relative: string, digest: string): Stats {
+  const file = assertArchivePath(home, relative);
+  const info = lstatSync(file);
+  if (!info.isFile() || info.nlink !== 1 || hash(readFileSync(file)) !== digest) fail("SOURCE_CHANGED");
+  return info;
+}
+
+/** Plan and finish under the caller's workspace lock, on either side of publication. */
+export async function planFragmentArchive(home: string, relative: string, before: string, after: string): Promise<() => Promise<void>> {
+  assertArchivePath(home, relative, true);
+  const canonical = relative.replace(/^archive\//u, "");
+  const noop = async () => {};
+  if (!MANAGED_PATH.test(canonical) || before === after) return noop;
+  const cold = relative !== canonical;
+  const key = `${cold ? "archive" : "active"}:${canonical}`;
+  const prior = await state<ArchiveArtifact>(home, key);
+  // Capacity moves leave only the active identity. Never update the other
+  // lane's journal: a restored hot copy may have evolved independently.
+  const fallback = cold && prior === undefined ? await state<ArchiveArtifact>(home, `active:${canonical}`) : undefined;
+  const address = { workspaceDir: home, relativePath: canonical };
+  const provenance = await readMemoryArtifactProvenance(address);
+  const oldHash = hash(before);
+  let source = prior === undefined ? fallback : prior;
+  if (source === undefined && provenance?.fileHash === oldHash && captureBlocks(before)) {
+    source = await identifyCapture(home, canonical, before, await listAllCapturePrompts());
+  }
+  if (source === undefined) return noop;
+  const info = checkFragmentFile(home, relative, oldHash);
+  if (source.path !== canonical || source.hash !== oldHash) fail("CONTENT_CONFLICT");
+  const verified = verifyContent(source, before, home);
+  if (verified.records.length !== source.records.length) fail("CONTENT_CONFLICT");
+  checkFragmentEdit(before, after);
+  const digest = hash(after);
+  let records: LogicalRecord[];
+  if (verified.layer === "L0") {
+    const record = verified.records[0]!;
+    const header = /^\uFEFF?<!-- mem-plus-session:([A-Za-z0-9_-]+) -->(?=\r?\n|$)/u.exec(before);
+    if (record.hash !== oldHash || record.id !== record.sessionId ||
+        (header && (header[1] !== record.sessionId || !after.startsWith(header[0])))) fail("CONTENT_CONFLICT");
+    records = [{ ...record, hash: digest }];
+  } else {
+    const old = captureBlocks(before)!;
+    const blocks = captureBlocks(after);
+    if (!blocks || blocks.length !== old.length) fail("CONTENT_CONFLICT");
+    records = blocks.map((block, i) => {
+      const record = verified.records[i]!;
+      if (block.id !== record.id || block.time !== record.time || block.projectKey !== old[i]!.projectKey ||
+          block.sessionId !== old[i]!.sessionId) fail("CONTENT_CONFLICT");
+      return { ...record, hash: block.hash };
+    });
+  }
+  const next: ArchiveArtifact = { ...verified, hash: digest, records,
+    ...(cold && !prior ? { reason: "capacity", archivedAt: Math.trunc(info.mtimeMs) } : {}) };
+  delete next.ingestedHash;
+  if (provenance?.fileHash !== oldHash || provenance.originClass === "untrusted") next.originClass = "untrusted";
+  if (provenance?.fileHash !== oldHash || provenance.sessionKind === "unknown") next.sessionKind = "unknown";
+  verifyContent(next, after, home);
+  const expected = JSON.stringify(prior);
+  const expectedFallback = JSON.stringify(fallback);
+  return async () => {
+    if (JSON.stringify(await state(home, key)) !== expected ||
+        (fallback && JSON.stringify(await state(home, `active:${canonical}`)) !== expectedFallback)) fail("SOURCE_CHANGED");
+    checkFragmentFile(home, relative, digest);
+    // Provenance is shared by path. A live sibling owns it until its own rewrite.
+    if (provenance?.fileHash === oldHash && (!cold || !lstatSync(assertArchivePath(home, canonical, true), { throwIfNoEntry: false }))) {
+      await rekeyMemoryArtifactProvenance({ ...address, before: provenance, afterHash: digest });
+    }
+    await put(home, key, next);
+  };
 }
 
 /** Reuse archive's parser and metadata contract for identity-only maintenance. */

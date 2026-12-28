@@ -12,6 +12,7 @@ import { appendCaptureEntry, readCaptureTargetText } from "../../extensions/memo
 import { captureEntryMarker } from "../../extensions/memory-core/src/capture/render.js";
 import { isMemoryWorkspaceLockContention, withMemoryWorkspaceLock } from "../../extensions/memory-core/src/memory-workspace-lock.js";
 import { isMemorySessionForgotten } from "../../extensions/memory-core/src/memory-forget-guards.js";
+import { importCaptureFragmentGuards, readFragmentGuard } from "./fragment-guard.js";
 import { dailyMemoryFile, homeProjectMemoryDir, memoryFile, memoryHomeDir } from "./paths.js";
 import { resolveProjectKey } from "./project-key.js";
 import { withMemoryFileLock } from "./memory-file-lock.js";
@@ -265,6 +266,7 @@ export function snapshotTurnReader(workspaceDir: string, sessionId: string, mess
 }
 
 function sliceCompletedTurn(messages: readonly unknown[], start: number): CaptureTurn | null {
+  const replyIds: string[] = [];
   const textResponses: string[] = [];
   const toolCalls: CaptureToolCall[] = [];
   for (let i = start; i < messages.length; i++) {
@@ -272,6 +274,8 @@ function sliceCompletedTurn(messages: readonly unknown[], start: number): Captur
     const message: SessionMessageView = asSessionMessage(raw);
     if (message.type === "user" || message.type === "idle") break;
     if (message.type !== "assistant") continue;
+    // Retain an unknown identity so a guarded session cannot silently admit it.
+    replyIds.push(message.id ?? "");
     for (const part of message.content ?? []) {
       if (part?.type === "text" && typeof part.text === "string" && part.text.trim().length > 0) {
         textResponses.push(part.text);
@@ -282,7 +286,7 @@ function sliceCompletedTurn(messages: readonly unknown[], start: number): Captur
     }
   }
   return textResponses.length > 0 || toolCalls.length > 0
-    ? { textResponses, toolCalls }
+    ? { textResponses, toolCalls, replyIds }
     : null;
 }
 
@@ -415,6 +419,7 @@ export function createCaptureDependencies(
   readDurablePage?: DurableMessagePageReader,
 ): CaptureDependencies {
   const deps: CaptureDependencies = {
+    importFragmentGuards: records => importCaptureFragmentGuards(records, memoryHomeDir()),
     workspaceDir: ctx.location.directory,
     isHistoryFailure: error => error instanceof CaptureHistoryError,
     missingHistorySource(error) {
@@ -459,6 +464,9 @@ export function createCaptureDependencies(
       // the marker check happens before either write lands.
       await withMemoryWorkspaceLock(memoryHomeDir(), async () => {
         if (isMemorySessionForgotten(record.sessionId)) throw new Error("Cannot capture a forgotten session");
+        if ((await readFragmentGuard(memoryHomeDir(), record.sessionId)).has(record.messageId)) {
+          throw new Error("Cannot capture a forgotten message");
+        }
         await withWriteProvenance({
         memoryHome: memoryHomeDir(),
         absolutePath: target,

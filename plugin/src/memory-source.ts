@@ -11,6 +11,7 @@ import { fromMarkdown } from "mdast-util-from-markdown";
 import { isPathStrictlyInside } from "../../src/infra/path-guards.js";
 import { truncateUtf16Safe } from "../../packages/normalization-core/src/utf16-slice.js";
 import { readMemoryArtifactProvenance } from "./memory-artifact-provenance.js";
+import { readFragmentGuard } from "./fragment-guard.js";
 import { asSessionMessage } from "./opencode.js";
 import { scrubForgottenMemoryContent } from "../../extensions/memory-core/src/memory-forget-guards.js";
 
@@ -19,6 +20,7 @@ const MAX_REFERENCES = 4;
 const MAX_SOURCE_LINES = 80;
 const MAX_SOURCE_CHARS = 1_500;
 const MAX_MESSAGES = 6;
+const FORGOTTEN_FRAGMENT = "<!-- mem-plus-fragment-forgotten -->";
 const HOST_TIMEOUT_MS = 3_000;
 
 export type SessionSourceReader = (
@@ -122,6 +124,9 @@ function snapshotMessages(lines: readonly string[], from: number, count: number)
     if (boundary.line >= end) break;
     const next = boundaries[index + 1]?.line ?? lines.length;
     if (next <= from - 1) continue;
+    // The host returns whole messages even for a one-line page. Check both
+    // sides of the page before admitting either ID or timestamp lookup.
+    if (lines.slice(boundary.line, next).some(line => line.includes(FORGOTTEN_FRAGMENT))) continue;
     const marker = /^<!-- mem-plus-message:([A-Za-z0-9_-]{1,160}) -->$/u.exec(lines[boundary.line + 1] ?? "");
     found.push({ timestamp: boundary.timestamp, role: boundary.role, ...(marker ? { messageID: marker[1]! } : {}) });
     if (found.length >= MAX_MESSAGES) break;
@@ -218,6 +223,9 @@ export async function inspectMemorySource(params: {
   }
   try {
     const messages = (await readHostMessages(params.readSession, sessionID, params.signal)).map(asSessionMessage);
+    // Recheck after the host round trip. Older snapshots may lack the marker
+    // and timestamp-only matches acquire their identity only at this point.
+    const forgotten = await readFragmentGuard(params.home, sessionID);
     const results = wanted.map(target => {
       const matches = messages.filter(message => {
         if (message.type !== target.role) return false;
@@ -228,6 +236,7 @@ export async function inspectMemorySource(params: {
       });
       const match = matches.length === 1 ? matches[0] : undefined;
       if (!match) return { ...target, status: matches.length > 1 ? "ambiguous" : "not-found" };
+      if (forgotten.size && (!match.id || forgotten.has(match.id))) return { ...target, status: "forgotten" };
       const text = match.type === "user" ? match.text ?? "" :
         (match.content ?? []).filter(part => part.type === "text").map(part => part.text ?? "").join("\n\n");
       return { ...target, messageID: match.id, status: "available",

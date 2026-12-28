@@ -61,6 +61,7 @@ import {
   listRuntimeFilesApi,
   savePromptFile,
   forgetMemory,
+  handleForgetFragments,
   type MemoryApiDeps,
 } from "./api.js";
 import { WebAuth } from "./auth.js";
@@ -336,6 +337,7 @@ export async function startWebServer(
         );
       }
       if (pathname === "/api/config/restart") return restart.request(request);
+      if (pathname === "/api/forget-fragments") return handleForgetFragments(request, api.db, log);
       if (pathname === "/api/library" || pathname.startsWith("/api/library/")) return handleLibrary(request, api);
       const archiveResponse = await handleArchiveApi(request, api);
       if (archiveResponse) return archiveResponse;

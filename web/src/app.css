@@ -451,7 +451,17 @@
 .library-empty h3,.file-empty h3 { font-size: 1.05rem; font-weight: 650; }
 .library-empty svg { color: var(--primary); }
 .library-empty p,.file-empty p { font-size: .9rem; color: var(--muted-foreground); }
-.manage .settings-switch button { font-size: .87rem; border-radius: .45rem; padding: .45rem .9rem; color: var(--muted-foreground); }
+.fragment-dialog { margin: auto; width: min(35rem, 94vw); max-height: 90dvh; overflow: auto; overscroll-behavior: contain; accent-color: var(--primary); }
+.fragment-dialog::backdrop { background: var(--background); overflow: hidden; overscroll-behavior: contain; }
+.fragment-dialog label { display: flex; gap: .6rem; align-items: center; min-height: 2rem; }
+.fragment-dialog :focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.fragment-dialog input[data-masked="true"] { -webkit-text-security: disc; }
+@supports not (-webkit-text-security: disc) {
+  .fragment-dialog input[data-masked="true"] { color: transparent; caret-color: var(--foreground); }
+  .fragment-dialog input[data-masked="true"]::selection { color: transparent; }
+}
+.manage .settings-switch { flex-wrap: wrap; }
+.manage .settings-switch button { font-size: .87rem; border-radius: .45rem; padding: .45rem .9rem; color: var(--muted-foreground); white-space: nowrap; }
 .manage .settings-switch button[aria-pressed="true"] { background: var(--card); color: var(--primary); font-weight: 600; box-shadow: 0 1px 4px #25215321; }
 .manage-section { max-width: 52rem; margin-inline: auto; }
 .manage-section header { flex-wrap: wrap; margin-bottom: 1.1rem; }
