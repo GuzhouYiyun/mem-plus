@@ -22,6 +22,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { ModelConfig, RuntimeVariant, ServiceConfig } from "./config.js";
 import { readRuntimeSpawnFlags, serverEntryPath } from "./config.js";
 import { isBatteryPaused } from "./power.js";
+import { requireVector } from "./vector.js";
 
 export type ClientLog = (message: string, detail?: unknown) => void;
 
@@ -678,8 +679,7 @@ export function createServiceClient(
     embed: (input, signal, options) =>
       call("/embed", { input, priority: options?.priority ?? "query" }, 60_000, signal, options).then((json) => {
         const vector = (json as { vector?: unknown }).vector;
-        if (!Array.isArray(vector)) throw new Error("/embed returned no vector");
-        return vector as number[];
+        return requireVector(vector);
       }),
 
     stop: stopService,

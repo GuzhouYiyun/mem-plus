@@ -25,6 +25,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Plugin } from "@opencode/plugin";
 import type { EmbedRequestOptions, MemPlusService } from "./model/client.js";
+import { requireVector } from "./model/vector.js";
 import {
   
   indexStats,
@@ -286,7 +287,7 @@ async function embedQuery(
 ): Promise<readonly number[] | undefined> {
   if (!deps.service) return undefined;
   try {
-    return await deps.service.embed(query, signal);
+    return requireVector(await deps.service.embed(query, signal));
   } catch (error) {
     // A vector query that degrades to text beats a failed tool call, but the
     // caller has to know the ranking is weaker.
@@ -476,7 +477,7 @@ async function runSearch(
       if (requested === "vector") {
         return {
           content:
-            "Could not embed the query (the inference service did not respond), and " +
+            "Could not embed the query (no usable vector returned), and " +
             'vector mode has no text fallback by design. Retry with mode "text" or "hybrid".',
           metadata: { available: true, error: "query embedding failed" },
         };

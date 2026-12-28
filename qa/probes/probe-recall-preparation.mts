@@ -58,7 +58,8 @@ async function fixture(onEmbed?: (req: IncomingMessage, res: ServerResponse, bod
 
 try {
   await check("exemplar preparation stops at eight and resumes without repeating completed vectors", async () => {
-    const host = await fixture();
+    let vector: unknown = [1, 0, 0];
+    const host = await fixture((_req, res) => res.end(JSON.stringify({ vector })));
     // prepare() only queues work. The scheduler reports the completed batch
     // after the last response, so a slow loopback cannot expose a partial count.
     let completed = Promise.withResolvers<void>();
@@ -78,6 +79,8 @@ try {
       assert.equal(await gate.prepare(), true);
       assert.equal(await gate.evaluate("a foreground recall query"), true);
       assert.equal(host.requests.at(-1)?.priority, "query");
+      vector = [1, 0];
+      assert.equal(await gate.evaluate("a truncated query vector"), false);
     } finally { await gate.dispose(); await host.close(); }
   });
 

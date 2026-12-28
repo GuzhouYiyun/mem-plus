@@ -534,6 +534,50 @@ try {
     assert.equal(text[0]!.textScore, text[0]!.score);
     assert.equal(vector[0]!.vectorScore, vector[0]!.score);
   });
+  {
+    const chunkId = text[0]!.chunkId;
+    const readBlob = () => (db.prepare("SELECT embedding FROM memory_index_chunks WHERE id = ?")
+      .get(chunkId) as { embedding: Uint8Array }).embedding;
+    const original = Buffer.from(readBlob());
+    const replace = db.prepare("UPDATE memory_index_chunks SET embedding = ? WHERE id = ?");
+    const failures: string[] = [];
+    const verify = (name: string, test: () => void) => {
+      try { check(name, test); } catch (error) { failures.push(`${name}: ${error}`); }
+    };
+    try {
+      verify("storeVector rejects zero vectors without overwriting a valid embedding", () => {
+        assert.throws(() => storeVector({ db, chunkId, model: "probe", vector: [0, 0, 0] }));
+        assert.deepEqual(Buffer.from(readBlob()), original);
+      });
+      const nonfinite = Buffer.from(original);
+      nonfinite.writeDoubleLE(NaN, 8);
+      for (const [name, blob] of [
+        ["truncated", original.subarray(0, -1)], ["nonfinite", nonfinite], ["zero", Buffer.alloc(original.length)],
+        ["shorter", original.subarray(0, -8)], ["longer", Buffer.concat([original, Buffer.alloc(8)])],
+      ] as const) {
+        replace.run(blob, chunkId);
+        verify(`${name} BLOB cannot produce a vector hit`, () => {
+          const hits = searchVector({ ...shared, query: [1, 0, 0], model: "probe" });
+          assert.ok(!hits.some(hit => hit.chunkId === chunkId));
+        });
+      }
+    } finally { replace.run(original, chunkId); }
+    for (const queryVector of [[0, 0, 0], [1, NaN, 0], []]) {
+      let calls = 0, wakes = 0;
+      const tools = buildMemoryTools({ db, workspaceDir: workspace, model: "probe", log: () => {},
+        service: { embed: async () => { calls++; return queryVector; } } as unknown as RetrievalDeps["service"],
+        onQueryEmbedded: () => { wakes++; } });
+      const tool = tools.tools.find(t => t.name === "memory_search")!;
+      const result = await executeTool(tool, { query: "quartzprobe", mode: "hybrid" });
+      verify(`invalid query [${queryVector}] falls back to text without waking auto-embed`, () => {
+        assert.ok(calls > 0);
+        assert.equal(wakes, 0);
+        assert.equal((result.metadata as { mode?: string }).mode, "text");
+        assert.match(result.content, /quartzprobe source evidence/);
+      });
+    }
+    assert.deepEqual(failures, []);
+  }
   const matching = await search({ ...shared, query: "quartzprobe", mode: "hybrid", model: "probe",
     queryVector: [1, 0, 0], activeProjectKeys: [key], nowMs });
   const mismatching = await search({ ...shared, query: "quartzprobe", mode: "hybrid", model: "probe",

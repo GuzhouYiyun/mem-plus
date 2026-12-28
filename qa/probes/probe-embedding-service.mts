@@ -272,6 +272,25 @@ await check("a client query preempts automatic HTTP work through both hops", asy
   } finally { await queue.dispose(); await close(relay); await close(upstream); }
 });
 
+await check("malformed relay vectors cannot reach query or indexing callers", async () => {
+  let vector: unknown;
+  const server = createServer((req, res) => {
+    req.resume();
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(req.url === "/health" ? { ok: true, service: "mem-plus", loaded: { embed: true } } : { vector }));
+  });
+  const url = await listen(server);
+  const client = createServiceClient({ url, autostart: false } as ServiceConfig, {} as ModelConfig, () => {});
+  try {
+    for (vector of [[], [1], [0, 0], [1, null], ["1", 0], [true, 0], [1e300, 0], [1e-300, 0]]) {
+      await assert.rejects(client.embed("query"), /invalid vector/);
+      await assert.rejects(client.embed("write", undefined, { priority: "index" }), /invalid vector/);
+    }
+    vector = [-1, 0];
+    assert.deepEqual(await client.embed("recovered"), vector);
+  } finally { await client.dispose(); await close(server); }
+});
+
 await check("warm-only clients reject a cold relay without posting or spawning", async () => {
   let embeds = 0;
   const logs: string[] = [];

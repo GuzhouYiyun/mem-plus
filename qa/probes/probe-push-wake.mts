@@ -73,7 +73,7 @@ async function run() {
     status = 500;
     await evaluate();
     status = 200;
-    for (vector of [null, [], [0, 0], [1, null], [1, "2"]]) await evaluate();
+    for (vector of [null, [], [1], [0, 0], [1, null], [1, "2"]]) await evaluate();
     assert.equal(wakes, 0);
     assert.equal(checks, 0);
     vector = [1, 0];
@@ -87,6 +87,18 @@ async function run() {
     loaded = true;
     const row = db.prepare("SELECT id FROM memory_index_chunks WHERE path=?").get(relative)!;
     storeVector({ db, chunkId: String(row.id), model, vector: [1, 0] });
+    // A real matching vector and a strong lexical match expose silent numeric
+    // coercion and keyword-only fallback hidden by the no-hit control above.
+    const invalidPushes: string[] = [];
+    for (vector of [[], [0, 0], [1, null], [1, "0"], [true, 0], [1], [1, 0, 0], [0, 1]]) {
+      for (const minScore of [0.45, 0]) {
+        const lane = createRecallPushLane({ service, model, options: { recallPush: { minScore } }, log });
+        const pushed = await lane.evaluate({ db, workspaceDir, sessionID: "invalid", message: "cobalt lighthouse", activeProjectKeys: [project] });
+        if (pushed) invalidPushes.push(`${JSON.stringify(vector)}@${minScore}`);
+      }
+    }
+    assert.deepEqual(invalidPushes, []);
+    vector = [1, 0];
     const hit = await evaluate(() => { throw new Error("observer failed"); });
     assert.match(hit ?? "", /cobalt lighthouse/, logs.join("; "));
     assert.ok(!logs.includes("recall push aborted"));

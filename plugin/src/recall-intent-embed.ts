@@ -27,6 +27,7 @@ import { createHash } from "node:crypto";
 
 import { stateRoot } from "./paths.js";
 import { probeService, postJson } from "./model/client.js";
+import { requireVector, usableVector } from "./model/vector.js";
 import { embedderIdFor, type ServiceConfig } from "./model/config.js";
 import { isBatteryPaused } from "./model/power.js";
 import { createAutoEmbedScheduler, type AutoEmbedOptions } from "./auto-embed.js";
@@ -120,7 +121,7 @@ function cosine(a: readonly number[], b: readonly number[]): number {
   let dot = 0;
   let na = 0;
   let nb = 0;
-  const n = Math.min(a.length, b.length);
+  const n = a.length; // Bank and query dimensions validated at admission.
   for (let i = 0; i < n; i++) {
     dot += a[i]! * b[i]!;
     na += a[i]! * a[i]!;
@@ -163,7 +164,7 @@ function loadCache(embedderId: string): { exemplars: number[][]; anchors: number
     const dim = parsed.exemplars[0]?.length ?? 0;
     if (dim === 0) return null;
     const all = [...parsed.exemplars, ...parsed.anchors];
-    if (!all.every((v) => Array.isArray(v) && v.length === dim)) return null;
+    if (!all.every((v) => usableVector(v, dim))) return null;
     return { exemplars: parsed.exemplars, anchors: parsed.anchors };
   } catch {
     return null;
@@ -218,8 +219,7 @@ export function createRecallIntentGate(params: {
         throw new Error(`/embed ${response.status}`);
       }
       const vector = (response.json as { vector?: unknown }).vector;
-      if (!Array.isArray(vector)) throw new Error("/embed returned no vector");
-      return vector as number[];
+      return requireVector(vector, exemplarVecs?.[0]?.length ?? bankVectors[0]?.length);
     })();
     embeddingTasks.add(pending);
     void pending.finally(() => embeddingTasks.delete(pending)).catch(() => {});

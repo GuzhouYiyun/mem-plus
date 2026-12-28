@@ -55,6 +55,7 @@ import {
   decodeMemoryEmbedding,
   encodeMemoryEmbedding,
 } from "../../packages/memory-host-sdk/src/host/embedding-vector.js";
+import { requireVector, usableVector } from "./model/vector.js";
 
 /**
  * The path upstream stores, relative to the memory home.
@@ -1257,7 +1258,7 @@ export function storeVector(params: {
 }): void {
   params.db
     .prepare("UPDATE memory_index_chunks SET embedding = ? WHERE id = ? AND model = ?")
-    .run(encodeMemoryEmbedding(params.vector), params.chunkId, params.model);
+    .run(encodeMemoryEmbedding(requireVector(params.vector)), params.chunkId, params.model);
 }
 
 /**
@@ -1434,7 +1435,7 @@ type SearchVectorParams = {
 function searchVectorWithCandidates(
   params: SearchVectorParams & { includeChunkIds?: readonly string[] },
 ): { results: SearchHit[]; candidates: SearchHit[] } {
-  if (params.query.length === 0) return { results: [], candidates: [] };
+  if (!usableVector(params.query)) return { results: [], candidates: [] };
   const filter = filtersSql(params.db, params.filters, CHUNKS, params.currentProject);
   // Upstream's `searchChunksByEmbedding` fallback scan, over the same column it reads.
   const sql = `
@@ -1455,10 +1456,9 @@ function searchVectorWithCandidates(
 
   const scoreRows = (sourceRows: Record<string, unknown>[]) =>
     rowsToHits(params.db, sourceRows).map((hit, index) => {
-      const score = cosineSimilarity(
-        params.query as number[],
-        decodeMemoryEmbedding(sourceRows[index]!["embedding"] as Uint8Array),
-      );
+      const stored = decodeMemoryEmbedding(sourceRows[index]!["embedding"] as Uint8Array);
+      const score = usableVector(stored, params.query.length)
+        ? cosineSimilarity(params.query as number[], stored) : 0;
       return { ...hit, score, vectorScore: score };
     }).filter(hit => matchesDay(hit, params.filters));
   // OpenClaw completes stored cosine scores for keyword-window chunks outside

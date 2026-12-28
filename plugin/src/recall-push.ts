@@ -54,6 +54,7 @@
 import type { DatabaseSync } from "node:sqlite";
 
 import { probeService, postJson } from "./model/client.js";
+import { requireVector } from "./model/vector.js";
 import type { ServiceConfig } from "./model/config.js";
 import { search, type SearchHit } from "./memory-index.js";
 import {
@@ -225,8 +226,7 @@ export function createRecallPushLane(params: {
             throw new Error(`/embed ${response.status}`);
           }
           const value = (response.json as { vector?: unknown }).vector;
-          if (!Array.isArray(value)) throw new Error("/embed returned no vector");
-          vector = value as number[];
+          vector = requireVector(value);
         } catch (error) {
           // 服务死了：URL 作废，本轮不推，后台重探。绝不换 FTS 兜底（见头注）。
           cachedUrl = null;
@@ -237,10 +237,8 @@ export function createRecallPushLane(params: {
 
         // A usable query vector can wake this workspace even if no hit qualifies.
         // Keep notification failures separate from relay failures and ranking.
-        if (vector.every(Number.isFinite) && vector.some(component => component !== 0)) {
-          try { params.onQueryEmbedded?.(); }
-          catch (error) { params.log("recall push: query notification failed", error); }
-        }
+        try { params.onQueryEmbedded?.(); }
+        catch (error) { params.log("recall push: query notification failed", error); }
 
         // 与 memory_search 同一条融合管线（0.7 向量 / 0.3 文本、时间衰减、
         // 重要度、项目排序、MMR、严格下限）—— 推通道不自造排序。
@@ -262,7 +260,8 @@ export function createRecallPushLane(params: {
         const picked: SearchHit[] = [];
         for (const hit of hits) {
           if (picked.length >= cfg.maxItems) break;
-          if (!(hit.score >= cfg.minScore)) continue;
+          // Hybrid search also serves manual callers that allow lexical-only hits.
+          if (!((hit.vectorScore ?? 0) > 0 && hit.score >= cfg.minScore)) continue;
           // lane 1 的信任门，逐字复用：provenance 合格 + 项目键全部在场。
           if (!isPromotedTrustedMemoryEntry(hit, activeProjectKeys)) continue;
           if (!automaticExcerpt(hit)) continue;
