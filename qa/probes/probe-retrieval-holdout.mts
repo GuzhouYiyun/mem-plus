@@ -4,18 +4,13 @@
 // This probe reports ranks for labeled physical lines and independently labeled
 // equivalent evidence. There is no reader model or answer accuracy measurement.
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
+import { isolatedRetrieval } from "./isolated-retrieval.mts";
 import path from "node:path";
 import type { MemoryTool, RetrievalDeps } from "../../plugin/src/memory-tools.js";
 import type { PluginContext } from "../../plugin/src/opencode.js";
 
-const scratch = path.join(tmpdir(), "opencode");
-await mkdir(scratch, { recursive: true });
-const root = await mkdtemp(path.join(scratch, "retrieval-holdout-"));
-const config = { XDG_CONFIG_HOME: path.join(root, "config"), OPENCLAW_STATE_DIR: path.join(root, "state"),
-  OPENCODE_CONFIG_DIR: path.join(root, "opencode-config"), TZ: "UTC" };
-const previous = Object.fromEntries(Object.keys(config).map(key => [key, process.env[key]]));
+const root = await isolatedRetrieval(import.meta.path, "retrieval-holdout-");
 const clock = Date.now;
 const time = (day: string) => Date.parse(`${day}T12:00:00Z`);
 const initial = time("2026-07-17");
@@ -34,7 +29,6 @@ type Hit = { path: string; startLine: number; endLine: number; citation: string;
   hybridAdmission?: string; boundaryMatch?: boolean };
 
 try {
-  Object.assign(process.env, config);
   Date.now = () => initial;
   const { memoryHomeDir, projectSlug } = await import("../../plugin/src/paths.js");
   const { openIndexAt, indexDocument, storeVector } = await import("../../plugin/src/memory-index.js");
@@ -315,8 +309,4 @@ try {
   }
 } finally {
   Date.now = clock;
-  for (const [key, value] of Object.entries(previous)) {
-    if (value === undefined) delete process.env[key]; else process.env[key] = value;
-  }
-  await rm(root, { recursive: true, force: true, maxRetries: 5 });
 }

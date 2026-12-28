@@ -4,8 +4,8 @@
 // loopback HTTP responses. No model, installer, live service or answer generation.
 // Each project supplies the missing field/entity for the other project's question.
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
+import { isolatedRetrieval } from "./isolated-retrieval.mts";
 import path from "node:path";
 import type { PluginContext } from "../../plugin/src/opencode.js";
 import type { MemoryTool } from "../../plugin/src/memory-tools.js";
@@ -36,17 +36,10 @@ function encode(text: string, similarity = 1) {
   const values = pairs.map(p => text.includes(p.topic) ? similarity : 0);
   return [...values, Math.sqrt(1 - similarity ** 2)];
 }
-const scratch = path.join(tmpdir(), "opencode");
-await mkdir(scratch, { recursive: true });
-const root = await mkdtemp(path.join(scratch, "no-answer-"));
-const env = { XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, OPENCLAW_STATE_DIR: process.env.OPENCLAW_STATE_DIR,
-  OPENCODE_CONFIG_DIR: process.env.OPENCODE_CONFIG_DIR };
+const root = await isolatedRetrieval(import.meta.path, "no-answer-");
 const clock = Date.now;
 const now = Date.UTC(2026, 10, 16, 12);
 try {
-  process.env.XDG_CONFIG_HOME = path.join(root, "config");
-  process.env.OPENCLAW_STATE_DIR = path.join(root, "state");
-  delete process.env.OPENCODE_CONFIG_DIR;
   const { memoryHomeDir, projectSlug } = await import("../../plugin/src/paths.js");
   const { openIndexAt, indexDocument, storeVector } = await import("../../plugin/src/memory-index.js");
   const { buildMemoryTools } = await import("../../plugin/src/memory-tools.js");
@@ -182,8 +175,4 @@ try {
   }
 } finally {
   Date.now = clock;
-  for (const [key, value] of Object.entries(env)) {
-    if (value === undefined) delete process.env[key]; else process.env[key] = value;
-  }
-  await rm(root, { recursive: true, force: true, maxRetries: 5 });
 }
