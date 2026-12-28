@@ -16,7 +16,7 @@ Node 入口保留 `.mjs`。每个探针的注释说明具体隔离方式与依�
 | 偏好纠正 | `bun qa/probes/probe-preference-corrections.mts` | 合成会话及受控分类结果，验证同范围全文优先、唯一片段回退、歧义跳过和下一会话注入 |
 | 无答案检索 | `bun qa/probes/probe-no-answer.mts` | 对照文本搜索和自动推送，使用临时回环服务模拟不可用、正交和同主题向量。`negativePush` 报告无答案时的注入次数，不衡量最终回答 |
 | 检索留出样本 | `bun qa/probes/probe-retrieval-holdout.mts` | 两个合成项目，分别记录原始来源行与等价摘要的排名，回读所有引用；保留日期、排序和无答案漏召或误召，不测最终回答 |
-| 重复问句补查 | `bun qa/probes/probe-retrieval-echo.mts` | 覆盖多个快照、带后缀日记、保留原结果排序与分数、项目和日期限制、公开记忆库及自动召回边界；可选 `--bench` 测量合成负载 |
+| 重复问句补查 | `bun qa/probes/probe-retrieval-echo.mts` | 覆盖多个快照、带后缀日记、保留原结果排序与分数、项目和日期限制、公开记忆库及自动召回边界；可选 `--timing` 测量合成负载 |
 | 旧偏好注入隔离 | `bun qa/probes/probe-semantic-preference-injection.mts [MEMORY.md]` | 归属复用、逐轮相关性、原文锚点、超时与并发改源；真实 hook/FTS/文本/向量/混合检索，覆盖跨块工具输出、角色切换、偏好副本、旧索引升级窗口及显式历史访问。可传现场文件，只读复制到隔离环境，模型响应受控 |
 | 大快照索引 | `bun qa/probes/probe-index-stall.mts` | worker 线程不阻塞宿主、并发读写和失败回滚；相同快照跳过发布、尾部追加统计触发 FTS 的行操作、等长修改刷新 FTS 与后续补扫 |
 | 索引启动锁 | `bun qa/probes/probe-index-open-lock.mts [隔离包目录]` | 三个连接异步等待同线程写锁释放、全文检索、超时、非数据库错误与完整性；插件入口的 `contention` 场景另验重试后注册检索工具 |
