@@ -31,7 +31,7 @@ type Window = { since?: string; until?: string };
 type Mode = "text" | "hybrid" | "vector";
 type Hit = { path: string; startLine: number; endLine: number; citation: string; day: string | null;
   project: string; score: number; vectorScore?: number; textScore?: number; snapshotRole?: string;
-  hybridAdmission?: string };
+  hybridAdmission?: string; boundaryMatch?: boolean };
 
 try {
   Object.assign(process.env, config);
@@ -166,6 +166,21 @@ try {
       await readback(side, hit.path, hit.startLine, hit.endLine - hit.startLine + 1);
     }
     const sourceRank = rank(meta.chunks, original ? [original] : []);
+    if (run === "since-inclusive" || run === "until-inclusive") {
+      assert.equal(sourceRank, 3);
+      assert.deepEqual(meta.chunks.map(hit => !!hit.boundaryMatch), [false, false, true]);
+      assert.match(String(result.content), /partial match on date boundary/u);
+      assert.match(String(result.content), /topic-only score/u);
+      // Guard checks do not contribute additional rows to the fixed evaluation.
+      const manual = tool(side, "memory_search");
+      const automatic = buildMemoryTools({ db, model, workspaceDir: dirs[side], automaticRecall: true,
+        log: () => {} }).tools.find(t => t.name === "memory_search")!;
+      for (const [reader, options] of [[manual, { minScore: 0 }], [manual, { scope: "all", project: slugs[side] }], [automatic, {}]] as const) {
+        const control = await reader.execute({ query, ...window, ...options }, context());
+        assert.deepEqual(control.metadata?.chunks, meta.chunks.slice(0, 2));
+        assert.doesNotMatch(String(control.content), /partial match on date boundary/u);
+      }
+    } else assert.ok(meta.chunks.every(hit => !hit.boundaryMatch));
     const equivalentRank = rank(meta.chunks, equivalents);
     const evidenceRank = rank(meta.chunks, [...(original ? [original] : []), ...equivalents]);
     if (args.positiveControl) assert.ok(sourceRank, `fixture/control did not recover ${test}: ${result.content}`);

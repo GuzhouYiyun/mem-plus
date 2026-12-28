@@ -237,7 +237,8 @@ function dayOf(hit: SearchHit): string {
  *     argument the follow-up call needs.
  */
 function renderHit(hit: SearchHit, index: number, explain: boolean, mode: SearchMode): string[] {
-  const label = [hit.source, dayOf(hit), hit.project, hit.snapshotRole && `transcript: ${hit.snapshotRole}`].filter(Boolean).join(" · ");
+  const label = [hit.source, dayOf(hit), hit.project, hit.snapshotRole && `transcript: ${hit.snapshotRole}`,
+    hit.boundaryMatch && "partial match on date boundary"].filter(Boolean).join(" · ");
   const lines = [`### ${index + 1}. ${hit.path}`];
   // Only the label is conditional. The blank lines around the snippet are structural --
   // upstream's `${snippet}\n\nSource: ${citation}` (`tools.citations.ts:34`) is the same
@@ -246,7 +247,7 @@ function renderHit(hit: SearchHit, index: number, explain: boolean, mode: Search
   lines.push("", excerpt(hit.snippet), "", `Source: ${hit.citation ?? hit.path}`, "");
   if (explain) {
     const reasons = [
-      ...(hit.textScore !== undefined ? [`keyword score ${hit.textScore.toFixed(4)}`] : []),
+      ...(hit.textScore !== undefined ? [`${hit.boundaryMatch ? "topic-only" : "keyword"} score ${hit.textScore.toFixed(4)}`] : []),
       ...(hit.vectorScore !== undefined ? [`semantic score ${hit.vectorScore.toFixed(4)}`] : []),
       `returned score ${hit.score.toFixed(4)}`,
     ];
@@ -540,6 +541,8 @@ async function runSearch(
   const activeProjectKeys = [await resolveProjectKey(deps.workspaceDir)];
   const ranked = await search({
     explicitHistory: !deps.automaticRecall && minScore === undefined,
+    allowBoundaryNote: !deps.automaticRecall && minScore === undefined && scope === SCOPE_PROJECT &&
+      (requested === undefined || requested === "text") && !!(explicitSince || explicitUntil),
     db,
     query: termQuery,
     mode,
@@ -564,6 +567,8 @@ async function runSearch(
   // that admits fewer hits is not masked by the cap.
   const hits = (minScore === undefined ? ranked : ranked.filter((hit) => hit.score >= minScore)).slice(0, limit);
 
+  // A partial date-boundary suggestion is for inspection only. Do not give
+  // its topic-only score to promotion tracking as a full-query match.
   // openclaw's recall tracking. `SearchHit` already carries everything
   // `MemorySearchResult` asks for, so this is a shape change rather than a
   // translation -- and skipping it leaves the promotion store empty, which is why
@@ -571,7 +576,7 @@ async function runSearch(
   void recordRetrievalRecalls({
     memoryHome: memoryHomeDir(),
     query: termQuery,
-    results: hits.filter(hit => !hit.snapshotRole) as unknown as MemorySearchResult[],
+    results: hits.filter(hit => !hit.snapshotRole && !hit.boundaryMatch) as unknown as MemorySearchResult[],
   });
 
   // Semantic recall is only actually available when the corpus has vectors. The
@@ -655,6 +660,7 @@ async function runSearch(
         vectorScore: hit.vectorScore,
         textScore: hit.textScore,
         ...(hit.hybridAdmission ? { hybridAdmission: hit.hybridAdmission } : {}),
+        ...(hit.boundaryMatch ? { boundaryMatch: true } : {}),
         importance: hit.importance,
         triggers: hit.triggers,
         projectKey: hit.projectKey,

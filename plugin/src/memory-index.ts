@@ -184,6 +184,8 @@ export type SearchFilters = {
  *     mtimes for snapshots independently of the message day.
  */
 export type SearchHit = MemorySearchResult & {
+  /** Partial match from the requested endpoint; not a full-query BM25 hit. */
+  readonly boundaryMatch?: true;
   readonly hybridAdmission?: "strict" | "keyword" | "history";
   readonly snapshotRole?: import("./memory-chunking.js").SnapshotRole;
   /** The chunk row id. Never shown to the model; see the note above. */
@@ -616,6 +618,12 @@ function filtersSql(
   }
   if (dailySupplementProject) {
     const projectDir = `memory/${dailySupplementProject}/`;
+    // A single-day supplement only admits ordinary dated notes. Discard
+    // other basenames before the correlated transcript and metadata checks.
+    if (filters.since && filters.since === filters.until) {
+      parts.push(`instr(${prefix}.path, ?) = 1`);
+      params.push(projectDir + filters.since);
+    }
     // Use the indexed basename date (including suffixes), but only for files
     // directly under this project. Exclude transcript sources before FTS ranking:
     // one strict snapshot hit would prevent the broader daily keyword probes.
@@ -1720,8 +1728,48 @@ function readSearchSourceTimes(db: DatabaseSync, hits: readonly SearchHit[]): {
   return { sessionSourceMtimes, memorySourceMtimes };
 }
 
+// A field repeated verbatim on several days (e.g. successive checklists)
+// can suppress the partial keyword lane. For a one-sided manual question,
+// look for a unique short label on the requested day. Never displace a hit.
+function boundaryNote(params: TextSearchParams, hits: readonly SearchHit[], project: string): SearchHit | undefined {
+  const { since, until } = params.filters;
+  const day = since ?? until;
+  if (!day || (since && until) || hits.length < 2 || hits.length >= params.limit) return;
+  const question = params.query.trim();
+  const match = /^([a-zA-Z][a-zA-Z0-9_]{2,})[ \t]+(\p{Script=Han}{3,})[?？]$/u.exec(question);
+  if (!match || FTS_OPERATORS.has(match[1]!.toLowerCase())) return;
+  const field = question.slice(0, -1).toLowerCase();
+  if (!hits.every(hit => hit.source === "memory" && hit.project === project && !hit.snapshotRole &&
+      hit.day && hit.day !== day && hit.snippet.toLowerCase().includes(field)) ||
+      new Set(hits.map(hit => hit.day)).size < 2) return;
+
+  // One bounded unicode61 lookup. Reject topic-only matches and truncated
+  // candidate sets: a missing runner-up must not manufacture uniqueness.
+  const topic = match[1]!.toLowerCase(), phrase = match[2]!;
+  const maxCandidates = 8;
+  const notes = searchTextFiltered({ ...params, query: topic, limit: maxCandidates + 1,
+    filters: { ...params.filters, since: day, until: day } }, project);
+  if (notes.length > maxCandidates) return;
+  let candidate: SearchHit | undefined;
+  const label = /(?:^|[\s。；;！？!?])([a-zA-Z][a-zA-Z0-9_]*)[ \t]+(\p{Script=Han}{2,})[：:；;][ \t]*(?=[\p{L}\p{N}])/gu;
+  for (const hit of notes) {
+    if (hit.snapshotRole || hit.day !== day || hit.project !== project) continue;
+    // A clipped snippet could hide a second label. UTF-16 truncation may
+    // stop one code unit early at a surrogate pair.
+    if (hit.snippet.length >= SNIPPET_MAX_CHARS - 1) return;
+    for (const pair of hit.snippet.matchAll(label)) {
+      if (pair[1]!.toLowerCase() !== topic || pair[2] === phrase || !phrase.startsWith(pair[2]!)) continue;
+      if (candidate) return;
+      candidate = hit;
+    }
+  }
+  return candidate && { ...candidate, boundaryMatch: true };
+}
+
 export function search(params: {
   explicitHistory?: boolean;
+  /** Opt in only for manual text retrieval with an explicit date. */
+  allowBoundaryNote?: boolean;
   db: DatabaseSync;
   query: string;
   mode: SearchMode;
@@ -1758,6 +1806,10 @@ export function search(params: {
     const { filters } = params;
     const project = filters.currentProjectOnly ? params.currentProject : filters.project;
     const first = hits[0];
+    if (params.allowBoundaryNote && project && filters.corpus === "memory" && !filters.library && !filters.curatedScope?.automatic) {
+      const note = boundaryNote(params, hits, project);
+      if (note) hits.push(note);
+    }
     // Transcripts quoting the whole question can make strict AND succeed
     // before fallback even looks for the answer. Tool output can also contain
     // partial copies across chunk boundaries. Preserve the first hit and all
