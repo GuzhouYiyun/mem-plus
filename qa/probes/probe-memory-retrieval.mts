@@ -8,29 +8,69 @@ import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { configureMemoryCoreDreamingState } from "../../extensions/memory-core/src/dreaming-state.js";
-import { createStorageOpenKeyedStore } from "../../plugin/src/kv.js";
-import { recordMemoryArtifactWriteProvenance } from "../../plugin/src/memory-artifact-provenance.js";
-import { fuseRankings, indexDocument, listTriggerCandidates, openIndexAt, search, searchText, searchVector, storeVector } from "../../plugin/src/memory-index.js";
-import { buildMemoryTools, embedMissing, type MemoryTool, type RetrievalDeps } from "../../plugin/src/memory-tools.js";
-import { createIndexReconciler } from "../../plugin/src/index-reconcile.js";
-import { createAutoEmbedScheduler } from "../../plugin/src/auto-embed.js";
-import { clearSource } from "../../plugin/src/memory-index-write.js";
-import { startEmbedderRepair, startEmbedderRepairOnce } from "../../plugin/src/embedder-repair.js";
-import { createRecallIntentGate } from "../../plugin/src/recall-intent-embed.js";
-import { inspectMemorySource, readMemorySourceFile } from "../../plugin/src/memory-source.js";
-import { memoryHomeDir, projectSlug } from "../../plugin/src/paths.js";
-import { resolveProjectKey } from "../../plugin/src/project-key.js";
-import { renderSessionSnapshot } from "../../plugin/src/snapshot.js";
-import { chunkingIdentity, chunkingMetadataKey } from "../../plugin/src/memory-chunking.js";
-import { reindexFiles } from "../../plugin/src/memory-scan.js";
+import type { MemoryTool, RetrievalDeps } from "../../plugin/src/memory-tools.js";
 import type { PluginContext } from "../../plugin/src/opencode.js";
 
 const scratch = process.platform === "win32" ? path.join(tmpdir(), "opencode") : tmpdir();
 await mkdir(scratch, { recursive: true });
-const root = await mkdtemp(path.join(scratch, "memory-retrieval-"));
-const previousXdg = process.env.XDG_CONFIG_HOME;
-process.env.XDG_CONFIG_HOME = path.join(root, "config");
+// State workers can reopen SQLite during shutdown. Keep the isolated environment
+// for the child's entire lifetime; only the parent removes the fixture.
+if (process.argv[2] !== "--child") {
+  const temp = await mkdtemp(path.join(scratch, "memory-retrieval-"));
+  const config = path.join(temp, "config");
+  const state = path.join(config, "opencode", "mem-plus");
+  try {
+    const child = Bun.spawn([process.execPath, import.meta.path, "--child", temp], {
+      stdout: "inherit", stderr: "inherit",
+      env: {
+        ...process.env, HOME: temp, USERPROFILE: temp,
+        XDG_CONFIG_HOME: config, OPENCODE_CONFIG_DIR: path.join(config, "opencode"),
+        OPENCLAW_HOME: temp, OPENCLAW_STATE_DIR: state,
+        OPENCLAW_CONFIG_PATH: path.join(state, "openclaw.json"),
+      },
+    });
+    assert.equal(await child.exited, 0);
+  } finally {
+    await rm(temp, { recursive: true, force: true, maxRetries: 5 });
+  }
+  process.exit(0);
+}
+
+const root = path.resolve(process.argv[3]!);
+assert.equal(path.dirname(root), scratch);
+assert.match(path.basename(root), /^memory-retrieval-\w+$/);
+const stateDir = path.join(root, "config", "opencode", "mem-plus");
+assert.equal(process.env.OPENCLAW_STATE_DIR, stateDir);
+assert.equal(process.env.OPENCLAW_HOME, root);
+const { resolveStateLifecycleRuntimeDirectory } = await import("../../src/infra/state-database-coordinator.js");
+if (process.platform === "win32") assert.ok(resolveStateLifecycleRuntimeDirectory().startsWith(root + path.sep));
+const { resolveOpenClawStateSqlitePath } = await import("../../src/state/openclaw-state-db.paths.js");
+const { resolveOpenClawAgentSqlitePath } = await import("../../src/state/openclaw-agent-db.paths.js");
+const { memoryHomeDir, projectSlug } = await import("../../plugin/src/paths.js");
+assert.equal(resolveOpenClawStateSqlitePath(), path.join(stateDir, "state", "openclaw.sqlite"));
+assert.ok(resolveOpenClawAgentSqlitePath({ agentId: "main" }).startsWith(stateDir + path.sep));
+assert.equal(memoryHomeDir(), path.join(stateDir, "workspace"));
+const { closeOpenClawAgentDatabasesAsync } = await import("../../src/state/openclaw-agent-db.js");
+const { closeOpenClawStateDatabaseAsync } = await import("../../src/state/openclaw-state-db.js");
+const { configureMemoryCoreDreamingState } = await import("../../extensions/memory-core/src/dreaming-state.js");
+const { createStorageOpenKeyedStore } = await import("../../plugin/src/kv.js");
+const { recordMemoryArtifactWriteProvenance } = await import("../../plugin/src/memory-artifact-provenance.js");
+const { fuseRankings, indexDocument, listTriggerCandidates, openIndexAt: openIndex, search, searchText, searchVector, storeVector } = await import("../../plugin/src/memory-index.js");
+const openIndexAt = (file: string) => {
+  assert.equal(path.dirname(path.resolve(file)), root, "index must stay in the probe directory");
+  return openIndex(file);
+};
+const { buildMemoryTools, embedMissing } = await import("../../plugin/src/memory-tools.js");
+const { createIndexReconciler } = await import("../../plugin/src/index-reconcile.js");
+const { createAutoEmbedScheduler } = await import("../../plugin/src/auto-embed.js");
+const { clearSource } = await import("../../plugin/src/memory-index-write.js");
+const { startEmbedderRepair, startEmbedderRepairOnce } = await import("../../plugin/src/embedder-repair.js");
+const { createRecallIntentGate } = await import("../../plugin/src/recall-intent-embed.js");
+const { inspectMemorySource, readMemorySourceFile } = await import("../../plugin/src/memory-source.js");
+const { resolveProjectKey } = await import("../../plugin/src/project-key.js");
+const { renderSessionSnapshot } = await import("../../plugin/src/snapshot.js");
+const { chunkingIdentity, chunkingMetadataKey } = await import("../../plugin/src/memory-chunking.js");
+const { reindexFiles } = await import("../../plugin/src/memory-scan.js");
 const state = new Map<string, unknown>();
 let nextStorageGet: (() => Promise<void>) | undefined;
 configureMemoryCoreDreamingState(createStorageOpenKeyedStore({ storage: {
@@ -1250,7 +1290,6 @@ try {
 } finally {
   completionDb.close();
   db.close();
-  if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME;
-  else process.env.XDG_CONFIG_HOME = previousXdg;
-  await rm(root, { recursive: true, force: true });
+  await closeOpenClawAgentDatabasesAsync();
+  await closeOpenClawStateDatabaseAsync();
 }
