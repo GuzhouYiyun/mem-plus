@@ -129,10 +129,11 @@ export function writeSourceChunks(params: {
   // Keep source replacement atomic without treating those fragments as new rows.
   const insertChunk = db.prepare(
     `INSERT INTO memory_index_chunks
-       (id, path, source, start_line, end_line, hash, model, text, embedding, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       (id, path, source, start_line, end_line, hash, model, text, embedding, updated_at, snapshot_day)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT (id) DO UPDATE SET hash = excluded.hash, model = excluded.model,
-       text = excluded.text, embedding = excluded.embedding, updated_at = excluded.updated_at`,
+       text = excluded.text, embedding = excluded.embedding, updated_at = excluded.updated_at,
+       snapshot_day = excluded.snapshot_day`,
   );
   const insertProvenance = db.prepare(
     `INSERT OR REPLACE INTO memory_index_chunk_provenance
@@ -216,13 +217,19 @@ export function writeSourceChunks(params: {
     if (priorFormat?.value === chunkingIdentity(params.chunking)) {
       // Compare inside the writer transaction. Deleting and reinserting an
       // unchanged row rebuilds both FTS indexes, including every CJK trigram.
-      const previous = db.prepare("SELECT id FROM memory_index_chunks WHERE path = ? AND source = ?")
-        .all(relativePath, source) as { id: string }[];
+      const previous = db.prepare("SELECT id, snapshot_day FROM memory_index_chunks WHERE path = ? AND source = ?")
+        .all(relativePath, source) as { id: string; snapshot_day: string | null }[];
+      const updateDay = db.prepare("UPDATE memory_index_chunks SET snapshot_day = ? WHERE id = ?");
       const remove = db.prepare("DELETE FROM memory_index_chunks WHERE id = ?");
       const removeRole = db.prepare("DELETE FROM memory_index_meta WHERE key = ?");
-      for (const { id } of previous) {
-        if (publication.has(id)) retained.add(id);
-        else {
+      for (const { id, snapshot_day } of previous) {
+        const chunk = publication.get(id);
+        if (chunk) {
+          // A heading edit can change the day of an otherwise identical continuation.
+          const day = chunk.snapshotDay ?? "";
+          if (day !== snapshot_day) updateDay.run(day, id);
+          retained.add(id);
+        } else {
           removeRole.run(`mem-plus-role:${id}`);
           remove.run(id);
           cleared++;
@@ -244,7 +251,7 @@ export function writeSourceChunks(params: {
         if (embedding && (fresh !== undefined || !preserved.has(id))) refreshVector.run(embedding, id);
       } else {
         insertChunk.run(id, relativePath, source, chunk.startLine, chunk.endLine, chunk.hash, model,
-          chunk.text, embedding ?? chunkEmbeddingColumn(undefined), now);
+          chunk.text, embedding ?? chunkEmbeddingColumn(undefined), now, snapshot ? chunk.snapshotDay ?? "" : null);
       }
       // Role, annotations and provenance can change without changing the ID.
       insertProvenance.run(

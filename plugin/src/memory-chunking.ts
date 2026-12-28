@@ -45,6 +45,7 @@ import {
 } from "../../packages/memory-host-sdk/src/host/markdown-chunks.js";
 import { parse, preprocess } from "micromark";
 import { subtokenize } from "micromark-util-subtokenize";
+import { formatMemoryDreamingDay } from "../../extensions/memory-core/src/capture/day.js";
 import {
   extractCuratedEntryRecallMetadata,
   stripMemoryAnnotationCarriers,
@@ -54,6 +55,8 @@ import { CURATED_SOURCE, type MemPlusSource } from "./memory-corpus.js";
 /** A chunk plus the recall annotations upstream reads from the lines it spans. */
 export type ChunkWithRecall = MemoryChunk & {
   readonly snapshotRole?: SnapshotRole;
+  /** Local message day; null for undated snapshot lines, absent outside snapshots. */
+  readonly snapshotDay?: string | null;
   readonly importance: number | null;
   readonly triggers: string | null;
   readonly projectKey: string | null;
@@ -94,21 +97,40 @@ export function snapshotRoles(content: string) {
   return blockRoles(content.split(/\r?\n/u), snapshotBlocks(content));
 }
 
-function blockRoles(lines: string[], nodes: ReturnType<typeof snapshotBlocks>) {
+const MESSAGE_HEADING = /^## (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z|unknown) · (user|assistant)$/u;
+
+function localMessageDay(timestamp: string): string | null {
+  if (timestamp === "unknown") return null;
+  const ms = Date.parse(timestamp);
+  // The renderer writes toISOString(). Reject normalized dates such as Feb 30.
+  if (!Number.isFinite(ms) || new Date(ms).toISOString() !== timestamp) return null;
+  return formatMemoryDreamingDay(ms);
+}
+
+function blockRoles(lines: string[], nodes: ReturnType<typeof snapshotBlocks>, days?: (string | null)[]) {
   const roles: SnapshotRole[] = [];
   let start = 1;
   let role: SnapshotRole = "mixed";
+  let day: string | null = null;
+  const fillUntil = (end: number) => {
+    while (start < end) {
+      if (days) days[start] = day;
+      roles[start++] = role;
+    }
+  };
   for (const node of nodes) {
     if (node.type !== "atxHeading") continue;
     const line = node.first;
     const raw = lines[line - 1]!;
-    const message = /^## (?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z|unknown) · (user|assistant)$/u.exec(raw);
+    const message = MESSAGE_HEADING.exec(raw);
     const tool: boolean = role !== "user" && /^### tool `[^`\r\n]+`$/u.test(raw);
     if (!message && !tool) continue;
-    while (start < line) roles[start++] = role;
-    role = tool ? "tool" : message![1] === "user" ? "user" : "assistant";
+    fillUntil(line);
+    // A retained tool suffix belongs to the enclosing assistant message.
+    if (message && days) day = localMessageDay(message[1]!);
+    role = tool ? "tool" : message![2] === "user" ? "user" : "assistant";
   }
-  while (start <= lines.length) roles[start++] = role;
+  fillUntil(lines.length + 1);
   return roles;
 }
 
@@ -144,16 +166,19 @@ export function chunkingIdentity(chunking: { readonly tokens: number; readonly o
  * Raw snapshot bytes, source hashes and provenance are untouched. Snapshot header and
  * attachment text remain: this adapter does not reproduce the whole JSONL export.
  */
-function projectSnapshotTools(content: string): { content: string; lineMap?: number[]; roles?: SnapshotRole[] } {
+function projectSnapshotTools(content: string): {
+  content: string; lineMap?: number[]; roles?: SnapshotRole[]; days?: (string | null)[];
+} {
   const lines = content.replace(/\r\n/gu, "\n").split("\n");
   if (!/^<!-- mem-plus-session:[A-Za-z0-9_-]{1,160} -->$/u.test(lines[0] ?? "")) {
     return { content };
   }
   const nodes = snapshotBlocks(content);
-  const roles = blockRoles(lines, nodes);
+  const days: (string | null)[] = [];
+  const roles = blockRoles(lines, nodes, days);
   const rawLine = (index: number) => lines[(nodes[index]?.first ?? 0) - 1] ?? "";
   const messageRole = (index: number) => nodes[index]?.type === "atxHeading"
-    ? /^## (?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z|unknown) · (user|assistant)$/u.exec(rawLine(index))?.[1]
+    ? MESSAGE_HEADING.exec(rawLine(index))?.[2]
     : undefined;
   const isTool = (index: number) => nodes[index]?.type === "atxHeading" &&
     /^### tool `[^`\r\n]+`$/u.test(rawLine(index));
@@ -196,14 +221,14 @@ function projectSnapshotTools(content: string): { content: string; lineMap?: num
     const lastLine = end < nodes.length ? nodes[end]!.first - 1 : lines.length;
     for (let line = firstLine; line < lastLine; line++) removed.add(line);
   }
-  if (removed.size === 0) return { content, roles };
+  if (removed.size === 0) return { content, roles, days };
   const lineMap: number[] = [];
   const kept = lines.filter((_line, index) => {
     if (removed.has(index)) return false;
     lineMap.push(index + 1);
     return true;
   });
-  return { content: kept.join("\n"), lineMap, roles };
+  return { content: kept.join("\n"), lineMap, roles, days };
 }
 
 /**
@@ -217,6 +242,7 @@ function chunkProjectedMarkdown(
   chunking: { tokens: number; overlap: number; perEntry: boolean },
   lineMap: number[] | undefined,
   roles?: SnapshotRole[],
+  days?: (string | null)[],
 ): MemoryChunk[] {
   if (!lineMap && !roles) return chunkMarkdown(content, chunking);
   const lines = content.split("\n");
@@ -227,7 +253,8 @@ function chunkProjectedMarkdown(
     const next = lineMap?.[end] ?? end + 1;
     // Never let overlap copy a tool into the following user message, or
     // an assistant paraphrase into a chunk labelled as user speech.
-    if (end < lines.length && next === prev + 1 && roles?.[next] === roles?.[prev]) continue;
+    // Split before applying overlap, including both sides of an unknown date.
+    if (end < lines.length && next === prev + 1 && roles?.[next] === roles?.[prev] && days?.[next] === days?.[prev]) continue;
     for (const chunk of chunkMarkdown(lines.slice(start, end).join("\n"), chunking)) {
       chunk.startLine += start;
       chunk.endLine += start;
@@ -294,7 +321,7 @@ export function chunkMemorySource(params: {
   const baseChunks = chunkProjectedMarkdown(indexingContent, {
     ...(params.chunking ?? DEFAULT_MEMORY_CHUNKING),
     perEntry,
-  }, projected.lineMap, projected.roles).filter((chunk) => chunk.text.trim().length > 0);
+  }, projected.lineMap, projected.roles, projected.days).filter((chunk) => chunk.text.trim().length > 0);
   const sourceLines =
     params.source === CURATED_SOURCE ? projected.content.replace(/\r\n/gu, "\n").split("\n") : [];
   const bySpan = new Map<string, ReturnType<typeof extractCuratedEntryRecallMetadata>>();
@@ -316,7 +343,10 @@ export function chunkMemorySource(params: {
   });
   remapChunkLines(chunks, projected.lineMap);
   if (projected.roles) for (const chunk of chunks) {
-    Object.assign(chunk, { snapshotRole: snapshotRangeRole(projected.roles, chunk.startLine, chunk.endLine) });
+    Object.assign(chunk, {
+      snapshotRole: snapshotRangeRole(projected.roles, chunk.startLine, chunk.endLine),
+      snapshotDay: projected.days?.[chunk.startLine] ?? null,
+    });
   }
   return chunks;
 }

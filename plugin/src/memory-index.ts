@@ -61,12 +61,11 @@ import {
  *
  * Upstream indexes workspace-relative paths -- its curated whitelist is literally
  * `path IN ('MEMORY.md','USER.md')` -- while mem-plus's `documents.path` is absolute and
- * unique because absolute paths are. The relative form has to carry everything the filters
- * need, and every one of them is derivable from it:
+ * unique because absolute paths are. Search combines the relative path and indexed metadata:
  *
  *   curated tier   -> the path IS `MEMORY.md` or `USER.md`
  *   project scope  -> the slug is the segment under `memory/`
- *   day range      -> the date in the basename
+ *   day range      -> message date for snapshots; basename otherwise
  *   corpus         -> the `source` column, not the path
  *
  * TWO REVISIONS OF THIS FUNCTION WERE WRONG, and both only a probe over the real path
@@ -178,12 +177,11 @@ export type SearchFilters = {
  *     search result: it partitions files, it says nothing about openclaw's project identity
  *     (which is the normalised `origin` remote and arrives separately as `projectKey`).
  *     Only used to filter and to count projects in the tool header.
- *   `day` -- the `YYYY-MM-DD` in the basename, derived by `dayOf`
+ *   `day` -- snapshot message's local day, otherwise the filename day
  *     (`memory-index-schema.ts`), which reads both `YYYY-MM-DD.md` and the
  *     `YYYY-MM-DD-<topic>.md` shape the capture writer produces. Upstream has no date
  *     on a search result; recency is temporal decay (`halfLifeDays`), which reads file
- *     mtimes. This exists for the tool header, and it agrees with `since`/`until` by
- *     construction: the same function wrote the `day` column they compare against.
+ *     mtimes for snapshots independently of the message day.
  */
 export type SearchHit = MemorySearchResult & {
   readonly hybridAdmission?: "strict" | "keyword" | "history";
@@ -192,7 +190,7 @@ export type SearchHit = MemorySearchResult & {
   readonly chunkId: string;
   /** Directory slug under `memory/`. Not openclaw's project identity. */
   readonly project: string;
-  /** `YYYY-MM-DD` from the basename, or null. Filter/display only. */
+  /** `YYYY-MM-DD` from the snapshot message or ordinary filename, or null. Filter/display only. */
   readonly day: string | null;
   /** Indexed generation bound to the returned projection, never session lineage. */
   readonly sourceVersion?: ShortTermRecallSourceVersion;
@@ -496,8 +494,7 @@ export function legacyFlushBlockedIndexPaths(db: DatabaseSync): Set<string> {
 
 /**
  * The three filters that survive. `corpus` and `project` read columns upstream's
- * chunk tables actually have; `day` reads the one column mem-plus adds to
- * `memory_index_sources` (see `memory-index-schema.ts`).
+ * chunk tables actually have; `day` uses the snapshot message day or source day.
  *
  * `kind`, `entryType` and `tag` are gone. They were predicates on mem-plus's own `units`
  * columns; upstream's chunk table has no equivalent, and inventing one would be a
@@ -510,7 +507,7 @@ export function legacyFlushBlockedIndexPaths(db: DatabaseSync): Set<string> {
  *               upstream concept, so it is a path predicate. The slug is escaped as a LIKE
  *               pattern because a project directory name can contain `_`, which is a LIKE
  *               wildcard -- without the escape, project `a_b` would also match `aXb`.
- *   day      -> the `day` column on `memory_index_sources`, written at index time by
+ *   day      -> For ordinary files the `day` column on `memory_index_sources`, written at index time by
  *               `dayOf` (`memory-index-schema.ts`), which accepts both shapes upstream's
  *               `DAILY_MEMORY_FILENAME_RE` names day files in: `YYYY-MM-DD.md` and
  *               `YYYY-MM-DD-<topic>.md`. ISO dates order lexicographically, so the
@@ -530,9 +527,8 @@ export function legacyFlushBlockedIndexPaths(db: DatabaseSync): Set<string> {
  *   The gate moved but did not go away: `dayOf` returns null for an undated name and the
  *   sources row stores `''`, which sorts below every ISO date. A lower bound rejects
  *   it naturally; an upper bound must explicitly exclude it when used alone.
- *   Because the filter and the per-hit `day`
- *   label now read the same one function, the old hazard of a SQL twin drifting from the
- *   TypeScript twin is gone by construction -- there is no second twin left to drift.
+ *   Snapshots use the chunk's projected local day. Header, unknown time and
+ *   old mixed-day chunks stay available only to searches without a date filter.
  *
  * `currentProjectOnly` keeps the old semantics: this project's files plus the global ones
  * at the memory-home root, which are not under `memory/` and so carry no slug.
@@ -657,17 +653,14 @@ function filtersSql(
     parts.push(`${prefix}.path LIKE ? ESCAPE '\\'`);
     params.push(`${escapeLike(`memory/${filters.project}/`)}%`);
   }
-  if (filters.since) {
-    parts.push(
-      `EXISTS (SELECT 1 FROM memory_index_sources ms WHERE ms.path = ${prefix}.path AND ms.source = ${prefix}.source AND ms.day >= ?)`,
-    );
-    params.push(filters.since);
-  }
-  if (filters.until) {
-    parts.push(
-      `EXISTS (SELECT 1 FROM memory_index_sources ms WHERE ms.path = ${prefix}.path AND ms.source = ${prefix}.source AND ms.day <> '' AND ms.day <= ?)`,
-    );
-    params.push(filters.until);
+  if (filters.since || filters.until) {
+    // Both FTS tables and the vector scan must apply this before their LIMIT.
+    // NULL from an older transcript must not fall back to its creation day.
+    const day = `COALESCE(dc.snapshot_day, CASE WHEN ${indexedRole("dc")} = '' THEN ms.day END)`;
+    parts.push(`EXISTS (SELECT 1 FROM memory_index_chunks dc JOIN memory_index_sources ms
+      ON ms.path = dc.path AND ms.source = dc.source WHERE dc.id = ${prefix}.id
+      AND ${day} BETWEEN ? AND ?)`);
+    params.push(filters.since ?? "0000-01-01", filters.until ?? "9999-12-31");
   }
   return { clause: parts.length > 0 ? ` AND ${parts.join(" AND ")}` : "", params };
 }
@@ -811,7 +804,7 @@ function searchTextFiltered(params: TextSearchParams, dailySupplementProject?: s
     // column, and `bm25(units_fts, 0.0, 4.0, 3.0)` gave the body a weight of zero, so
     // only headings and tags scored. Upstream's chunk FTS indexes `text` alone and
     // weights it equally, which is what this statement does.
-    return rowsToHits(params.db, rows).map((hit) => ({
+    return rowsToHits(params.db, rows).filter(hit => matchesDay(hit, params.filters)).map((hit) => ({
       ...hit,
       score: bm25RankToScore(hit.score),
       textScore: bm25RankToScore(hit.score),
@@ -947,11 +940,18 @@ function searchTextWithCjkFallback(params: TextSearchParams, expandHan = false, 
       id: hit.id, path: hit.path, source: hit.source, start_line: hit.startLine,
       end_line: hit.endLine, text: hit.snippet, rank: hit.score,
     })));
-    return hits.map((hit, index) => ({ ...hit, textScore: selected[index]!.textScore }));
+    return hits.map((hit, index) => ({ ...hit, textScore: selected[index]!.textScore }))
+      .filter(hit => matchesDay(hit, params.filters));
   } catch (error) {
     params.onError?.(`CJK text search failed: ${describe(error)}`);
     return [];
   }
+}
+
+// Metadata binding is a separate read. A simultaneous heading edit can move
+// an unchanged continuation to a different day after SQL selected its ID.
+function matchesDay(hit: SearchHit, { since, until }: SearchFilters): boolean {
+  return (!since && !until) || (!!hit.day && (!since || hit.day >= since) && (!until || hit.day <= until));
 }
 
 function describe(error: unknown): string {
@@ -975,7 +975,7 @@ function describe(error: unknown): string {
  *   unclassified chunk, and `isAutomaticMemoryEntryEligible` fails closed on `undefined`.
  *   An absent row therefore cannot be promoted; a defaulted row could.
  *
- * `project` and `day` are derived from `path`, per the note on {@link SearchHit}.
+ * `bindRecallSourceVersions` replaces the filename day for transcript chunks.
  *
  * ONE CALL FOR THE WHOLE RESULT SET
  *   `readMemoryRecallMetadata` takes the full id list and returns a `Map`, which is how its
@@ -1017,20 +1017,21 @@ function rowsToHits(db: DatabaseSync, rows: readonly Record<string, unknown>[]):
 function bindRecallSourceVersions(db: DatabaseSync, hits: SearchHit[]): SearchHit[] {
   const ids = [...new Set(hits.filter(hit => hit.source === "memory").map(hit => hit.chunkId))];
   const chunks = new Map<string, { path: string; startLine: number; endLine: number; text: string;
-    hash: string; fileHash: string; snapshotRole?: SearchHit["snapshotRole"] | "unclassified" }>();
+    hash: string; fileHash: string; snapshotDay: string | null; snapshotRole?: SearchHit["snapshotRole"] | "unclassified" }>();
   for (let offset = 0; offset < ids.length; offset += 128) {
     const batch = ids.slice(offset, offset + 128);
     const rows = db.prepare(`SELECT c.id, c.path, c.start_line AS startLine, c.end_line AS endLine,
-      c.text, c.hash, s.hash AS fileHash, ${indexedRole("c")} AS snapshotRole FROM memory_index_chunks c
+      c.text, c.hash, s.hash AS fileHash, c.snapshot_day AS snapshotDay, ${indexedRole("c")} AS snapshotRole FROM memory_index_chunks c
       JOIN memory_index_sources s ON s.path = c.path AND s.source = c.source
       WHERE c.source = 'memory' AND c.id IN (${batch.map(() => "?").join(",")})`).all(...batch) as
-      { id: string; path: string; startLine: number; endLine: number; text: string; hash: string; fileHash: string }[];
+      { id: string; path: string; startLine: number; endLine: number; text: string; hash: string; fileHash: string; snapshotDay: string | null }[];
     for (const row of rows) chunks.set(row.id, row);
   }
   return hits.map(hit => {
     const chunk = chunks.get(hit.chunkId);
     const role = chunk?.snapshotRole === "unclassified" ? "mixed" : chunk?.snapshotRole;
-    const attributed: SearchHit = role ? { ...hit, snapshotRole: role } : hit;
+    const attributed: SearchHit = chunk && (role || chunk.snapshotDay !== null)
+      ? { ...hit, snapshotRole: role || "mixed", day: chunk.snapshotDay || null } : hit;
     if (!chunk || chunk.path !== hit.path || chunk.startLine !== hit.startLine || chunk.endLine !== hit.endLine ||
         hit.snippet !== truncateUtf16Safe(chunk.text, SNIPPET_MAX_CHARS) ||
         createHash("sha256").update(chunk.text).digest("hex") !== chunk.hash) return attributed;
@@ -1451,7 +1452,7 @@ function searchVectorWithCandidates(
         decodeMemoryEmbedding(sourceRows[index]!["embedding"] as Uint8Array),
       );
       return { ...hit, score, vectorScore: score };
-    });
+    }).filter(hit => matchesDay(hit, params.filters));
   // OpenClaw completes stored cosine scores for keyword-window chunks outside
   // the vector window. Its worker queries IDs directly; the host scan first
   // reuses rows already scored, then reads only missing IDs under the same filters.
@@ -1819,11 +1820,13 @@ export function search(params: {
       (params.filters.curatedScope.automatic || hits.some(hit => hit.source === "memory" && hit.path === "MEMORY.md"))
       ? curatedWindow(params.db, params.filters.curatedScope) : undefined;
     const current = visible && visible.hash === curatedHash(params.db);
-    const live = params.db.prepare(`SELECT c.text, m.value AS role FROM memory_index_chunks c
+    const live = params.db.prepare(`SELECT c.text, c.snapshot_day, m.value AS role FROM memory_index_chunks c
       LEFT JOIN memory_index_meta m ON m.key = 'mem-plus-role:' || c.id WHERE c.id = ? AND c.path = ? AND c.source = ?`);
     const stillVisible = (hit: SearchHit) => {
       const row = live.get(hit.chunkId, hit.path, hit.source);
       if (!row) return false;
+      if ((params.filters.since || params.filters.until) &&
+          (row.snapshot_day !== null || row.role || hit.snapshotRole) && row.snapshot_day !== hit.day) return false;
       if (!params.filters.curatedScope?.automatic || hit.path === "MEMORY.md") return true;
       return (row.role ?? undefined) === hit.snapshotRole && row.role !== "tool" &&
         !visible?.copies.some(copy => String(row.text).includes(copy));

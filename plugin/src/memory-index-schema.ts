@@ -107,8 +107,8 @@ export function ensureCjkFtsSchema(db: DatabaseSync, log?: (message: string) => 
  * hid 576 of the 637 indexed chunks from `since`/`until` -- measured on the 0.3.4
  * install, 2026-11-07. Upstream always parsed both shapes; the filter now matches.
  *
- * Lives here, next to the `day` column it feeds, because the column and this function
- * are the single date derivation -- see {@link ensureMemoryIndexSchema}.
+ * The source day stays tied to the filename even if a transcript contains
+ * messages from other days. See {@link ensureMemoryIndexSchema}.
  */
 export function dayOf(relativePath: string): string | null {
   const base = relativePath.slice(relativePath.lastIndexOf("/") + 1);
@@ -211,6 +211,12 @@ export function ensureMemoryIndexSchema(db: DatabaseSync, log?: (message: string
     .all() as { name: string }[];
   if (!sourceColumns.some((column) => column.name === "day")) {
     db.exec("ALTER TABLE memory_index_sources ADD COLUMN day TEXT NOT NULL DEFAULT ''");
+  }
+  // NULL: ordinary source or old index. Empty string: projected snapshot with
+  // no reliable message time. A legacy chunk can span days; never backfill it
+  // with the filename date. Only the Markdown projection can split it safely.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('memory_index_chunks') WHERE name = 'snapshot_day'").get()) {
+    db.exec("ALTER TABLE memory_index_chunks ADD COLUMN snapshot_day TEXT");
   }
   // Backfill, cheap enough to run on every open instead of becoming a versioned
   // migration: after the ALTER every row is `''`, and afterwards only undated files

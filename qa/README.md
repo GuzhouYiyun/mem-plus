@@ -27,6 +27,7 @@ Node 入口保留 `.mjs`。每个探针的注释说明具体隔离方式与依�
 | 旧摘要迁移与读取围栏 | `bun qa/probes/probe-legacy-flush-migration.mts` | 隔离迁移、恢复、受管副本准入、遗忘、缓存注入及异步检索发布；不迁移真实记忆 |
 | 记忆检索 | `bun qa/probes/probe-memory-retrieval.mts` | 写入、召回通道、同一行多块的身份与关键词回退、显式历史排序与自动召回边界、公开工具、来源行号、长段落与中文项目范围、标题改名时的独立连接并发发布，以及 reconcile、auto-embed、repair、召回预热退出等待 |
 | 日期过滤与排序 | `bun qa/probes/probe-retrieval-dates.mts` | 公开 `memory_search` 三种模式的单侧与双侧日期边界、无日期文件、跨月和带后缀日记；固定时钟对照时间衰减，核对问句补查的日期和项目范围 |
+| 跨日会话快照 | `bun qa/probes/probe-snapshot-turn-day.mts` | 同角色跨本地午夜、围栏示例、长消息续块、三种检索模式及逐行回读；改时间后保留向量，混合搜索发布前复核日期。旧索引定向刷新见记忆检索探针。留出样本中的三次文件日上限查询单列为越界负例 |
 | 向量队列重载 | `bun qa/probes/probe-embed-reload.mts` | 两个工作区共用临时索引，分别重载和唤醒；用相同的模拟向量检验项目隔离，再按命中行号用 `memory_get` 核对最新分块原文 |
 | 新记忆向量化全链路 | `bun qa/probes/probe-a1-new-memory.mts` | 约 65 秒。模拟宿主和回环向量服务，保留生产静默期；正常会话写入 Markdown，经 FTS、冷态等待、第二次写入唤醒、向量命中，最后逐字回读。同路径 Wiki 不参与向量化 |
 | 推送查询唤醒 | `bun qa/probes/probe-push-wake.mts` | 临时回环服务模拟无命中、无效响应、服务加载中、空队列、卸载后迟到响应和通知异常 |

@@ -200,7 +200,9 @@ function unchangedSources(
       `SELECT s.path AS path, s.size AS size, s.mtime AS mtime, s.hash AS hash,
               MAX(CASE WHEN p.chunk_id IS NOT NULL THEN 1 ELSE 0 END) AS classified,
               COUNT(DISTINCT c.model) AS models,
-              MIN(c.model) AS model, m.value AS chunking
+              MIN(c.model) AS model, m.value AS chunking,
+              MAX(CASE WHEN c.source = 'memory' AND c.start_line = 1 AND c.snapshot_day IS NULL
+                AND c.text GLOB '<!-- mem-plus-session:* -->*' THEN substr(c.text, 1, 200) END) AS legacyHeader
          FROM memory_index_sources s
          LEFT JOIN memory_index_chunks c
                 ON c.path = s.path AND c.source = s.source
@@ -218,6 +220,7 @@ function unchangedSources(
     models: number;
     model: string | null;
     chunking: string | null;
+    legacyHeader: string | null;
   }[];
   return new Map(
     rows.map((row) => [
@@ -229,7 +232,10 @@ function unchangedSources(
         classified: row.classified === 1,
         model: row.model,
         mixed: row.models > 1,
-        chunking: row.chunking,
+        // A legacy transcript may have no role markers. Invalidate just its scan
+        // result, keeping the actual format marker so publication retains stable rows.
+        chunking: /^<!-- mem-plus-session:[A-Za-z0-9_-]{1,160} -->(?:\r?\n|$)/u.test(row.legacyHeader ?? "")
+          ? null : row.chunking,
       },
     ]),
   );

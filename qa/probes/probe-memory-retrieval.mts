@@ -667,7 +667,9 @@ try {
   });
 
   const sessionCreated = Date.UTC(2026, 8, 1);
+  const { formatMemoryDreamingDay } = await import("../../extensions/memory-core/src/capture/day.js");
   const sessionActivity = nowMs - 10 * 86_400_000;
+  const answerDay = formatMemoryDreamingDay(sessionActivity - 10 * 86_400_000);
   const timingProject = "snapshot-timing";
   const timingPath = `memory/${timingProject}/2026-09-01-long-session.md`;
   // Imported text can predate indexed file activity. Keep all three times distinct
@@ -691,7 +693,7 @@ try {
     const control = untimed.find(item => item.chunkId === hit?.chunkId)!;
     assert.ok(hit && control);
     assert.ok(Math.abs(hit.score / control.score - 2 ** (-10 / 30)) < 1e-9);
-    assert.equal(hit.source, "memory"); assert.equal(hit.day, "2026-09-01");
+    assert.equal(hit.source, "memory"); assert.equal(hit.day, answerDay);
     assert.equal(hit.provenance?.originClass, "agent");
   });
   const oldDailyProject = "daily-timing";
@@ -713,10 +715,13 @@ try {
     filters: { ...timingOptions.filters, since: "2026-11-01" } });
   const creationDateScope = await search({ ...timingOptions,
     filters: { ...timingOptions.filters, since: "2026-09-01", until: "2026-09-01" } });
-  check("snapshot activity changes ranking without changing filename date filters", () => {
+  const answerDateScope = await search({ ...timingOptions,
+    filters: { ...timingOptions.filters, since: answerDay, until: answerDay } });
+  check("snapshot activity controls decay but date filters follow message time, not the filename", () => {
     assert.deepEqual(recentDateScope, []);
-    assert.ok(creationDateScope.some(hit => hit.path === timingPath && hit.startLine > 1));
-    assert.ok(creationDateScope.every(hit => hit.source === "memory" && hit.day === "2026-09-01"));
+    assert.ok(!creationDateScope.some(hit => hit.snippet.includes("timingprobe")));
+    assert.ok(answerDateScope.some(hit => hit.path === timingPath && hit.snippet.includes("timingprobe")));
+    assert.ok(answerDateScope.every(hit => hit.source === "memory" && hit.day === answerDay));
   });
   await put(timingPath, "# Ordinary replacement\n\n<!-- mem-plus-session:ses_timing -->\n\ntimingprobe quoted session marker\n", sessionActivity);
   const replaced = await search(timingOptions);
@@ -784,7 +789,7 @@ try {
       assert.doesNotMatch(hit.snippet, /toolinputprobe|tooloutputprobe|importance: 10/);
       assert.equal(hit.importance, undefined);
       assert.equal(hit.provenance?.originClass, "agent");
-      assert.equal(hit.source, "memory"); assert.equal(hit.day, "2026-09-01");
+      assert.equal(hit.source, "memory"); assert.equal(hit.day, hit.startLine === 1 ? null : formatMemoryDreamingDay(nowMs));
       assert.ok(sourceLines.slice(hit.startLine - 1, hit.endLine).join("\n").includes(hit.snippet),
         `Projected snippet must occur inside its original source span: ${hit.startLine}-${hit.endLine}`);
     }
@@ -840,7 +845,7 @@ try {
   const scanFiles = [{ file: projectionFile, root: "home" as const, project: projectionProject,
     bytes: projectionInfo.size, mtime: Math.trunc(projectionInfo.mtimeMs) }];
   // Use a separate DB: reindexFiles prunes sources absent from its complete inventory.
-  const refreshDb = openIndexAt(path.join(root, "refresh.db"))!;
+  let refreshDb = openIndexAt(path.join(root, "refresh.db"))!;
   try {
     const scan = () => reindexFiles({ db: refreshDb, files: scanFiles, root: "home", model: "probe" });
     await scan();
@@ -905,6 +910,35 @@ try {
       assert.deepEqual(ordinaryRows(), ordinaryBefore);
       assert.ok(searchText({ db: refreshDb, query: "tooloutputprobe", filters: { corpus: "wiki" }, limit: 25 }).length > 0);
     });
+    // Reopen the previous schema with role markers but no snapshot_day. The
+    // filename is not a safe substitute, even between startup and the first scan.
+    refreshDb.exec("ALTER TABLE memory_index_chunks DROP COLUMN snapshot_day");
+    refreshDb.close();
+    refreshDb = openIndexAt(path.join(root, "refresh.db"))!;
+    const datedProjection = (day?: string) => searchText({ ...projectionOptions, db: refreshDb, query: "projectionanswer",
+      filters: { ...projectionOptions.filters, ...(day ? { since: day, until: day } : {}) } });
+    check("legacy snapshots remain searchable without inventing a message day", () => {
+      assert.ok(datedProjection().length > 0);
+      assert.ok(datedProjection().every(hit => hit.day === null));
+      assert.deepEqual(datedProjection("2026-09-01"), []);
+      assert.deepEqual(datedProjection(formatMemoryDreamingDay(nowMs)), []);
+    });
+    refreshDb.exec("DELETE FROM memory_index_meta WHERE key GLOB 'mem-plus-role:*'");
+    check("pre-role snapshot headers exclude the whole legacy transcript under a date bound", () => {
+      assert.ok(datedProjection().some(hit => hit.snapshotRole === "mixed" && hit.day === null));
+      assert.deepEqual(datedProjection("2026-09-01"), []);
+    });
+    const dayRefresh = await scanOrdinary();
+    const daySkipped = await scanOrdinary();
+    check("message-day upgrade refreshes only snapshots once and preserves unchanged vectors", () => {
+      assert.equal(dayRefresh.indexed, 1); assert.equal(dayRefresh.skipped, 1);
+      assert.equal(daySkipped.skipped, 2);
+      assert.ok(datedProjection(formatMemoryDreamingDay(nowMs)).length > 0);
+      assert.deepEqual(datedProjection("2026-09-01"), []);
+      assert.equal(refreshDb.prepare("SELECT length(embedding) AS n FROM memory_index_chunks WHERE id = ?").get(vectorId)?.n, 24);
+      assert.deepEqual(ordinaryRows(), ordinaryBefore);
+      assert.deepEqual(refreshDb.prepare("SELECT * FROM memory_index_chunks WHERE source='wiki' ORDER BY id").all(), wikiBefore);
+    });
     const prunedScan = await reindexFiles({ db: refreshDb, files: [], root: "home", model: "probe" });
     check("source pruning removes its projection identity while retaining the other corpus", () => {
       assert.equal(prunedScan.pruned, 2);
@@ -959,7 +993,8 @@ try {
     const question = "上次 helioqueue 超时后，采用了什么修复措施？";
     const quoted = `memory/${slug}/2026-10-01-quoted.md`;
     const evidence = `memory/${slug}/2026-10-01.md`;
-    await put(quoted, `<!-- mem-plus-session:ses_echo -->\n\n## unknown · user\n\n${question}\n`);
+    const stamp = new Date(2026, 9, 1, 12).toISOString();
+    await put(quoted, `<!-- mem-plus-session:ses_echo -->\n\n## ${stamp} · user\n\n${question}\n`);
     await put(evidence, "# 记录\n\nhelioqueue 改为分批等待，确认通过。\n");
     const response = await executeTool(searchTool, { query: question, since: "2026-10-01", until: "2026-10-01", maxResults: 2 });
     const rows = (response.metadata as any).chunks;

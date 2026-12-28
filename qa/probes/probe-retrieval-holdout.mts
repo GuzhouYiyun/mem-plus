@@ -139,7 +139,8 @@ try {
   const rows: { test: string; run: string; mode: Mode; sourceRank: number | null; equivalentRank: number | null;
     evidenceRank: number | null; hits: number; answerable: boolean }[] = [];
   async function search(args: { test: string; run: string; side: Side; query: string; original?: Evidence;
-    equivalents?: Evidence[]; mode?: Mode; window?: Window; maxResults?: number; now?: number; positiveControl?: true }) {
+    equivalents?: Evidence[]; mode?: Mode; window?: Window; maxResults?: number; now?: number; positiveControl?: true;
+    outsideWindow?: Evidence }) {
     const { test, run, side, query, original, equivalents = [], mode = "text", window = {}, maxResults, now = initial } = args;
     assert.ok(encode(query).some(Boolean), query);
     Date.now = () => now;
@@ -168,6 +169,11 @@ try {
     const equivalentRank = rank(meta.chunks, equivalents);
     const evidenceRank = rank(meta.chunks, [...(original ? [original] : []), ...equivalents]);
     if (args.positiveControl) assert.ok(sourceRank, `fixture/control did not recover ${test}: ${result.content}`);
+    if (args.outsideWindow) {
+      assert.equal(rank(meta.chunks, [args.outsideWindow]), null);
+      assert.ok(!String(result.content).includes(args.outsideWindow.text));
+      assert.equal(meta.hits, 0);
+    }
     rows.push({ test, run, mode, sourceRank, equivalentRank, evidenceRank, hits: meta.hits, answerable: !!original });
     console.log(JSON.stringify({ test, run, side, query, mode, window, maxResults: meta.limit, now: new Date(now).toISOString(),
       original: original ? address(original) : null, equivalents: equivalents.map(address),
@@ -231,9 +237,11 @@ try {
     const late = await snapshot("north", "folio-handoff", "orbitfolio 定稿归入鹭纹夹第三层，封面已经签收。", "2026-07-11", "2026-07-16");
     await note("south", "2026-07-16-folio", "orbitfolio 定稿归入云纹夹第一层，封面已经签收。");
     for (const mode of ["text", "vector", "hybrid"] as const) {
-      const item = { test: "snapshot-turn-date", side: "north", query: "orbitfolio", mode, original: late } as const;
-      await search({ ...item, run: "late-turn-lower-bound", window: { since: "2026-07-16" } });
-      await search({ ...item, run: "earlier-file-upper-bound", window: { until: "2026-07-11" }, positiveControl: true });
+      const item = { test: "snapshot-turn-date", side: "north", query: "orbitfolio", mode } as const;
+      await search({ ...item, run: "late-turn-lower-bound", window: { since: "2026-07-16" }, original: late, positiveControl: true });
+      // The same source line was a positive control under filename semantics.
+      // Keep the exact fixture and queries, but score this as a date exclusion.
+      await search({ ...item, run: "earlier-file-upper-bound", window: { until: "2026-07-11" }, outsideWindow: late });
     }
 
     // 6. Fixed corpus, clocks only. Eight undated references intentionally stress
@@ -272,7 +280,8 @@ try {
       query: synonyms.query, window: { since: "2026-07-06", until: "2026-07-06" } });
 
     const positives = rows.filter(row => row.answerable);
-    const negatives = rows.filter(row => !row.answerable);
+    const negatives = rows.filter(row => !row.answerable && row.test !== "snapshot-turn-date");
+    const exclusions = rows.filter(row => !row.answerable && row.test === "snapshot-turn-date");
     console.log(JSON.stringify({ summary: { runs: rows.length, projects: Object.keys(dirs).length, indexedFiles: fixtures.size,
       // Runs include paired controls and multiple modes on the same topic.
       answerableRuns: positives.length,
@@ -281,6 +290,7 @@ try {
       sourceMisses: positives.filter(row => row.sourceRank === null).map(({ test, run, mode }) => ({ test, run, mode })),
       equivalentOnly: positives.filter(row => row.sourceRank === null && row.equivalentRank !== null).map(({ test, run }) => ({ test, run })),
       noAnswerRuns: negatives.length,
+      dateExclusionRuns: exclusions.length, dateExclusionNonempty: exclusions.filter(row => row.hits > 0).length,
       noAnswerNonempty: negatives.filter(row => row.hits > 0).length,
       answerAccuracy: "not measured" } }));
   } finally {

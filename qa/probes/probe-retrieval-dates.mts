@@ -84,7 +84,7 @@ try {
     assert.doesNotMatch(String(result.content), /Search degraded/);
     for (const hit of meta.chunks) {
       assert.equal(hit.project, slug);
-      assert.equal(hit.day, path.basename(hit.path).match(/^\d{4}-\d{2}-\d{2}/)?.[0] ?? null);
+      assert.equal(hit.day, hit.path === snapshot ? null : path.basename(hit.path).match(/^\d{4}-\d{2}-\d{2}/)?.[0] ?? null);
       assert.ok(String(result.content).includes(hit.path));
     }
     return meta.chunks;
@@ -102,11 +102,11 @@ try {
   Date.now = () => now;
   const cases: [string, Window, string[]][] = [
     ["unbounded", {}, [...files, snapshot]],
-    ["since", { since: jan }, [start, suffix, snapshot, end, after]],
-    ["until", { until: feb }, [before, start, suffix, snapshot, end]],
+    ["since excludes unknown turn", { since: jan }, [start, suffix, end, after]],
+    ["until excludes unknown turn", { until: feb }, [before, start, suffix, end]],
     ["until before first dated source", { until: "2026-01-29" }, []],
-    ["same day incl. suffix", { since: jan, until: jan }, [start, suffix, snapshot]],
-    ["cross month", { since: jan, until: feb }, [start, suffix, snapshot, end]],
+    ["same day incl. suffix", { since: jan, until: jan }, [start, suffix]],
+    ["cross month", { since: jan, until: feb }, [start, suffix, end]],
   ];
   for (const mode of ["text", "vector", "hybrid"]) {
     for (const [name, dates, expected] of cases) await check(`${mode}: ${name}`, async () => {
@@ -133,7 +133,7 @@ try {
   const left = here + "2026-03-31.md", right = here + "2026-04-02.md";
   const day = "2026-04-01";
   const answer = "helioqueue 改为分批等待，确认通过。\n";
-  await put(quote, `<!-- mem-plus-session:ses_echo -->\n\n## unknown · user\n\n${question}\n`);
+  await put(quote, `<!-- mem-plus-session:ses_echo -->\n\n## ${day}T12:00:00.000Z · user\n\n${question}\n`);
   for (const file of [left, right, other + day + ".md"]) await put(file, answer);
   async function quoted(dates: Window, ...extra: string[]) {
     const hits = await run(question, dates, "text", normal, 2);

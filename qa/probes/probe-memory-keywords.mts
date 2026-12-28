@@ -77,7 +77,8 @@ try {
 
   const echoed = "上次 heliotrope retry 遇到连接超时，最后怎样处理？";
   const transcript = `memory/${slug}/2026-11-26-quoted.md`;
-  await put(transcript, `<!-- mem-plus-session:ses_quoted -->\n\n## unknown · user\n\n${echoed}\n`);
+  const stamp = new Date(2026, 10, 26, 12).toISOString();
+  await put(transcript, `<!-- mem-plus-session:ses_quoted -->\n\n## ${stamp} · user\n\n${echoed}\n`);
   const quoted = { ...shared, mode: "text" as const, query: echoed, filters: { ...filters, since: "2026-11-26" } };
   const results = await search(quoted);
   check("a verbatim question in one transcript leaves room for a scoped daily source", () => {
@@ -92,7 +93,7 @@ try {
     check(`question supplement leaves ${label} unchanged`, () => assert.deepEqual(rows.map(r => r.path), [transcript]));
   }
   clearSource(db, transcript, "memory");
-  const toolHeader = "<!-- mem-plus-session:ses_tool -->\n\n## unknown · assistant\n\n### tool `inspect`\n\n";
+  const toolHeader = `<!-- mem-plus-session:ses_tool -->\n\n## ${stamp} · assistant\n\n### tool \`inspect\`\n\n`;
   const partial = echoed.slice(0, -1);
   await put(transcript, `${toolHeader}${partial}\n${"padding text\n".repeat(250)}${echoed}\n`);
   const repeated = await search(quoted);

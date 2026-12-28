@@ -925,8 +925,8 @@ const SEARCH_INPUT = {
     },
     tag: { type: "string", description: "Exact tag, e.g. \"postgres\"." },
     project: { type: "string", description: "Project slug, e.g. \"my-app--4f2a1c\"." },
-    since: { type: "string", description: "Only entries on or after this YYYY-MM-DD." },
-    until: { type: "string", description: "Only entries on or before this YYYY-MM-DD." },
+    since: { type: "string", description: "On or after YYYY-MM-DD. Uses the local message day in session snapshots, the filename date otherwise. Excludes undated entries." },
+    until: { type: "string", description: "On or before YYYY-MM-DD. Uses the local message day in session snapshots, the filename date otherwise. Excludes undated entries." },
     // Upstream's names (`memory-tool-contract.ts`). `min_score` / `max_results` are
     // accepted as aliases by `normalizeSearchArgs`, exactly as upstream does.
     maxResults: {
