@@ -1667,7 +1667,10 @@ export async function fuseRankings(params: {
   let retainedId: string | undefined;
   if (params.explicitHistory && params.limit > 1 && strict.length > params.limit) {
     const leader = params.vectorCandidates?.[0];
-    const candidate = leader && strict.slice(params.limit).find(row => row.chunkId === leader.chunkId);
+    // The SQLite scan has no tie order. Include keyword-window completions
+    // in the uniqueness check even though they cannot reserve a slot.
+    const candidate = leader && params.vector.every(hit => hit.chunkId === leader.chunkId || hit.score < leader.score)
+      && strict.slice(params.limit).find(row => row.chunkId === leader.chunkId);
     if (candidate && candidate.score < candidate.eligibilityScore &&
         strict.every(row => row === candidate || row.eligibilityScore < candidate.eligibilityScore)) {
       merged.splice(merged.indexOf(candidate), 1);

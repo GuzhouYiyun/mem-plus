@@ -15,6 +15,7 @@ Node 入口保留 `.mjs`。每个探针的注释说明具体隔离方式与依�
 | 偏好语义范围 | `bun qa/probes/probe-preference-scope.mts` | 受控模型下的近期上下文、全局/项目路由、项目注解、隔离注入、不明范围拒绝、范围内纠正及当前消息锚点 |
 | 偏好纠正 | `bun qa/probes/probe-preference-corrections.mts` | 合成会话及受控分类结果，验证同范围全文优先、唯一片段回退、歧义跳过和下一会话注入 |
 | 无答案检索 | `bun qa/probes/probe-no-answer.mts` | 对照文本搜索和自动推送，使用临时回环服务模拟不可用、正交和同主题向量。`negativePush` 报告无答案时的注入次数，不衡量最终回答 |
+| 新旧记录冲突 | `bun qa/probes/probe-retrieval-history-conflict.mts` | 互换入库顺序，向量并列时不得用旧值占据末位；对照唯一最高分、自动召回和单结果 |
 | 检索留出样本 | `bun qa/probes/probe-retrieval-holdout.mts` | 两个合成项目，分别记录原始来源行与等价摘要的排名，回读所有引用；保留日期、排序和无答案漏召或误召，不测最终回答 |
 | 单侧日期补查 | `bun qa/probes/probe-retrieval-boundary.mts` | 上下限、原有次序与分数、同主题干扰、歧义、候选截断、项目和自动召回边界；`--timing` 增加 1,000 份同主题笔记，交替测量 100 对查询 |
 | 重复问句补查 | `bun qa/probes/probe-retrieval-echo.mts` | 覆盖多个快照、带后缀日记、保留原结果排序与分数、项目和日期限制、公开记忆库及自动召回边界；可选 `--timing` 测量合成负载 |
