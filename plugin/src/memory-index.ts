@@ -595,6 +595,7 @@ function filtersSql(
   filters: SearchFilters,
   prefix: string,
   currentProject?: string,
+  dailySupplementProject?: string,
 ): FilterSql {
   const parts: string[] = [];
   const params: SQLInputValue[] = [];
@@ -616,6 +617,17 @@ function filtersSql(
     // UNINDEXED path column. Evaluate the filename pattern as a scalar instead.
     parts.push(`substr(${prefix}.path, 1) GLOB ?`);
     params.push(`memory/${filters.project}/????-??-??.md`);
+  }
+  if (dailySupplementProject) {
+    const projectDir = `memory/${dailySupplementProject}/`;
+    // Use the indexed basename date (including suffixes), but only for files
+    // directly under this project. Exclude transcript sources before FTS ranking:
+    // one strict snapshot hit would prevent the broader daily keyword probes.
+    parts.push(`${prefix}.source = 'memory'`, `instr(${prefix}.path, ?) = 1`,
+      `instr(substr(${prefix}.path, length(?) + 1), '/') = 0`,
+      `EXISTS (SELECT 1 FROM memory_index_sources s WHERE s.path = ${prefix}.path AND s.source = ${prefix}.source AND s.day <> '')`,
+      `NOT ${legacyTranscript(prefix)}`);
+    params.push(projectDir, projectDir);
   }
 
   if (filters.currentProjectOnly) {
@@ -751,8 +763,7 @@ function formatCitation(hit: {
   return `${hit.path}${lineRange}`;
 }
 
-/** Ranked text search. */
-export function searchText(params: {
+type TextSearchParams = {
   db: DatabaseSync;
   query: string;
   filters: SearchFilters;
@@ -760,10 +771,17 @@ export function searchText(params: {
   currentProject?: string;
   /** Receives a description when the statement itself fails. */
   onError?: (message: string) => void;
-}): SearchHit[] {
+};
+
+/** Ranked text search. */
+export function searchText(params: TextSearchParams): SearchHit[] {
+  return searchTextFiltered(params);
+}
+
+function searchTextFiltered(params: TextSearchParams, dailySupplementProject?: string): SearchHit[] {
   const match = toMatchExpression(params.query);
   if (!match) return [];
-  const filter = filtersSql(params.db, params.filters, CHUNK_FTS, params.currentProject);
+  const filter = filtersSql(params.db, params.filters, CHUNK_FTS, params.currentProject, dailySupplementProject);
   // Upstream's `liveChunkClause` (`manager-search.ts:332`) is kept: FTS rows are
   // maintained by triggers, and a row whose chunk has been cleared must not be
   // returned as a live hit.
@@ -880,11 +898,11 @@ function hasCjkFallback(db: DatabaseSync, query: string): boolean {
  * query displaced correct results. Non-CJK searches retain the existing reader.
  * No path precedence or worker/lifecycle/admission contract is replaced here.
  */
-function searchTextWithCjkFallback(params: Parameters<typeof searchText>[0], expandHan = false): SearchHit[] {
+function searchTextWithCjkFallback(params: TextSearchParams, expandHan = false, dailySupplementProject?: string): SearchHit[] {
   if (params.limit <= 0 || !toMatchExpression(params.query)) return [];
-  const primary = searchText(params);
+  const primary = searchTextFiltered(params, dailySupplementProject);
   if (primary.length > 0) return primary;
-  const filter = filtersSql(params.db, params.filters, CJK_FTS_TABLE, params.currentProject);
+  const filter = filtersSql(params.db, params.filters, CJK_FTS_TABLE, params.currentProject, dailySupplementProject);
   const run = (query: string, boostFallbackRanking = false, hanOverlap?: "normal" | "empty") => searchKeyword({
     db: params.db, ftsTable: CJK_FTS_TABLE, query, ftsTokenizer: "trigram",
     limit: params.limit, snippetMaxChars: SNIPPET_MAX_CHARS,
@@ -1739,20 +1757,23 @@ export function search(params: {
     const { filters } = params;
     const project = filters.currentProjectOnly ? params.currentProject : filters.project;
     const first = hits[0];
-    // A transcript quoting the whole question can make strict AND succeed
+    // Transcripts quoting the whole question can make strict AND succeed
     // before fallback even looks for the answer. Tool output can also contain
     // partial copies across chunk boundaries. Preserve the first hit and all
     // existing rows; use one spare slot, never broaden automatic recall.
     if (first?.snapshotRole && project && filters.corpus === "memory" && !filters.library &&
         !filters.curatedScope?.automatic && hits.length < params.limit &&
         params.query.length >= 12 && /[?？]\s*$/u.test(params.query) &&
-        hits.every(h => h.path === first.path && h.source === "memory")) {
+        hits.every(h => h.snapshotRole && h.source === "memory" && h.project === project)) {
       const echo = params.db.prepare("SELECT 1 FROM memory_index_chunks WHERE id = ? AND instr(text, ?) > 0");
-      const quoted = (h: SearchHit) => !!echo.get(h.chunkId, params.query.trim());
-      if (hits.every(h => h.snapshotRole === "tool") ? hits.some(quoted) : hits.every(quoted)) {
-        const daily = searchTextWithCjkFallback({ ...params, limit: Math.min(params.limit, 8),
-          filters: { ...filters, project, library: "daily" } }, true);
-        const alternative = daily.find(h => !h.snapshotRole && h.path !== first.path);
+      const question = params.query.trim();
+      const quoted = (h: SearchHit) => !!echo.get(h.chunkId, question);
+      // Partial tool copies remain sufficient only within one transcript.
+      const oneToolTranscript = hits.every(h => h.path === first.path && h.snapshotRole === "tool");
+      if (oneToolTranscript ? hits.some(quoted) : hits.every(quoted)) {
+        const daily = searchTextWithCjkFallback({ ...params, limit: Math.min(params.limit, 8) }, true, project);
+        const originalPaths = new Set(hits.map(h => h.path));
+        const alternative = daily.find(h => !h.snapshotRole && !originalPaths.has(h.path));
         if (alternative) hits.splice(1, 0, alternative);
       }
     }
