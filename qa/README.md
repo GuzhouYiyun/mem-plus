@@ -52,6 +52,7 @@ Node 入口保留 `.mjs`。每个探针的注释说明具体隔离方式与依�
 | 嵌入服务健康接口 | `node qa/probes/probe-runtime-health.mjs` | 直接执行生产 `/health` 处理器，不启动服务 |
 | 引擎版本保留 | `node qa/probes/probe-runtime-retention.mjs` | 临时文件系统、并发锁、版本与失败清理 |
 | 自动引擎准备 | `node qa/probes/probe-runtime-preparation.mjs` | 内置 Vulkan 优先解压、版本查询扩页与临时断网重试、限流及取消、校验解压后发布清单、下载失败及强制退出时保留原清单、本地 HTTP 中断及重定向续传、错误范围与损坏前缀、请求和响应体停滞切换、持续传输、遇锁退出、下载与解压预算、关停取消、锁和暂存清理、真实可控子进程回收；可追加隔离安装目录 |
+| 引擎准备日志 | `bun qa/probes/probe-runtime-align.mts` | 真实 Node 子进程双流分段、UTF-8、尾行、超长行、异常和关闭顺序；可用 `node --import tsx` 复测 |
 | 引擎保留配置 API | `bun qa/probes/probe-runtime-retention-api.mts` | 隔离设置的校验与配置读写 |
 | 安装升级发布 | `node qa/probes/probe-installer-upgrade.mjs` | 新装与增量替换、独立并发读取、输入校验、旧模块清理、用户文件保留、链接边界与 Windows 文件占用；只操作临时夹具 |
 | 卸载与可选数据删除 | `node qa/probes/probe-installer-uninstall.mjs` | 原样编译生产卸载段，真实加载原生库的占用与释放、失败报错和重试、默认保留、显式删除、中文路径与 junction 边界，以及实际向导复选框与返回导航；仅 Windows + NSIS，所有数据与注册表隔离 |

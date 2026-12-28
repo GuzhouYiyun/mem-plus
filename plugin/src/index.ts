@@ -27,7 +27,7 @@
 //   direction also holds -- a broken or deleted index is repaired by
 //   `memory_reindex`, and no memory is ever lost with it.
 import { existsSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { startRuntimeAlign } from "./runtime-align.js";
 import { Plugin } from "@opencode/plugin";
 import {
   createMemoryCapture,
@@ -198,24 +198,12 @@ export default Plugin.define({
       const alignEntry = serverEntryPath();
       if (existsSync(alignEntry)) {
         runtimeAlignStarted = true;
-        const align = spawn(
+        startRuntimeAlign(
           process.execPath.startsWith("node") ? process.execPath : "node",
           [...nodeSystemCaArgs(), alignEntry, "--variant", serviceConfig.runtimeVariant, "--auto-ensure",
             ...(serviceConfig.autoDeleteRuntime ? [] : ["--no-auto-delete"])],
-          { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+          log,
         );
-        const relayAlign = (chunk: Buffer) => {
-          for (const line of chunk.toString("utf8").split(/\r?\n/)) {
-            if (line.trim().length > 0) log(`[align] ${line}`);
-          }
-        };
-        align.stdout?.on("data", relayAlign);
-        align.stderr?.on("data", relayAlign);
-        align.on("error", (error) => log("runtime align spawn failed", error));
-        align.on("exit", (code) =>
-          log(`runtime align ${code === 0 ? "finished" : `failed (exit ${code})`}`),
-        );
-        log("runtime align started (keep-latest, background)");
       }
     }
 
