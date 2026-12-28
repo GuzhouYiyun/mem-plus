@@ -128,6 +128,87 @@ if (process.argv[2] !== "--child") {
     assert.ok(filtered.includes("# Long-Term Memory"));
   });
   invalid = undefined;
+  await check("429 cooldown respects provider hints and the failed turn can recover", async () => {
+    const realNow = Date.now;
+    let now = Date.UTC(2026, 11, 28);
+    Date.now = () => now;
+    try {
+      for (const [id, value, delay] of [
+        ["seconds", "120", 120_000], ["date", "", 120_000],
+        ["short", "3", 60_000], ["invalid", "oops", 60_000],
+      ] as const) {
+        const headers = id === "date" ? new Headers({ "Retry-After": new Date(now + delay).toUTCString() }) : { "Retry-After": value };
+        let calls = 0;
+        const host = { generate: { text: async () => {
+          if (++calls === 1) throw new Error("busy", { cause: { status: 429, response: { headers } } });
+          return { text: JSON.stringify({ decisions: [{ id: 0, scope: "global" }] }) };
+        } } };
+        const run = (instance = host, providerID = "mock") => scope.classifyLegacyPreferences({
+          ctx: instance as never, model: { providerID, id }, sessionID: "original", workspaceDir: workspace,
+          memory: temporal, messages: messages("固定轮次"), log,
+        });
+        assert.deepEqual((await run()).allowed, []);
+        now += delay - 1;
+        assert.deepEqual((await run()).allowed, []);
+        assert.deepEqual((await run({ ...host })).allowed, [], id);
+        assert.equal(calls, 1);
+        assert.equal((await run(host, "independent")).allowed.length, 1);
+        now++;
+        assert.equal((await run()).allowed.length, 1, id);
+        assert.equal((await run()).allowed.length, 1);
+        assert.equal(calls, 3);
+      }
+    } finally { Date.now = realNow; }
+  });
+  await check("another workspace's 429 prevents a second request after ownership resolves", async () => {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      const params = { sessionID: "parallel", workspaceDir: workspace, model: { providerID: "mock", id: "parallel" },
+        memory: "- 用户偏好：登山时标注海拔。", messages: messages("登山"), log };
+      const busy = { generate: { text: async () => { throw Object.assign(new Error("busy"), { status: 429 }); } } };
+      let calls = 0;
+      const host = { generate: { text: async () => {
+        if (++calls === 1) {
+          await scope.classifyLegacyPreferences({ ...params, workspaceDir: root, ctx: busy as never });
+          return { text: JSON.stringify({ decisions: [{ id: 0, scope: "scoped", subject: "登山" }] }) };
+        }
+        return { text: JSON.stringify({ decisions: [{ id: 0, relevant: true }] }) };
+      } } };
+      const run = () => scope.classifyLegacyPreferences({ ...params, ctx: host as never });
+      assert.deepEqual((await run()).allowed, []);
+      assert.equal(calls, 1);
+      now += 60_000;
+      assert.equal((await run()).allowed.length, 1);
+      assert.equal(calls, 2);
+    } finally { Date.now = realNow; }
+  });
+  await check("relevance failure retains global admission and retries only relevance on demand", async () => {
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      let calls = 0;
+      const host = { ...ctx, generate: { text: async () => {
+        calls++;
+        if (calls === 1) return { text: JSON.stringify({ decisions: [
+          { id: 0, scope: "global" }, { id: 1, scope: "scoped", subject: "登山" },
+        ] }) };
+        if (calls === 2) throw Object.assign(new Error("busy"), { statusCode: 429, responseHeaders: { "retry-after-ms": "90000" } });
+        return { text: JSON.stringify({ decisions: [{ id: 1, relevant: true }] }) };
+      } } };
+      const run = () => scope.classifyLegacyPreferences({ ctx: host as never, sessionID: "scoped", workspaceDir: workspace,
+        memory: "- 用户偏好：使用中文。\n- 用户偏好：登山时标注海拔。", messages: messages("登山"), log });
+      assert.deepEqual((await run()).allowed, [{ startLine: 1, endLine: 1 }]);
+      now += 89_999;
+      assert.equal((await run()).allowed.length, 1);
+      assert.equal(calls, 2);
+      now++;
+      assert.equal((await run()).allowed.length, 2);
+      assert.equal(calls, 3);
+    } finally { Date.now = realNow; }
+  });
   await check("failure backs off across different turns on the same host", async () => {
     const before = prompts.length;
     const next = await scope.classifyLegacyPreferences({ ...badRequest, messages: messages("another turn") });

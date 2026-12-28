@@ -113,6 +113,9 @@ type Ownership = {
 };
 type Lane = { busy: boolean; retryAt: number; cache: Map<string, Promise<PreferenceAdmission>>; ownership?: Ownership };
 const lanes = new WeakMap<PluginContext, Map<string, Lane>>();
+// Only share deadlines within this process. An unpinned default can resolve
+// to different providers in different workspaces; keep its cooldown local.
+const rateLimits = new Map<string, number>();
 
 async function bounded<T>(work: Promise<T>, ms: number, fallback: T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -182,7 +185,7 @@ export async function classifyLegacyPreferences(params: {
     latest.id ?? conversation, latest.text]);
   const models = lanes.get(params.ctx) ?? new Map<string, Lane>();
   lanes.set(params.ctx, models);
-  const modelKey = JSON.stringify(params.model ?? null);
+  const modelKey = JSON.stringify(params.model ? [params.model.providerID, params.model.id, params.model.variant] : null);
   const lane: Lane = models.get(modelKey) ?? { busy: false, retryAt: 0, cache: new Map() };
   models.set(modelKey, lane);
   const { cache } = lane;
@@ -190,8 +193,11 @@ export async function classifyLegacyPreferences(params: {
   if (cached) return cached;
   const known = lane.ownership?.global.sourceHash === sourceHash ? lane.ownership : undefined;
   const fallback = known?.global ?? closed;
-  if (known?.scoped.length === 0 || lane.busy || Date.now() < lane.retryAt) return fallback;
+  const now = Date.now();
+  if (known?.scoped.length === 0 || lane.busy || now < lane.retryAt || now < (rateLimits.get(modelKey) ?? 0)) return fallback;
   lane.busy = true;
+  let failed = false;
+  let rateLimitMs = 0;
   const pending = (async (): Promise<PreferenceAdmission> => {
     try {
       const sourceLines = params.memory.split("\n");
@@ -214,7 +220,10 @@ export async function classifyLegacyPreferences(params: {
           systemPrompt, prompt: JSON.stringify({ ...context, entries: items }),
           timeoutMs: CLASSIFY_TIMEOUT_MS, ...(params.model ? { model: params.model } : {}),
         }, params.log), CLASSIFY_TIMEOUT_MS, undefined);
-        if (!result || result.text === null) throw new Error("classification failed or timed out");
+        if (!result || result.text === null) {
+          if (result?.statusCode === 429) rateLimitMs = Math.max(FAILURE_BACKOFF_MS, result.retryAfterMs ?? 0);
+          throw new Error("classification failed or timed out");
+        }
         const raw = JSON.parse(result.text.slice(result.text.indexOf("{"), result.text.lastIndexOf("}") + 1)) as { decisions?: unknown };
         if (!Array.isArray(raw?.decisions) || raw.decisions.length !== items.length) throw new Error("incomplete decisions");
         const remainingIds = new Set(items.map(item => item.id));
@@ -242,6 +251,11 @@ export async function classifyLegacyPreferences(params: {
         lane.ownership = ownership;
       }
       if (!ownership.scoped.length) return ownership.global;
+      // Another instance may have received a 429 while ownership was pending.
+      if (Date.now() < (rateLimits.get(modelKey) ?? 0)) {
+        failed = true;
+        return ownership.global;
+      }
       const allowed = [...ownership.global.allowed];
       for (const row of await ask(RELEVANCE_PROMPT, ownership.scoped, {
         activeWorkspace: path.basename(path.resolve(params.workspaceDir)), recentConversation: conversation,
@@ -251,15 +265,24 @@ export async function classifyLegacyPreferences(params: {
       }
       return { sourceHash, allowed };
     } catch (error) {
-      lane.retryAt = Date.now() + FAILURE_BACKOFF_MS;
-      params.log("legacy preferences withheld: classification failed; pausing for 60s", error);
+      failed = true;
+      const delay = rateLimitMs || FAILURE_BACKOFF_MS;
+      const at = Date.now();
+      lane.retryAt = at + delay;
+      if (rateLimitMs && params.model) {
+        for (const [key, until] of rateLimits) if (until <= at) rateLimits.delete(key);
+        rateLimits.set(modelKey, Math.max(lane.retryAt, rateLimits.get(modelKey) ?? 0));
+      }
+      params.log(`legacy preferences withheld: classification failed; pausing for ${Math.ceil(delay / 1000)}s`, error);
       return lane.ownership?.global.sourceHash === sourceHash ? lane.ownership.global : closed;
     } finally { lane.busy = false; }
   })();
   const foreground = bounded(pending, FOREGROUND_MS, fallback);
   cache.set(key, foreground);
   void pending.then(result => {
-    if (cache.get(key) === foreground) cache.set(key, Promise.resolve(result));
+    if (cache.get(key) !== foreground) return;
+    if (failed) cache.delete(key);
+    else cache.set(key, Promise.resolve(result));
   });
   if (cache.size > MAX_CACHED_CLASSIFICATIONS) cache.delete(cache.keys().next().value!);
   return foreground;

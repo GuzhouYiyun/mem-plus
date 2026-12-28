@@ -26,6 +26,7 @@
 //   asks for. That refusal -- and only that one -- is retried once at the wire level;
 //   see `wire.ts`. Everything else keeps the degrade-as-data behavior below.
 import type { PluginContext } from "./opencode.js";
+import { parseRetryAfterErrorSeconds, parseRetryAfterHeadersSeconds } from "../../packages/ai/src/internal/retry-after.js";
 // The canonical shape, read from `config.jsonc`'s `model.hostedModel` and already the
 // argument `ctx.generate.text` takes. Redefining it here would be a second source of truth
 // for the same field.
@@ -71,7 +72,8 @@ export async function registerMemoryVariant(ctx: PluginContext, ref?: HostedMode
 }
 
 /** What a caller gets back: the text, or null when the model could not be reached. */
-export type LlmResult = { readonly text: string } | { readonly text: null; readonly reason: string; readonly statusCode?: number; readonly modelNotFound?: true; readonly connectionRefused?: true };
+type UpstreamFailure = { readonly statusCode?: number; readonly retryAfterMs?: number; readonly connectionRefused?: true };
+export type LlmResult = { readonly text: string } | ({ readonly text: null; readonly reason: string; readonly modelNotFound?: true } & UpstreamFailure);
 
 export type LlmRequest = {
   /** Instructions. Folded ahead of `prompt` because the host has no system channel. */
@@ -91,7 +93,7 @@ export type LlmRequest = {
 };
 
 /** HTTP status takes precedence over transport hints from nested causes. */
-function upstreamFailure(error: unknown): { statusCode?: number; connectionRefused?: true } {
+function upstreamFailure(error: unknown): UpstreamFailure {
   let refused = false;
   for (let depth = 0; depth < 4 && error && typeof error === "object"; depth++) {
     const value = error as { statusCode?: unknown; status?: unknown; cause?: unknown; code?: unknown; message?: unknown };
@@ -99,6 +101,14 @@ function upstreamFailure(error: unknown): { statusCode?: number; connectionRefus
     if (value.code === "ECONNREFUSED" || (value.code == null && typeof value.message === "string" && /^ECONNREFUSED(?:[:]|$)/u.test(value.message))) refused = true;
     for (const code of [value.statusCode, value.status]) {
       if (typeof code === "number" && Number.isInteger(code) && code >= 400 && code <= 599) {
+        if (code === 429) {
+          // SDKs expose either headers, response.headers or responseHeaders.
+          const seconds = Math.max(parseRetryAfterErrorSeconds(value) ?? 0,
+            parseRetryAfterHeadersSeconds(Object.getOwnPropertyDescriptor(value, "responseHeaders")?.value) ?? 0);
+          if (seconds > 0 && Number.isSafeInteger(Math.ceil(seconds * 1000))) {
+            return { statusCode: code, retryAfterMs: Math.ceil(seconds * 1000) };
+          }
+        }
         return { statusCode: code };
       }
     }
