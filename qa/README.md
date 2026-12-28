@@ -43,6 +43,7 @@ Node 入口保留 `.mjs`。每个探针的注释说明具体隔离方式与依�
 | 复习问答 | `bun qa/probes/probe-rehearsal-source.mts` | 正式遗忘、墓碑过滤、生成期间撤回、同文件独立来源及手写内容保护 |
 | 遗忘与归档副本 | `bun qa/probes/probe-memory-forget.mts` | 32 项：全副本清理、共享内容保留、墓碑防回流、冲突与越界拒绝、失败重试和跨进程互斥 |
 | 记忆期限归档 | `bun qa/probes/probe-memory-archive.mts` | 归档规则与生命周期、真实捕获/快照、恢复/遗忘、HTTP 鉴权、关停时 64 请求突发拒绝与 8 个在途 reindex 排空、非法配置保留原文件 |
+| 六十天负载与共享文件遗忘 | `bun qa/probes/probe-archive-capacity.mts` | 默认缩小容量门槛；`--full` 写入超过五万个真实分块，可能耗时十几分钟；`--shared-forget` 单测即时检索、并发遗忘和刷新失败后的后台恢复 |
 | 上游会话冷存储 | `bun qa/probes/probe-host-cold-storage.mts` | 真实 worker 归档与恢复往返；与记忆期限归档分开验收 |
 | 上游会话 worker | `bun qa/probes/probe-host-session-worker.mts` | 取消、目标发现及缺失会话处理 |
 | 引导注入来源门 | `node qa/probes/probe-bootstrap-gate.mjs` | esbuild 打包入口与来源准入；需 esbuild |

@@ -494,7 +494,7 @@ export default Plugin.define({
           // reach: it rewrites the user's memory files irreversibly. `forget()`
           // defaults `dryRun`, so this route previews unless asked otherwise.
           forget: async (input) =>
-            (await forgetHost(input, index)) as unknown as Record<string, unknown>,
+            (await forgetHost(input, index, { model: modelConfig.embedderId, log })) as unknown as Record<string, unknown>,
            // Restored history is indexed by the restore path itself. Its missing
            // vectors remain under explicit repair, just like hot snapshots.
            archive: { config: archiveConfig, model: modelConfig.embedderId },

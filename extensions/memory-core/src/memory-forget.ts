@@ -169,6 +169,8 @@ export type MemoryForgetParams = MemoryForgetSelector & {
    * adapter always passes the database when it has one (`plugin/src/forget.ts`).
    */
   indexDb?: import("node:sqlite").DatabaseSync;
+  /** Host publication for a surviving rewrite, after durable forget and index purge, under the workspace lease. */
+  reindexSurvivor?: (absolutePath: string) => Promise<void>;
 };
 
 /**
@@ -782,6 +784,7 @@ export async function forgetMemoryEntries(
         namespace: DREAMING_MEMORY_BACKUP_NAMESPACE, workspaceDir: params.workspaceDir, ...rewrite,
       }))) report.artifacts.backups--;
     }
+    const survivingRewrites: MemoryRewrite[] = [];
     for (const rewrite of memoryRewrites) {
       const committed = await attempt(rewrite.relativePath, () =>
         commitMemoryContent({
@@ -798,6 +801,8 @@ export async function forgetMemoryEntries(
         report.artifacts.memoryFiles--;
         report.artifacts.memoryEntries -= rewrite.removedEntries;
         report.artifacts.memoryLines -= rewrite.removedLines;
+      } else if (!rewrite.remove) {
+        survivingRewrites.push(rewrite);
       }
     }
 
@@ -808,11 +813,12 @@ export async function forgetMemoryEntries(
     // That is upstream's own order and it is safe for the same reason upstream gives: the plan
     // selects by PATH, and a rewritten file's path is in it whether or not its text has changed
     // yet.
+    let indexPurged = false;
     if (indexPlan) {
-      const purged = await attempt("derived index", async () => {
+      indexPurged = await attempt("derived index", async () => {
         runSqliteImmediateTransactionSync(params.indexDb!, () => purgeForgottenMemoryIndex(params.indexDb!, indexPlan));
       });
-      if (!purged) {
+      if (!indexPurged) {
         report.artifacts.indexChunks = 0;
         report.artifacts.indexSources = 0;
         report.artifacts.ftsRows = 0;
@@ -840,6 +846,19 @@ export async function forgetMemoryEntries(
         await attempt("legacy forget receipt", async () => {
           settleLegacyFlushForget(params.workspaceDir, selectedJournals.map(journal => journal.entryID));
         });
+      }
+    }
+    // Incomplete purges can still hold unresolved lineage or a legacy read fence.
+    // Leave their search availability to the existing repair path.
+    if (indexPurged && refusals.length === 0 && params.reindexSurvivor) {
+      for (const rewrite of survivingRewrites) {
+        try {
+          await params.reindexSurvivor(rewrite.absolutePath);
+        } catch {
+          // Forget has already committed. Report the availability gap separately;
+          // ordinary reconciliation will retry publication from disk.
+          refusals.push(`Purged ${rewrite.relativePath}, but could not refresh its surviving search index; index sync will retry.`);
+        }
       }
     }
     return report;

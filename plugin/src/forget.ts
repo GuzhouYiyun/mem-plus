@@ -24,6 +24,7 @@ import path from "node:path";
 import { listMemoryEntryOrigins, recordMemorySessionTombstones } from "../../extensions/memory-core/src/memory-entry-origins.js";
 import { forgetMemoryEntries, type MemoryForgetReport } from "../../extensions/memory-core/src/memory-forget.js";
 import { memoryHomeDir } from "./paths.js";
+import { discoverHomeFiles, indexWrittenFile } from "./memory-scan.js";
 import { MEMORY_AGENT_ID } from "../../extensions/memory-core/src/memory-forget-guards.js";
 import { DREAMS_FILENAMES } from "../../extensions/memory-core/src/dreaming-dreams-file.js";
 import type { DatabaseSync } from "node:sqlite";
@@ -98,8 +99,11 @@ export async function readForgetFile(memoryHome: string, file: string): Promise<
 export async function forget(
   input: ForgetInput,
   index: DatabaseSync | null,
+  options: { model?: string; log?: (message: string, detail?: unknown) => void } = {},
 ): Promise<MemoryForgetReport> {
   const memoryHome = memoryHomeDir();
+  let hotFiles: Map<string, Awaited<ReturnType<typeof discoverHomeFiles>>[number]> | undefined;
+  const pathKey = (file: string) => process.platform === "win32" ? file.toLowerCase() : file;
   return forgetMemoryEntries({
     agentId: AGENT_ID,
     workspaceDir: memoryHome,
@@ -116,6 +120,29 @@ export async function forget(
     // database. mem-plus's index is the plugin's own `index.db`, so it is handed over
     // directly. Null when the retrieval runtime is not registered -- the file scrub
     // still runs, and the next reindex converges the index.
-    ...(index ? { indexDb: index } : {}),
+    ...(index ? {
+      indexDb: index,
+      reindexSurvivor: async (file) => {
+        const relative = path.relative(memoryHome, file).replaceAll("\\", "/");
+        // Discovery is the source of truth for hot indexing. Exclude review and
+        // cold paths even when a storage alias could reach the same bytes.
+        if (pathKey(relative) !== pathKey("MEMORY.md") && !relative.startsWith("memory/")) return;
+        hotFiles ??= new Map((await discoverHomeFiles()).map(entry => [pathKey(entry.file), entry]));
+        const entry = hotFiles.get(pathKey(file));
+        if (!entry) return;
+        const canonicalHome = await fs.realpath(memoryHome);
+        if (pathKey(await fs.realpath(entry.file)) !== pathKey(path.join(canonicalHome, path.relative(memoryHome, entry.file)))) {
+          throw new Error("INDEX_UNSAFE_PATH");
+        }
+        let failed = false;
+        await indexWrittenFile({ ...entry, db: index, memoryHome, model: options.model, log: (message, detail) => {
+          // The ordinary write path logs and swallows errors. A zero chunk count
+          // alone is ambiguous (the tombstone guard can suppress all content).
+          if (message === "index file failed") failed = true;
+          options.log?.(message, detail);
+        } });
+        if (failed) throw new Error("INDEX_REFRESH_FAILED");
+      },
+    } : {}),
   });
 }
