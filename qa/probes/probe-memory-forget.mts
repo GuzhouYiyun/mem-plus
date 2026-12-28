@@ -213,6 +213,8 @@ if (!["--child", "--lock-peer", "--read-fence-empty"].includes(process.argv[2] ?
   await mkdir(path.dirname(archived), { recursive: true });
   await writeFile(archived, curated);
   await storeMemoryPreimage({ workspaceDir: home, content: curated, nowMs: now, agentIds: ["main"], retainedEntryKeys: new Set([key, otherKey]) });
+  const originalBackup = (await readMemoryPreimages(home)).find(item => item.value.content === curated)!;
+  assert.ok(originalBackup);
   await writeMemoryCoreWorkspaceEntry({ namespace: SHORT_TERM_RECALL_NAMESPACE, workspaceDir: home,
     key, value: { key, path: "memory/backup-project/2026-11-01.md", snippet: "backupforgetneedle" } });
   const backupPreview = await forget({ sessionIds: [backupSid], dryRun: true }, db);
@@ -229,6 +231,9 @@ if (!["--child", "--lock-peer", "--read-fence-empty"].includes(process.argv[2] ?
       assert.ok(text.includes("retainedbackupneedle"));
     }
     const backups = await readMemoryPreimages(home);
+    const scrubbed = backups.find(item => item.key === originalBackup.key)!.value;
+    assert.notEqual(scrubbed.contentHash, originalBackup.value.contentHash);
+    assert.equal(scrubbed.contentHash, createHash("sha256").update(scrubbed.content).digest("hex"));
     assert.ok(backups.every(item => !item.value.content.includes("backupforgetneedle")));
     assert.ok(backups.some(item => item.value.content.includes("retainedbackupneedle")));
     assert.ok((await readMemoryCoreWorkspaceEntries({ namespace: SHORT_TERM_RECALL_NAMESPACE, workspaceDir: home }))

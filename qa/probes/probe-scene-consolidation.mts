@@ -24,7 +24,9 @@ if (process.argv[2] !== "--child") {
   const { applyShortTermPromotions } = await import("../../extensions/memory-core/src/short-term-promotion-apply.js");
   const { readStore } = await import("../../extensions/memory-core/src/short-term-promotion-store.js");
   const { readMemoryPreimages } = await import("../../extensions/memory-core/src/dreaming-consolidation-artifacts.js");
-  const { extractPromotionKeys } = await import("../../extensions/memory-core/src/short-term-promotion-memory-write.js");
+  const { extractPromotionKeys, commitMemoryContent, hashMemoryContent, MemoryWriteConflictError } =
+    await import("../../extensions/memory-core/src/short-term-promotion-memory-write.js");
+  const { withMemoryWorkspaceLock } = await import("../../extensions/memory-core/src/memory-workspace-lock.js");
   const { scrubMemoryContent } = await import("../../extensions/memory-core/src/memory-forget-content.js");
   const state = new Map<string, unknown>();
   configureMemoryCoreDreamingState(createStorageOpenKeyedStore({ storage: {
@@ -42,7 +44,8 @@ if (process.argv[2] !== "--child") {
   const oldMemory = `# Long-Term Memory\n\n<!-- openclaw-memory-promotion:memory:memory/alpha/2026-11-19.md:1:1 -->\n${oldEntry}\n- Keep source provenance.\n- Preserve user-authored text.\n- Keep project isolation.\n`;
   let passed = 0;
   const scenarios = ["success", "retry", "bad-scene", "unknown-key", "metadata", "null-entry", "source-race", "memory-race", "untrusted", "conflict", "handwritten", "cross-project", "older-source", "shared-scene",
-    "automatic-merge", "handwritten-merge", "handwritten-merge-plain", "detached-merge", "unrelated-merge"] as const;
+    "automatic-merge", "handwritten-merge", "handwritten-merge-plain", "detached-merge", "unrelated-merge",
+    "restore-merge", "restore-merge-edited"] as const;
   for (const scenario of scenarios) {
     const workspaceDir = join(root, scenario);
     const sourcePath = scenario === "older-source" ? "memory/alpha/2026-11-18.md" : "memory/alpha/2026-11-20.md";
@@ -108,9 +111,10 @@ if (process.argv[2] !== "--child") {
       fail = false;
       result = await apply();
     }
-    const success = ["success", "retry", "conflict", "shared-scene", "automatic-merge"].includes(scenario);
+    const restore = scenario === "restore-merge" || scenario === "restore-merge-edited";
+    const success = restore || ["success", "retry", "conflict", "shared-scene", "automatic-merge"].includes(scenario);
     const memory = await readFile(memoryPath, "utf8");
-    if (merge) {
+    if (merge && !restore) {
       assert.equal(calls, 3, `${scenario}: reached consolidation`);
       assert.equal(candidates.length, 1);
       const key = candidates[0]!.key;
@@ -143,6 +147,35 @@ if (process.argv[2] !== "--child") {
       }
       if (scenario === "conflict" || merge) assert.ok(!memory.includes(prior));
       else assert.ok(memory.includes(prior));
+      if (restore) {
+        // Only this isolated fixture knows which publication succeeded and its exact postimage.
+        // A retained preimage alone proves neither. This is not an undo endpoint.
+        const backups = await readMemoryPreimages(workspaceDir);
+        assert.equal(backups.length, 1);
+        const backup = backups[0]!.value;
+        assert.equal(hashMemoryContent(backup.content), backup.contentHash);
+        const key = candidates[0]!.key;
+        assert.deepEqual(extractPromotionKeys(memory), [key]);
+        const promotedAt = (await readStore(workspaceDir, nowIso)).entries[key]?.promotedAt;
+        assert.ok(promotedAt);
+        const restoreFile = () => withMemoryWorkspaceLock(workspaceDir, () => commitMemoryContent({
+          workspaceDir, filePath: memoryPath, tempPrefix: "MEMORY.md.restore-test",
+          expectedHash: hashMemoryContent(memory), content: backup.content,
+        }));
+        if (scenario === "restore-merge-edited") {
+          const edited = `${memory}- Subsequent handwritten decision.\n`;
+          await writeFile(memoryPath, edited);
+          await assert.rejects(restoreFile, MemoryWriteConflictError);
+          assert.equal(await readFile(memoryPath, "utf8"), edited);
+        } else {
+          await restoreFile();
+          assert.deepEqual(await readFile(memoryPath), Buffer.from(previous));
+          await assert.rejects(restoreFile, MemoryWriteConflictError);
+        }
+        // File-only restoration still leaves the promotion state and audit trail intact.
+        assert.equal((await readStore(workspaceDir, nowIso)).entries[key]?.promotedAt, promotedAt);
+        assert.equal(await readFile(join(workspaceDir, "DREAMS.md"), "utf8"), diary);
+      }
     } else {
       assert.equal(memory, scenario === "memory-race" ? `${previous}- Concurrent owner addition.\n` : previous);
       assert.ok(Object.values((await readStore(workspaceDir, nowIso)).entries).every(entry => !entry.promotedAt));
