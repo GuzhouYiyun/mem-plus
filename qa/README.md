@@ -51,6 +51,7 @@ Node 入口保留 `.mjs`。每个探针的注释说明具体隔离方式与依�
 | 精准遗忘联调 | `bun qa/probes/probe-web-fragments-e2e.mts [依赖目录]`、`bun qa/probes/probe-fragment-copies.mts` | 构建 web/dist 后，使用临时 Edge 与真实回环服务；另测暂存、短期召回和整合备份 |
 | 精准遗忘后的归档恢复 | `bun qa/probes/probe-fragment-archive.mts` | 验证快照、每日记忆的归档身份与改写后哈希，拒绝冲突 |
 | 精准遗忘后的压缩前保存 | `bun qa/probes/probe-flush-forget.mts` | 按回复来源过滤、保留后续消息、抽取期间遗忘、来源不可用时停止 |
+| 遗忘候选发现实验 | `bun --no-env-file qa/probes/probe-forget-discovery.mts` | 只在内存中比较字面、模拟向量、会话来源和联合候选；人工复核为理想假设，不验证真实模型或实际删除 |
 | 记忆期限归档 | `bun qa/probes/probe-memory-archive.mts` | 归档规则与生命周期、真实捕获/快照、恢复/遗忘、HTTP 鉴权、关停时 64 请求突发拒绝与 8 个在途 reindex 排空、非法配置保留原文件 |
 | 六十天负载与共享文件遗忘 | `bun qa/probes/probe-archive-capacity.mts` | 默认缩小容量门槛；`--full` 写入超过五万个真实分块，可能耗时十几分钟；`--shared-forget` 单测即时检索、并发遗忘和刷新失败后的后台恢复 |
 | 上游会话冷存储 | `bun qa/probes/probe-host-cold-storage.mts` | 真实 worker 归档与恢复往返；与记忆期限归档分开验收 |
