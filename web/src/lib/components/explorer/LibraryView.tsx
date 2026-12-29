@@ -105,7 +105,7 @@ export function LibraryView() {
   const [catalog, setCatalog] = useState<Library>();
   const [capture, setCapture] = useState<Capture>();
   const [queueError, setQueueError] = useState("");
-  const [project, setProject] = useState("");
+  const [project, setProject] = useState("longTerm");
   const [input, setInput] = useState("");
   const [query, setQuery] = useState("");
   const [day, setDay] = useState("");
@@ -115,11 +115,11 @@ export function LibraryView() {
   const [result, setResult] = useState<{ key: string; page: Page }>();
   const [error, setError] = useState("");
   const reader = useRef<HTMLDivElement>(null);
-  const scope = project || catalog?.current;
+  const scope = catalog && (project || catalog.current);
   // A new heading must never expose the previous request's selectable DOM, even before effects run.
   const searchKey = JSON.stringify([scope, query, day, offset, refresh]);
   const page = result?.key === searchKey ? result.page : undefined;
-  const global = scope === "longTerm";
+  const global = project === "longTerm";
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;

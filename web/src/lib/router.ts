@@ -77,7 +77,7 @@ export function currentView(): AppView {
   return viewFromPath(window.location.pathname);
 }
 
-/** Sync store with history; `/` and unknown paths resolve to project memories. */
+/** Sync store with history; `/` and unknown paths resolve to the memory library. */
 export function initRouter(): () => void {
   const sync = () => {
     const current = normalizePath(window.location.pathname);

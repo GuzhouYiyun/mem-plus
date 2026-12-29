@@ -26,7 +26,7 @@ try {
   const dailyDir = homeProjectMemoryDir(path.join(root, "other-project"));
   for (const file of [home, dailyDir, authTokenFile()]) assert.ok(path.resolve(file).startsWith(root + path.sep));
   const { startWebServer } = await import("../../plugin/src/web/server.js");
-  const { openIndexAt } = await import("../../plugin/src/memory-index.js");
+  const { openIndexAt, indexDocument } = await import("../../plugin/src/memory-index.js");
   const { configureMemoryCoreDreamingState } = await import("../../extensions/memory-core/src/dreaming-state.js");
   const { createStorageOpenKeyedStore } = await import("../../plugin/src/kv.js");
   const values = new Map<string, unknown>();
@@ -53,6 +53,8 @@ try {
 
   const db = openIndexAt(path.join(root, "index.db"));
   assert.ok(db);
+  for (const file of files) indexDocument({ db, file, root: "home", text: original,
+    bytes: Buffer.byteLength(original), mtime: Date.now(), model: "probe" });
   const config = { host: "127.0.0.1", port: 0, dir, authUser: "probe", authPassword: crypto.randomUUID() };
   const logs: string[] = [];
   let server: Awaited<ReturnType<typeof startWebServer>> | undefined;
@@ -75,7 +77,8 @@ try {
       await page.route("**/*", (route: { request(): { url(): string }; abort(): Promise<void>; continue(): Promise<void> }) => {
         const url = new URL(route.request().url());
         if (url.origin !== origin || (url.pathname.startsWith("/api/") &&
-          ![endpoint, `${origin}/api/stats`].includes(url.href))) {
+          ![endpoint, `${origin}/api/stats`, `${origin}/api/library`, `${origin}/api/library/search`,
+            `${origin}/api/library/capture`].includes(url.href))) {
           errors.push(`blocked ${url.pathname}`);
           return route.abort();
         }
@@ -109,6 +112,13 @@ try {
         return request();
       }
 
+      const firstSearch = page.waitForResponse(`${origin}/api/library/search`);
+      await page.goto(`${origin}/`);
+      const response = await firstSearch;
+      assert.equal(response.request().postDataJSON().project, "longTerm");
+      assert.equal((await response.json()).data.items[0].path, "MEMORY.md");
+      await page.locator(".memory-entry").filter({ hasText: "keep-this-line" }).first().waitFor();
+      assert.equal(await page.getByLabel("记忆范围").inputValue(), "longTerm");
       await page.goto(`${origin}/manage`);
       await page.getByText("已索引文件", { exact: true }).waitFor();
       const report = await openPreview();

@@ -15,7 +15,7 @@ const browser = await chromium.launch({ channel: "msedge" });
 try {
   const page = await browser.newPage({ serviceWorkers: "block" });
   page.setDefaultTimeout(5000);
-  const calls = [], errors = [];
+  const calls = [], errors = [], searches = [];
   const releaseSearch = Promise.withResolvers();
   const term = "紫色鲸鱼";
   const current = "example--123456";
@@ -40,7 +40,12 @@ try {
       case "/api/library": data = { current, projects: [current] }; break;
       case "/api/library/capture": data = { current }; break;
       case "/api/library/search": {
-        const { query } = request.postDataJSON();
+        const { query, project } = request.postDataJSON();
+        searches.push(project);
+        if (project === "longTerm") {
+          data = { items: [{ ...hit, path: "MEMORY.md", preview: "全局长期记录" }], unavailable: 0 };
+          break;
+        }
         if (query) await releaseSearch.promise;
         data = { items: applied ? [] : query ? [hit] : [{ ...hit, preview: "搜索前的旧记录" }], unavailable: 0 };
         break;
@@ -75,8 +80,23 @@ try {
     assert.equal(await field.getAttribute("autocomplete"), "off");
     assert.equal(await field.evaluate(input => getComputedStyle(input).webkitTextSecurity), "disc");
   }
+  const range = page.getByLabel("记忆范围");
+  await page.goto("https://probe.invalid/");
+  await page.locator(".memory-entry").first().waitFor();
+  assert.deepEqual(searches, ["longTerm"]);
+  assert.equal(await range.inputValue(), "longTerm");
+  assert.equal(await page.getByLabel("记录日期").count(), 0);
+  await page.locator('aside a[href="/manage"]').click();
+  await page.locator('main[data-view="manage"]').waitFor();
+  await page.goBack();
+  await page.getByText("全局长期记录").waitFor();
+  assert.equal(new URL(page.url()).pathname, "/library");
   await page.goto("https://probe.invalid/library");
+  await page.getByText("全局长期记录").waitFor();
+  await range.selectOption(current);
+  await page.getByLabel("记录日期").waitFor();
   await page.getByText("搜索前的旧记录").waitFor();
+  assert.equal(searches.at(-1), current);
   await page.getByRole("searchbox").fill("同一行");
   const searchStarted = page.waitForRequest(request => request.url().endsWith("/api/library/search") && request.postDataJSON().query === "同一行");
   await button(/^搜索$/).click();

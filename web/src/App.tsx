@@ -36,7 +36,7 @@ export default function App() {
   }[currentView];
 
   const description = {
-    library: "按项目查找对话里留下的决定、偏好和解决办法。",
+    library: "查看全局长期记忆，或切换到项目查找日常记录。",
     manage: "恢复归档、维护索引，或按会话、短语清除记忆。",
     promptFiles: t("prompt-page-description"),
     dreams: t("dreams-page-description"),
